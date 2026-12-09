@@ -1,0 +1,110 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { generateKeyPair, keyFingerprint, normalizeCode, pairingCode, Signer, uuidv7, verify } from "../../core/crypto";
+import { HostState } from "../../core/state";
+import { tempHome } from "../helpers";
+
+describe("crypto", () => {
+	test("signatures verify only for their message and key", async () => {
+		const a = await generateKeyPair();
+		const b = await generateKeyPair();
+		const signer = await Signer.from(a);
+		const signature = await signer.sign("hello");
+		expect(await verify(a.publicKey, "hello", signature)).toBe(true);
+		expect(await verify(a.publicKey, "hellO", signature)).toBe(false);
+		expect(await verify(b.publicKey, "hello", signature)).toBe(false);
+		expect(await verify("not base64!", "hello", signature)).toBe(false);
+		expect(await verify(a.publicKey, "hello", "garbage")).toBe(false);
+		expect(keyFingerprint(a.publicKey)).toMatch(/^[0-9a-f]{16}$/);
+	});
+
+	test("pairing codes normalize", () => {
+		const code = pairingCode();
+		expect(code).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+		expect(normalizeCode(code.toLowerCase().replace("-", " "))).toBe(code);
+	});
+
+	test("uuidv7 sorts by time", () => {
+		expect(uuidv7(1000) < uuidv7(2000)).toBe(true);
+	});
+});
+
+describe("host state", () => {
+	test("creates config, key and token once", async () => {
+		const home = tempHome();
+		const first = await HostState.open(home);
+		const second = await HostState.open(home);
+		expect(second.config).toEqual(first.config);
+		expect(second.hostKey.publicKey).toBe(first.hostKey.publicKey);
+		expect(second.agentToken).toBe(first.agentToken);
+		expect(fs.statSync(path.join(home, "host-key.json")).mode & 0o777).toBe(0o600);
+	});
+
+	test("sessions starting at once on a fresh computer agree on one identity", async () => {
+		const home = tempHome();
+		const states = await Promise.all([HostState.open(home), HostState.open(home), HostState.open(home)]);
+		const onDisk = await HostState.open(home);
+		for (const state of states) {
+			expect(state.config.hostId).toBe(onDisk.config.hostId);
+			expect(state.hostKey.publicKey).toBe(onDisk.hostKey.publicKey);
+			expect(state.agentToken).toBe(onDisk.agentToken);
+		}
+	});
+
+	test("a pairing code works once", async () => {
+		const state = await HostState.open(tempHome());
+		const { code } = state.createPairingCode();
+		expect(state.consumePairingCode(code.toLowerCase())).toBe(true);
+		expect(state.consumePairingCode(code)).toBe(false);
+	});
+
+	test("wrong codes burn every open offer", async () => {
+		const state = await HostState.open(tempHome());
+		const { code } = state.createPairingCode();
+		for (let attempt = 0; attempt < 5; attempt++) expect(state.consumePairingCode("AAAA-AAAA")).toBe(false);
+		expect(state.consumePairingCode(code)).toBe(false);
+	});
+
+	test("codes expire", async () => {
+		const state = await HostState.open(tempHome());
+		const { code } = state.createPairingCode(Date.now() - 11 * 60 * 1000);
+		expect(state.consumePairingCode(code)).toBe(false);
+	});
+
+	test("device changes from several processes at once are never lost", async () => {
+		const home = tempHome();
+		const script = path.join(import.meta.dir, "..", "fixtures", "add-devices.ts");
+		const procs = [0, 1, 2, 3].map(worker =>
+			Bun.spawn([process.execPath, script, home, String(worker), "25"], { stdout: "ignore", stderr: "inherit" }),
+		);
+		expect(await Promise.all(procs.map(proc => proc.exited))).toEqual([0, 0, 0, 0]);
+		expect((await HostState.open(home)).devices()).toHaveLength(100);
+	});
+
+	test("a lock left by a crashed process is broken", async () => {
+		const home = tempHome();
+		const state = await HostState.open(home);
+		const lock = path.join(home, ".lock");
+		fs.mkdirSync(lock);
+		const old = new Date(Date.now() - 60_000);
+		fs.utimesSync(lock, old, old);
+		state.addDevice({ deviceId: "a", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		expect(state.devices()).toHaveLength(1);
+		expect(fs.existsSync(lock)).toBe(false);
+	});
+
+	test("devices are shared between processes and revoke by name or id prefix", async () => {
+		const home = tempHome();
+		const a = await HostState.open(home);
+		const b = await HostState.open(home);
+		a.addDevice({ deviceId: "aaaa1111-x", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		a.addDevice({ deviceId: "bbbb2222-x", name: "Watch", publicKey: "k", pairedAt: new Date().toISOString() });
+		expect(b.devices().map(device => device.name)).toEqual(["iPhone", "Watch"]);
+		expect(b.revoke("IPHONE").map(device => device.deviceId)).toEqual(["aaaa1111-x"]);
+		expect(b.revoke("bbbb").map(device => device.name)).toEqual(["Watch"]);
+		expect(b.revoke("nothing")).toEqual([]);
+		await Bun.sleep(5);
+		expect(a.devices()).toEqual([]);
+	});
+});
