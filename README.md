@@ -4,6 +4,18 @@ When your coding agent asks you something, the question also reaches the iPhone 
 
 It works with [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) and with [Pi](https://pi.dev), the coding agent OMP grew from. Every OMP and Pi window on the computer shares one set of paired devices, so a phone paired once sees questions from both. Pied Pager is unofficial and not affiliated with either project.
 
+## Quick start
+
+1. Run `plugin/setup.sh` (see [Install](#install)) and restart your agent.
+2. Type `/pager pair`. A QR code appears above the prompt.
+3. Open Pied Pager on your iPhone, tap **Pair a computer**, and scan it. Your Apple Watch comes along through the phone.
+
+That's it. The next time your agent asks you something, your phone buzzes too, and you'll see this in the terminal when you answer there:
+
+```
+📟 Answered on David's iPhone. Carrying on!
+```
+
 ## How it's built
 
 | Folder | What it is |
@@ -16,35 +28,56 @@ A new agent needs only a new adapter: turn its question into a `Question` (`core
 
 ## Install
 
-Run `bun install` (or `npm install`) in this folder once, then:
-
-**Oh My Pi**
+One command installs the dependencies and hooks Pied Pager into every agent it finds (Oh My Pi, Pi, or both). Run it again after every update; it's safe to repeat.
 
 ```bash
-omp plugin link /path/to/pied-pager/plugin
+/path/to/pied-pager/plugin/setup.sh
 ```
 
-Then restart OMP. If you linked the older `omp-extension` folder before, run `omp plugin uninstall pied-pager-omp` first, so `ask` isn't registered twice.
+Then restart your agent windows (in Pi, `/reload` works too).
 
-**Pi**
+<details>
+<summary>Doing it by hand</summary>
+
+Run `bun install` (or `npm install`) in this folder, then:
 
 ```bash
-pi install /path/to/pied-pager/plugin
+omp plugin link /path/to/pied-pager/plugin   # Oh My Pi
+pi install /path/to/pied-pager/plugin        # Pi
 ```
 
-Then restart Pi (or run `/reload`). To try it for one session only: `pi -e /path/to/pied-pager/plugin`.
+If you linked the older `omp-extension` folder before, run `omp plugin uninstall pied-pager-omp` first, so `ask` isn't registered twice (`setup.sh` does this for you). To try Pied Pager in Pi for one session only: `pi -e /path/to/pied-pager/plugin`.
+
+If the dependencies are missing, `/pager` says so and names the command that fixes it.
+
+</details>
 
 ## Use
 
 | Command | What it does |
 | - | - |
 | `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. |
-| `/pager devices` | Lists paired devices. |
+| `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
 | `/pager push` | Shows push setup and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your APNs key; `/pager push test` sends a test banner. |
+| `/pager help` | Lists all of the above. |
 
-Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, Tab offers your paired devices. `/pager` on its own runs `status`.
+Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
+
+```
+📟 Pied Pager on Studio Mac
+
+  Reachable at   https://100.101.102.103:47474
+  Paired         David's iPhone and Apple Watch Ultra
+  Waiting        no questions right now
+  Push banners   on (key ABCDE12345) · 1 device listening
+  Host key       853ab585b318981b
+```
+
+Anything that needs your attention shows under it with a ⚠️, along with what to do about it.
+
+In Pi, the terminal question says which of your devices can answer it too, so you know you're free to walk away.
 
 One window serves devices for every OMP and Pi window on the computer, and another takes over when it closes.
 
@@ -61,6 +94,17 @@ Devices connect straight to the computer; there is no relay yet. Settings live i
 | `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call. |
 
 Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
+
+## When something's off
+
+| You see | Try |
+| - | - |
+| ⚠️ Tailscale isn't running | Start Tailscale on this computer and on your iPhone, then restart your agent windows. Or set `"listen": "lan"` to use your home network only. |
+| ⚠️ Port 47474 is already taken | Another program holds the port. Close it, or set another `port` in `config.json`. |
+| 📵 Your phone can't reach this computer yet | Run `/pager status`: the ⚠️ lines under it say why. |
+| ⌛ The pairing code ran out | Codes last 10 minutes. `/pager pair` makes a fresh one. |
+| The phone pairs but never gets questions | Is the phone on Tailscale (or the same network)? Is the window that served it still open? Another window takes over when it closes. |
+| 📟 pager off, in the status bar | Pied Pager couldn't start. `/pager status` says why. Questions still work in the terminal. |
 
 ## Push banners
 

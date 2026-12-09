@@ -27,7 +27,7 @@ test("the Pi extension registers ask and /pager, starts lazily, and shuts down c
 		expect(fs.readdirSync(home)).toEqual(["config.json"]);
 		await handlers.get("session_start")![0]!({ reason: "startup" }, ctx);
 		await commands.get("pager")!.handler("status", ctx);
-		await waitFor(() => notes.find(note => note.includes("Devices connect to")));
+		await waitFor(() => notes.find(note => note.includes("Reachable at")));
 	} finally {
 		await handlers.get("session_shutdown")?.[0]?.({ reason: "quit" }, ctx);
 		delete process.env.PIED_PAGER_HOME;

@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderUnicodeCompact } from "uqr";
+import { loadDependency } from "./deps";
 import type { Bridge } from "./hub";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RequestBook } from "./requests";
@@ -16,11 +16,12 @@ const WIDGET = "pied-pager-pair";
 const POLL_MS = 1000;
 
 const SUBCOMMANDS = [
-	{ name: "pair", usage: "pair", description: "Show a code to pair a phone or watch" },
-	{ name: "devices", usage: "devices", description: "List paired devices" },
-	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (name or id)" },
-	{ name: "status", usage: "status", description: "Where devices can reach this computer" },
-	{ name: "push", usage: "push [setup|test]", description: "Push banners and badges on your devices" },
+	{ name: "pair", usage: "pair", description: "Show a QR code to pair your iPhone (and its Watch)" },
+	{ name: "devices", usage: "devices", description: "See what's paired" },
+	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
+	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
+	{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
+	{ name: "help", usage: "help", description: "Show this list" },
 ];
 
 const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID]";
@@ -43,7 +44,13 @@ export interface PagerUI {
 	setPanel(key: string, lines: readonly string[] | undefined): void;
 }
 
-export const PAGER_USAGE = SUBCOMMANDS.map(sub => `/pager ${sub.usage.padEnd(14)}${sub.description}`).join("\n");
+export const PAGER_USAGE = [
+	"📟 Pied Pager: answer your agent's questions from your iPhone and Apple Watch.",
+	"",
+	...SUBCOMMANDS.map(sub => `  /pager ${sub.usage.padEnd(20)}${sub.description}`),
+	"",
+	"/pager on its own shows the status.",
+].join("\n");
 
 /** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
 export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[]): AutocompleteItem[] | null {
@@ -56,7 +63,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 			.map(device => ({
 				value: `${revoke[1]} ${device.name}`,
 				label: device.name,
-				description: `Paired ${new Date(device.pairedAt).toLocaleDateString()}`,
+				description: `Paired ${sinceDay(device.pairedAt)}`,
 			}));
 	} else if (/^push\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^push\s+/, "");
@@ -112,6 +119,41 @@ function formatTime(iso: string): string {
 	return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
+/** "today", "yesterday", "3 days ago", or the date once it's more than a week back. */
+export function sinceDay(iso: string, now = new Date()): string {
+	const then = new Date(iso);
+	const midnight = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+	const days = Math.round((midnight(now) - midnight(then)) / 86_400_000);
+	if (days <= 0) return "today";
+	if (days === 1) return "yesterday";
+	if (days < 7) return `${days} days ago`;
+	return `on ${then.toLocaleDateString()}`;
+}
+
+function count(n: number, one: string, many = `${one}s`): string {
+	return `${n} ${n === 1 ? one : many}`;
+}
+
+function listNames(names: readonly string[]): string {
+	return new Intl.ListFormat("en", { type: "conjunction" }).format(names);
+}
+
+/** Rows of `label  value`, with the values lined up. */
+function table(rows: readonly (readonly [string, string])[]): string[] {
+	const width = Math.max(...rows.map(([label]) => label.length));
+	return rows.map(([label, value]) => `  ${label.padEnd(width)}   ${value}`);
+}
+
+/** The line both adapters show once a paired device answered and the terminal dialog closed. */
+export function answeredOnMessage(deviceName: string): string {
+	return `📟 Answered on ${deviceName}. Carrying on!`;
+}
+
+/** What `/pager` says when a subcommand threw: the error, and a way forward. */
+export function snagMessage(error: unknown): string {
+	return `😵 /pager hit a snag: ${error instanceof Error ? error.message : String(error)}\nTry again, or run /pager help.`;
+}
+
 export class PagerCommands {
 	private stopPairing?: () => void;
 
@@ -123,10 +165,11 @@ export class PagerCommands {
 
 	async run(args: string, ctx: { ui: PagerUI }): Promise<void> {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-		switch (sub) {
+		switch (sub.toLowerCase()) {
 			case "pair":
 				return this.pair(ctx);
 			case "devices":
+			case "list":
 				return this.devices(ctx);
 			case "revoke":
 			case "unpair":
@@ -135,8 +178,13 @@ export class PagerCommands {
 				return this.status(ctx);
 			case "push":
 				return this.push(rest, ctx);
-			default:
+			case "help":
+			case "-h":
+			case "--help":
 				ctx.ui.notify(PAGER_USAGE, "info");
+				return;
+			default:
+				ctx.ui.notify(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${PAGER_USAGE}`, "warning");
 		}
 	}
 
@@ -145,8 +193,17 @@ export class PagerCommands {
 		const urls = this.bridge.urls();
 		const status = this.bridge.status();
 		if (urls.length === 0) {
-			const why = status.role === "leader" ? (status.error ?? status.note) : status.role === "follower" ? status.note : undefined;
-			ctx.ui.notify(`Devices cannot reach this computer yet. ${why ?? "Run /pager status for details."}`, "error");
+			const why = status.role === "follower" ? status.note : (status.error ?? (status.role === "leader" ? status.note : undefined));
+			ctx.ui.notify(
+				[
+					"📵 Your phone can't reach this computer yet, so there's nothing to pair with.",
+					"",
+					why ?? "The window that serves devices is still starting. Give it a second and try again.",
+					"",
+					"/pager status shows the details.",
+				].join("\n"),
+				"error",
+			);
 			return;
 		}
 		this.stopPairing?.();
@@ -159,17 +216,26 @@ export class PagerCommands {
 			keyFingerprint: this.bridge.keyFingerprint,
 			expiresAt,
 		});
-		const qr = renderUnicodeCompact(url, { ecc: "L", border: 1 }).split("\n");
+		let qr: string[];
+		try {
+			const { renderUnicodeCompact } = await loadDependency("uqr", () => import("uqr"));
+			qr = renderUnicodeCompact(url, { ecc: "L", border: 1 }).split("\n");
+		} catch (error) {
+			ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+			return;
+		}
 		const lines = [
-			"Scan with Pied Pager on your iPhone to pair it with this computer.",
+			`📟 Pair your iPhone with ${this.state.config.hostName}: open Pied Pager, tap Pair a computer, and scan this.`,
 			"",
 			...qr,
+			"",
+			// The app's typed-code screen quotes this line; keep its shape.
 			`Or enter code ${code} at ${urls[0]}`,
-			`Host key ${this.bridge.keyFingerprint} · code expires ${formatTime(expiresAt)}`,
+			`Waiting for your phone… The code works until ${formatTime(expiresAt)}. Your Apple Watch pairs through the phone.`,
 		];
 		const note = status.role === "leader" ? status.note : undefined;
-		if (note) lines.push(note);
-		lines.push("");
+		if (note) lines.push(`⚠️  ${note}`);
+		lines.push(`Host key ${this.bridge.keyFingerprint}`, "");
 		ctx.ui.setPanel(WIDGET, lines);
 
 		// A device pairing again keeps its id, so a new pairing time counts as well.
@@ -182,7 +248,7 @@ export class PagerCommands {
 				ctx.ui.notify(pairedMessage(added.map(device => device.name)), "info");
 			} else if (Date.now() > deadline) {
 				stop();
-				ctx.ui.notify("The pairing code expired. Run /pager pair for a new one.", "warning");
+				ctx.ui.notify("⌛ The pairing code ran out (they last 10 minutes, to keep strangers out). Run /pager pair for a fresh one whenever you're ready.", "warning");
 			}
 		}, POLL_MS);
 		timer.unref?.();
@@ -197,71 +263,115 @@ export class PagerCommands {
 	private devices(ctx: { ui: PagerUI }): void {
 		const devices = this.state.devices();
 		if (devices.length === 0) {
-			ctx.ui.notify("No paired devices. Run /pager pair to add one.", "info");
+			ctx.ui.notify("📱 Nothing paired yet. Run /pager pair, scan the code with your iPhone, and you're set.", "info");
 			return;
 		}
-		ctx.ui.notify(["Paired devices:", ...devices.map(describe)].join("\n"), "info");
+		ctx.ui.notify(
+			[`📱 ${count(devices.length, "paired device")}`, "", ...table(devices.map(describe)), "", "To unpair one: /pager revoke <name>"].join("\n"),
+			"info",
+		);
 	}
 
 	private revoke(query: string, ctx: { ui: PagerUI }): void {
+		const names = this.state.devices().map(device => device.name);
+		const paired = names.length > 0 ? ` Paired now: ${listNames(names)}.` : " Nothing is paired right now.";
 		if (!query) {
-			ctx.ui.notify("Name the device to unpair: /pager revoke <name or id>", "warning");
+			ctx.ui.notify(`Which device should go? /pager revoke <name or id>.${paired}`, "warning");
 			return;
 		}
 		const removed = this.state.revoke(query);
 		if (removed.length === 0) {
-			ctx.ui.notify(`No paired device matches "${query}". Run /pager devices to see them.`, "warning");
+			ctx.ui.notify(`No paired device goes by "${query}".${paired}`, "warning");
 			return;
 		}
-		ctx.ui.notify(`Unpaired ${removed.map(device => device.name).join(", ")}. It can no longer see or answer questions.`, "info");
+		const pronoun = removed.length === 1 ? "It" : "They";
+		ctx.ui.notify(
+			`👋 Unpaired ${listNames(removed.map(device => device.name))}. ${pronoun} can no longer see or answer this computer's questions. Changed your mind? Pair again with /pager pair.`,
+			"info",
+		);
 	}
 
 	private async status(ctx: { ui: PagerUI }): Promise<void> {
 		await this.bridge.start();
 		const status = this.bridge.status();
-		const lines: string[] = [];
+		const devices = this.state.devices();
+		const open = this.book.open().length;
+		const warnings: string[] = [];
+		let reach: string;
 		if (status.role === "leader") {
-			lines.push(status.urls.length > 0 ? `Devices connect to ${status.urls.join(", ")}` : "Devices cannot connect.");
-			if (status.error) lines.push(status.error);
-			if (status.note) lines.push(status.note);
+			reach = status.urls.length > 0 ? status.urls.join(", ") : "nowhere yet";
+			if (status.error) warnings.push(status.error);
+			if (status.note) warnings.push(status.note);
 		} else if (status.role === "follower") {
-			lines.push("Another agent window on this computer serves devices; this one's questions go through it.");
-			if (status.urls.length > 0) lines.push(`Devices connect to ${status.urls.join(", ")}`);
-			if (status.note) lines.push(status.note);
-		} else lines.push("Not connected. Retrying.");
-		const devices = this.state.devices().length;
-		lines.push(`${devices} paired ${devices === 1 ? "device" : "devices"} · ${this.book.open().length} open in this session`);
-		lines.push(`Host key ${this.bridge.keyFingerprint}`);
-		lines.push(this.pushSummary());
-		ctx.ui.notify(lines.join("\n"), status.role === "offline" || (status.role === "leader" && status.error) || (status.role === "follower" && status.note) ? "warning" : "info");
+			reach = status.urls.length > 0 ? `${status.urls.join(", ")} (served by another agent window)` : "another agent window serves devices";
+			if (status.note) warnings.push(status.note);
+		} else {
+			if (status.error) {
+				reach = "nowhere until setup is finished";
+				warnings.push(status.error);
+			} else {
+				reach = "reconnecting…";
+				warnings.push("Lost touch with the agent window that serves devices. Retrying on its own.");
+			}
+		}
+		const lines = [
+			`📟 Pied Pager on ${this.state.config.hostName}`,
+			"",
+			...table([
+				["Reachable at", reach],
+				["Paired", devices.length > 0 ? listNames(devices.map(device => device.name)) : "nothing yet"],
+				["Waiting", open > 0 ? `${count(open, "question")} in this window` : "no questions right now"],
+				["Push banners", this.pushSummary()],
+				["Host key", this.bridge.keyFingerprint],
+			]),
+		];
+		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
+		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
+		else if (!this.state.apns()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
+		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
 	}
 
+	/** One line on push banners, for `/pager status` and `/pager push`. */
 	private pushSummary(): string {
 		const credentials = this.state.apns();
-		if (!credentials) return "Push banners: not set up yet. Run /pager push to see how.";
+		if (!credentials) return "not set up yet";
 		const ready = this.state.devices().filter(device => device.push).length;
 		const error = this.bridge.pushError;
-		return `Push banners: on (key ${credentials.keyId}) · ${ready} ${ready === 1 ? "device" : "devices"} listening${error ? `\n${error}` : ""}`;
+		return `on (key ${credentials.keyId}) · ${count(ready, "device")} listening${error ? ` · ⚠️  ${error}` : ""}`;
 	}
 
 	private async push(args: string[], ctx: { ui: PagerUI }): Promise<void> {
 		const [sub, ...rest] = args;
 		if (sub === "setup") return this.pushSetup(rest, ctx);
 		if (sub === "test") return this.pushTest(ctx);
-		const lines = [this.pushSummary()];
-		for (const device of this.state.devices()) {
-			lines.push(`  ${device.name}: ${device.push ? `listening (${device.push.environment === "development" ? "Xcode build" : "App Store build"})` : "notifications not turned on in the app"}`);
+		const lines = [`🔔 Push banners: ${this.pushSummary()}`];
+		const devices = this.state.devices();
+		if (devices.length > 0) {
+			lines.push(
+				"",
+				...table(
+					devices.map(device => [
+						device.name,
+						device.push
+							? `listening (${device.push.environment === "development" ? "Xcode build" : "App Store build"})`
+							: "notifications not turned on in the app yet",
+					]),
+				),
+			);
 		}
 		if (!this.state.apns()) {
 			lines.push(
 				"",
-				"To page your iPhone even when Pied Pager is closed, this computer needs an APNs key from your Apple Developer account:",
-				"  1. developer.apple.com → Certificates, IDs & Profiles → Keys → +, tick Apple Push Notifications service (APNs), download AuthKey_KEYID.p8.",
+				"To page your iPhone even when Pied Pager is closed, this computer needs an APNs key from your Apple Developer account. Three steps:",
+				"",
+				"  1. On developer.apple.com, open Certificates, IDs & Profiles → Keys → +.",
+				"     Tick Apple Push Notifications service (APNs) and download AuthKey_KEYID.p8.",
 				`  2. ${PUSH_USAGE}`,
 				"  3. /pager push test",
-				`The whole walkthrough is in ${PUSH_GUIDE}.`,
+				"",
+				`The full walkthrough: ${PUSH_GUIDE}`,
 			);
-		} else lines.push("", "/pager push test sends a test banner. /pager push setup replaces the key.");
+		} else lines.push("", "/pager push test sends a test banner. /pager push setup swaps in a new key.");
 		ctx.ui.notify(lines.join("\n"), "info");
 	}
 
@@ -282,20 +392,40 @@ export class PagerCommands {
 		}
 		const raw = tokens.join(" ").replace(/^["']|["']$/g, "");
 		if (!raw || !teamId) {
-			ctx.ui.notify(`Usage: ${PUSH_USAGE}\nThe Team ID is the 10-character code on developer.apple.com under Membership.`, "warning");
+			ctx.ui.notify(
+				[
+					`Usage: ${PUSH_USAGE}`,
+					"",
+					"Your Team ID is the 10-character code under Membership on developer.apple.com.",
+					"Tip: drag the .p8 file into the terminal to type its path.",
+				].join("\n"),
+				"warning",
+			);
 			return;
 		}
 		const file = path.resolve(raw.replace(/^~(?=$|\/)/, os.homedir()));
 		keyId ??= /AuthKey_([A-Z0-9]{10})\.p8$/i.exec(path.basename(file))?.[1]?.toUpperCase();
 		if (!keyId) {
-			ctx.ui.notify(`Couldn't tell the Key ID from the file name. Add it at the end: ${PUSH_USAGE}`, "warning");
+			ctx.ui.notify(
+				`The Key ID usually hides in the file name (AuthKey_KEYID.p8), but this one was renamed. Add it at the end:\n${PUSH_USAGE}`,
+				"warning",
+			);
 			return;
 		}
 		let privateKey: string;
 		try {
 			privateKey = fs.readFileSync(file, "utf8");
-		} catch {
-			ctx.ui.notify(`Couldn't read ${file}.`, "error");
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			const why =
+				code === "ENOENT"
+					? "There's no file there. Check the path, or drag the file into the terminal to type it."
+					: code === "EISDIR"
+						? "That's a folder. Point at the .p8 file inside it."
+						: code === "EACCES"
+							? "This computer won't let Pied Pager read it. Check the file's permissions."
+							: (error as Error).message;
+			ctx.ui.notify(`Couldn't read ${file}.\n${why}`, "error");
 			return;
 		}
 		const problem = checkApnsKey(privateKey);
@@ -305,24 +435,32 @@ export class PagerCommands {
 		}
 		this.state.saveApns({ teamId, keyId, privateKey });
 		ctx.ui.notify(
-			`🔑 Key ${keyId} for team ${teamId} is tucked away in ${path.join(this.state.home, "apns.json")}. Pied Pager can now page you even when the app is closed. Try /pager push test. (You can delete the downloaded .p8 now, or keep it somewhere safe.)`,
+			[
+				`🔑 Got it! Key ${keyId} for team ${teamId} is tucked away in ${path.join(this.state.home, "apns.json")}.`,
+				"Pied Pager can now page you even when the app is closed. Try /pager push test.",
+				"",
+				"You can delete the downloaded .p8 now, or keep it somewhere safe.",
+			].join("\n"),
 			"info",
 		);
 	}
 
 	private async pushTest(ctx: { ui: PagerUI }): Promise<void> {
 		if (!this.state.apns()) {
-			ctx.ui.notify(`This computer has no APNs key yet. Run /pager push for how to add one.`, "warning");
+			ctx.ui.notify("This computer has no APNs key yet, so it can't send banners. /pager push shows how to add one.", "warning");
 			return;
 		}
 		const reports = await this.bridge.testPush();
 		if (reports.length === 0) {
-			ctx.ui.notify("No device is listening yet. Open Pied Pager on your iPhone and allow notifications, then try again.", "warning");
+			ctx.ui.notify("No device is listening yet. Open Pied Pager on your iPhone, allow notifications, then try again.", "warning");
 			return;
 		}
-		const lines = reports.map(({ device, result }) => (result.ok ? `  🎵 ${device}: sent` : `  ${device}: ${describeFailure(result)}`));
+		const lines = reports.map(({ device, result }) => (result.ok ? `  🎵 ${device}: sent` : `  ⚠️  ${device}: ${describeFailure(result)}`));
 		const ok = reports.every(report => report.result.ok);
-		ctx.ui.notify([ok ? "Test banner on its way!" : "Some test banners didn't go out:", ...lines].join("\n"), ok ? "info" : "warning");
+		ctx.ui.notify(
+			[ok ? "🎺 Test banner on its way! Check your iPhone." : "Some test banners didn't go out:", "", ...lines].join("\n"),
+			ok ? "info" : "warning",
+		);
 	}
 
 	dispose(): void {
@@ -330,6 +468,7 @@ export class PagerCommands {
 	}
 }
 
-function describe(device: PairedDevice): string {
-	return `  ${device.name} (${device.deviceId.slice(0, 8)}) · paired ${new Date(device.pairedAt).toLocaleDateString()}`;
+function describe(device: PairedDevice): [string, string] {
+	const push = device.push ? " · 🔔 banners on" : "";
+	return [device.name, `${device.deviceId.slice(0, 8)} · paired ${sinceDay(device.pairedAt)}${push}`];
 }

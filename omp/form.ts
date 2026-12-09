@@ -109,7 +109,7 @@ export function parseAsk(html: string): ParsedAsk | undefined {
  */
 export function checkAnswer(parsed: Pick<ParsedAsk, "form">, raw: unknown): AnswerCheck {
 	const errors: Record<string, string> = {};
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: { "": "Answer must be an object" } };
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: { "": "That answer came through garbled. Try sending it again." } };
 	const input = raw as Record<string, unknown>;
 	const data: FormData = Object.create(null);
 	for (const [name, value] of parsed.form.hidden) data[name] = value;
@@ -122,7 +122,7 @@ export function checkAnswer(parsed: Pick<ParsedAsk, "form">, raw: unknown): Answ
 		const value = input[field.name];
 		if (field.kind === "text") {
 			if (value !== undefined && typeof value !== "string" && typeof value !== "number") {
-				errors[field.name] = "Expected text";
+				errors[field.name] = "Type your answer here.";
 				continue;
 			}
 			const text = value === undefined ? "" : String(value);
@@ -142,13 +142,13 @@ export function checkAnswer(parsed: Pick<ParsedAsk, "form">, raw: unknown): Answ
 		else if (arrayChoice && Array.isArray(value) && value.every(item => typeof item === "string")) picked = value;
 		else if (!arrayChoice && typeof value === "string") picked = [value];
 		else {
-			errors[field.name] = arrayChoice ? "Expected a list of choices" : "Expected one choice";
+			errors[field.name] = arrayChoice ? "Pick from the options." : "Pick one of the options.";
 			continue;
 		}
 		const unknown = picked.filter(item => !allowed.has(item));
 		// The UI's "Other" answer contributes one free-text value; anything else must be an offered option.
 		if (unknown.length > (field.other ? 1 : 0) || unknown.some(item => item.trim() === "")) {
-			errors[field.name] = "Not one of the options";
+			errors[field.name] = field.other ? "Pick from the options, or type one answer of your own." : "That isn't one of the options. Pick from the list.";
 			continue;
 		}
 		const cleaned = picked.map(item => (allowed.has(item) ? item : item.trim()));
@@ -167,14 +167,14 @@ export function checkAnswer(parsed: Pick<ParsedAsk, "form">, raw: unknown): Answ
 		const value = input[card.name];
 		if (value === undefined || value === null) continue;
 		if (typeof value !== "boolean") {
-			errors[card.name] = "Expected true or false";
+			errors[card.name] = "Sort this card one way or the other.";
 			continue;
 		}
 		data[card.name] = value;
 	}
 
 	for (const name of Object.keys(input)) {
-		if (!known.has(name)) errors[name] = "Not a control of this form";
+		if (!known.has(name)) errors[name] = "This question isn't part of the ask any more.";
 	}
 	return Object.keys(errors).length > 0 ? { ok: false, errors } : { ok: true, data: { ...data } };
 }

@@ -9,6 +9,7 @@
  * {@link RequestBook} decides them.
  */
 import * as os from "node:os";
+import { MissingDependencyError } from "./deps";
 import { hostCertificate, keyFingerprint, normalizeCode, sha256Hex, Signer, verify } from "./crypto";
 import {
 	type AnswerSubmission,
@@ -61,6 +62,19 @@ export interface ListenPlan {
 	note?: string;
 }
 
+/** Why the device server couldn't open its port, and what to do about it. */
+function listenFailure(hostname: string, port: number, error: unknown): string {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	const detail = error instanceof Error ? error.message : String(error);
+	if (code === "EADDRINUSE" || /in use/i.test(detail)) {
+		return `Port ${port} on ${hostname} is already taken by another program. Close it, or pick another "port" in Pied Pager's config.json and restart your agent windows.`;
+	}
+	if (code === "EADDRNOTAVAIL") {
+		return `This computer has no address ${hostname} right now. Check "listen" in Pied Pager's config.json, or set it back to "auto".`;
+	}
+	return `Couldn't listen on ${hostname}:${port}: ${detail}`;
+}
+
 export function listenPlan(config: Pick<HostConfig, "listen" | "port">, addresses = ipv4Addresses()): ListenPlan {
 	const url = (host: string) => `https://${host}:${config.port}`;
 	const tailscale = addresses.filter(isTailscaleAddress);
@@ -70,11 +84,11 @@ export function listenPlan(config: Pick<HostConfig, "listen" | "port">, addresse
 			return {
 				hosts: ["127.0.0.1"],
 				urls: [url("127.0.0.1")],
-				note: "Tailscale is not running, so only this computer can connect. Start Tailscale, or set listen to \"lan\".",
+				note: "Tailscale isn't running, so only this computer can connect. Start Tailscale to reach your phone from anywhere, or set \"listen\": \"lan\" in Pied Pager's config.json to use your home network. Then restart your agent windows.",
 			};
 		case "tailscale":
 			if (tailscale.length > 0) return { hosts: [tailscale[0]!], urls: [url(tailscale[0]!)] };
-			return { hosts: [], urls: [], note: "Tailscale is not running, so devices cannot connect." };
+			return { hosts: [], urls: [], note: "Tailscale isn't running, so devices can't connect. Start Tailscale, then restart your agent windows." };
 		case "lan": {
 			const ordered = [...tailscale, ...addresses.filter(address => !isTailscaleAddress(address))];
 			return { hosts: ["0.0.0.0"], urls: ordered.map(url) };
@@ -184,7 +198,9 @@ export class Hub {
 				message: (socket, raw) => hub.onAgentMessage(socket, raw),
 				close: socket => hub.onAgentClose(socket),
 			});
-		} catch {
+		} catch (error) {
+			// A missing install isn't another process leading; say so rather than follow nobody.
+			if (error instanceof MissingDependencyError) throw error;
 			return undefined;
 		}
 		const tls = hub.plan.hosts.length > 0 ? hostCertificate(state.hostKey) : undefined;
@@ -200,10 +216,10 @@ export class Hub {
 					}),
 				);
 			} catch (error) {
-				hub.deviceError = `Could not listen on ${hostname}:${state.config.port}: ${error instanceof Error ? error.message : error}`;
+				hub.deviceError = listenFailure(hostname, state.config.port, error);
 			}
 		}
-		if (hub.plan.hosts.length > 0 && hub.deviceServers.length === 0 && !hub.deviceError) hub.deviceError = "Not listening";
+		if (hub.plan.hosts.length > 0 && hub.deviceServers.length === 0 && !hub.deviceError) hub.deviceError = "Devices can't connect: Pied Pager isn't listening for them. Restart this window to try again.";
 		hub.pinger = setInterval(() => hub.ping(), PING_MS);
 		hub.pinger.unref?.();
 		return hub;
@@ -511,12 +527,12 @@ export class Hub {
 
 const WELCOME_WAIT_MS = 1000;
 const OUTDATED_LEADER =
-	"Another agent window serves devices with an older Pied Pager, which devices can't use. Restart that window.";
+	"Another agent window serves devices with an older Pied Pager that your devices can't talk to. Restart that window and they'll pick up the new one.";
 
 export type BridgeStatus =
 	| { role: "leader"; urls: string[]; note?: string; error?: string }
 	| { role: "follower"; urls: string[]; note?: string }
-	| { role: "offline" };
+	| { role: "offline"; error?: string };
 
 /**
  * Connects this process's {@link RequestBook} to the computer's hub, leading it when no other process
@@ -532,6 +548,8 @@ export class Bridge {
 	private readonly localOwner: Owner;
 	private unsubscribe?: () => void;
 	private connecting?: Promise<void>;
+	/** Why this process can neither lead nor follow until the user fixes something (a missing install). */
+	private startError?: string;
 
 	constructor(
 		private readonly state: HostState,
@@ -573,7 +591,20 @@ export class Bridge {
 				? { role: "follower", urls: this.leaderUrls }
 				: { role: "follower", urls: [], note: OUTDATED_LEADER };
 		}
-		return { role: "offline" };
+		return { role: "offline", error: this.startError };
+	}
+
+	/**
+	 * Whether paired devices can reach this computer right now: `unreachable` when nothing serves them
+	 * or the listen plan fell back to this computer alone (e.g. `auto` without Tailscale), `unknown`
+	 * while starting or between leaders.
+	 */
+	reach(): "reachable" | "unreachable" | "unknown" {
+		const status = this.status();
+		if (status.role === "offline") return status.error ? "unreachable" : "unknown";
+		if (status.role === "follower" && !this.leaderUrls) return "unknown";
+		if (status.urls.length === 0 || (status.role === "leader" && status.note)) return "unreachable";
+		return "reachable";
 	}
 
 	/** Base URLs a device can use, from whichever process leads. */
@@ -584,7 +615,7 @@ export class Bridge {
 	start(): Promise<void> {
 		this.unsubscribe ??= this.book.subscribe(request => this.forward(request));
 		// Already leading or following: nothing to do. Elections happen only when neither holds.
-		if (this.hub || this.socket?.readyState === WebSocket.OPEN) return Promise.resolve();
+		if (this.hub || this.socket?.readyState === WebSocket.OPEN || this.startError) return Promise.resolve();
 		this.connecting ??= this.connect().finally(() => (this.connecting = undefined));
 		return this.connecting;
 	}
@@ -621,7 +652,14 @@ export class Bridge {
 	private async connect(): Promise<void> {
 		if (this.stopped) return;
 		clearTimeout(this.retry);
-		const hub = await Hub.tryLead(this.state, this.signer, this.pushSender);
+		let hub: Hub | undefined;
+		try {
+			hub = await Hub.tryLead(this.state, this.signer, this.pushSender);
+		} catch (error) {
+			if (!(error instanceof MissingDependencyError)) throw error;
+			this.startError = error.message;
+			return;
+		}
 		if (this.stopped) {
 			hub?.stop();
 			return;

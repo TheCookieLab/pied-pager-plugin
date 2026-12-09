@@ -52,7 +52,7 @@ export function startRuntime(): RuntimeHandle {
 		ready,
 		current: () => (shut ? undefined : loaded),
 		failureText: () =>
-			failure === undefined ? undefined : `Pied Pager could not start: ${failure instanceof Error ? failure.message : String(failure)}`,
+			failure === undefined ? undefined : `😵 Pied Pager couldn't start: ${failure instanceof Error ? failure.message : String(failure)}\nQuestions still work right here in the terminal; they just won't reach your devices. Restarting this window tries again.`,
 		shutdown: () => {
 			if (shut) return;
 			shut = true;

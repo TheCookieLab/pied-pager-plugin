@@ -19,6 +19,19 @@ export interface AskDeps {
 	onRemoteAnswer?(deviceName: string, ctx: ExtensionContext): void;
 	/** Called before each ask, so the bridge is running by the time a request is published. */
 	ensureStarted?(): void;
+	/**
+	 * The paired devices, and whether they can reach this computer right now, so the dialog tells the
+	 * user truthfully whether they can answer elsewhere.
+	 */
+	devices?(): { names: string[]; reach: "reachable" | "unreachable" | "unknown" };
+}
+
+/** The line under the first question: whether paired devices can answer it too. */
+export function devicesNote(names: readonly string[], reach: "reachable" | "unreachable" | "unknown" = "reachable"): string | undefined {
+	if (names.length === 0 || reach === "unknown") return undefined;
+	if (reach === "unreachable") return "📵 Your paired devices can't reach this computer right now (/pager status says why), so answer here.";
+	const shown = names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} more`] : names;
+	return `📟 Also on ${new Intl.ListFormat("en", { type: "disjunction" }).format(shown)}. Answer wherever's handy.`;
 }
 
 const DESCRIPTION = [
@@ -43,7 +56,9 @@ export function createAskTool(deps: AskDeps): ToolDefinition<typeof AskParams, P
 			if (!ctx.hasUI) throw new Error("ask needs an interactive session: nobody is here to answer.");
 			const question = buildQuestion(params);
 			const book = deps.book();
-			const local = (dialog: AbortSignal) => askInTerminal(ctx.ui, question, dialog);
+			const devices = book ? deps.devices?.() : undefined;
+			const note = devices ? devicesNote(devices.names, devices.reach) : undefined;
+			const local = (dialog: AbortSignal) => askInTerminal(ctx.ui, question, dialog, note);
 			const localResult = (data: FormData | undefined) => (data ? answerResult(data) : cancelledResult());
 
 			if (!book) {

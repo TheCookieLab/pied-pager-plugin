@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { PagerCommands, pagerCompletions, pairedMessage, pairingUrl } from "../../core/commands";
+import { answeredOnMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../core/commands";
 import { Bridge } from "../../core/hub";
 import { RequestBook } from "../../core/requests";
 import { ompPagerUI } from "../../omp/ui";
@@ -55,11 +55,13 @@ describe("/pager", () => {
 		const ui = fakeUi();
 		await commands.run("pair", ui.ctx);
 		const lines = ui.widgets.get("pied-pager-pair")!;
-		expect(lines[0]).toContain("Scan with Pied Pager");
+		expect(lines[0]).toContain("📟 Pair your iPhone with");
+		expect(lines[0]).toContain("Pair a computer");
 		// A blank row on each side of the QR code block keeps it apart from the text and the editor.
 		expect(lines[1]).toBe("");
 		expect(lines.at(-1)).toBe("");
 		expect(lines.at(-2)).toContain("Host key");
+		expect(lines.find(line => line.startsWith("Waiting for your phone"))).toContain("Apple Watch");
 		const codeLine = lines.find(line => line.startsWith("Or enter code"))!;
 		const code = codeLine.split(" ")[3]!;
 
@@ -81,20 +83,32 @@ describe("/pager", () => {
 		const { state, commands } = await setup();
 		const ui = fakeUi();
 		await commands.run("devices", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("No paired devices");
+		expect(ui.notes.pop()!.text).toContain("Nothing paired yet");
 		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
 		await commands.run("devices", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("iPhone (abcdef12)");
+		const listed = ui.notes.pop()!.text;
+		expect(listed).toContain("📱 1 paired device\n");
+		expect(listed).toMatch(/ {2}iPhone {3}abcdef12 · paired today/);
 		await commands.run("revoke", ui.ctx);
-		expect(ui.notes.pop()!.level).toBe("warning");
+		const which = ui.notes.pop()!;
+		expect(which.level).toBe("warning");
+		expect(which.text).toContain("Paired now: iPhone.");
+		await commands.run("revoke ipad", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain('No paired device goes by "ipad"');
 		await commands.run("revoke iphone", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("Unpaired iPhone");
+		expect(ui.notes.pop()!.text).toContain("👋 Unpaired iPhone. It can no longer");
 		await commands.run("", ui.ctx);
 		const status = ui.notes.pop()!.text;
-		expect(status).toContain("Devices connect to https://127.0.0.1:");
-		expect(status).toContain("0 paired devices");
+		expect(status).toMatch(/Reachable at +https:\/\/127\.0\.0\.1:/);
+		expect(status).toMatch(/Paired +nothing yet/);
+		expect(status).toContain("Next: /pager pair");
 		await commands.run("bogus", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("/pager pair");
+		const unknown = ui.notes.pop()!;
+		expect(unknown.level).toBe("warning");
+		expect(unknown.text).toContain(`/pager doesn't know "bogus"`);
+		expect(unknown.text).toContain("/pager pair");
+		await commands.run("help", ui.ctx);
+		expect(ui.notes.pop()!.text).toStartWith("📟 Pied Pager:");
 	});
 
 	test("celebrates every new device by name, with the app's name", () => {
@@ -110,7 +124,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "push "]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "push ", "help"]);
 		expect(pagerCompletions("push ", devices)!.map(item => item.value)).toEqual(["push setup ", "push test"]);
 		expect(pagerCompletions("push t", devices)!.map(item => item.value)).toEqual(["push test"]);
 		expect(pagerCompletions("re", devices)!.map(item => item.label)).toEqual(["revoke <name>"]);
@@ -119,5 +133,26 @@ describe("/pager", () => {
 		expect(pagerCompletions("unpair wa", devices)!.map(item => item.value)).toEqual(["unpair Watch"]);
 		expect(pagerCompletions("revoke ", [])).toBeNull();
 		expect(pagerCompletions("pair now", devices)).toBeNull();
+	});
+});
+
+describe("/pager copy", () => {
+	test("says when a device paired in words, not dates, for the first week", () => {
+		const now = new Date(2026, 11, 9, 15, 0);
+		expect(sinceDay(new Date(2026, 11, 9, 8, 0).toISOString(), now)).toBe("today");
+		expect(sinceDay(new Date(2026, 11, 8, 23, 0).toISOString(), now)).toBe("yesterday");
+		expect(sinceDay(new Date(2026, 11, 5, 12, 0).toISOString(), now)).toBe("4 days ago");
+		expect(sinceDay(new Date(2026, 10, 1, 12, 0).toISOString(), now)).toStartWith("on ");
+	});
+
+	test("cheers a device answer the same way in both harnesses", () => {
+		expect(answeredOnMessage("Watch")).toBe("📟 Answered on Watch. Carrying on!");
+	});
+
+	test("lines the usage up so the descriptions form one column", () => {
+		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
+		expect(rows.length).toBe(6);
+		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
+		expect(new Set(starts).size).toBe(1);
 	});
 });

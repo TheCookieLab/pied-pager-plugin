@@ -191,18 +191,18 @@ export function describeFailure(result: Exclude<PushResult, { ok: true }>): stri
 	switch (result.reason) {
 		case "InvalidProviderToken":
 		case "MissingProviderToken":
-			return "Apple didn't accept the APNs key. Check the Team ID and Key ID, then run /pager push setup again.";
+			return "Apple didn't accept the APNs key. Double-check the Team ID and Key ID, then run /pager push setup again.";
 		case "TopicDisallowed":
-			return "That APNs key can't send for Pied Pager's bundle id. Make sure it comes from the same team that signs the app.";
+			return "That APNs key can't send for Pied Pager. Make sure it comes from the same Apple Developer team that signs the app.";
 		case "BadDeviceToken":
 		case "DeviceTokenNotForTopic":
 		case "Unregistered":
-			return "A device's push address went stale. It registers again the next time Pied Pager opens.";
+			return "A device's push address went stale. Open Pied Pager on it once and it signs up again.";
 		case "TooManyProviderTokenUpdates":
 		case "TooManyRequests":
-			return "Apple asked Pied Pager to slow down. Pushes resume on their own.";
+			return "Apple asked Pied Pager to slow down for a bit. Banners resume on their own.";
 		default:
-			return result.status === 0 ? `Couldn't reach Apple's push service (${result.reason}).` : `Apple said ${result.reason} (${result.status}).`;
+			return result.status === 0 ? `Couldn't reach Apple's push service (${result.reason}). Is this computer online?` : `Apple turned the banner down: ${result.reason} (HTTP ${result.status}).`;
 	}
 }
 
@@ -236,7 +236,7 @@ function pickFor(requestId: string, count: number): number {
 
 /** The banner for a new question. With `preview` off it says only that a question is waiting. */
 export function questionAlert(request: PendingRequest, preview: boolean, pick = pickFor(request.requestId, TITLES.length)): ApnsAlert {
-	const project = request.origin.project || "Oh My Pi";
+	const project = request.origin.project || "Your agent";
 	const title = TITLES[pick % TITLES.length]!(project);
 	const subtitle = request.origin.subagent ? `A helper agent on ${request.origin.hostName}` : `On ${request.origin.hostName}`;
 	if (!preview) return { title, subtitle, body: "Something needs your call. Tap to answer from right here." };
@@ -281,7 +281,7 @@ export function testMessage(hostName: string, badge: number): ApnsMessage {
 				alert: {
 					title: "🎵 Testing, testing… 1, 2, 3",
 					subtitle: `From ${hostName}`,
-					body: "Pied Pager is piping hot. When Oh My Pi has a question, it lands right here.",
+					body: "Pied Pager is piping hot. When your agent has a question, it lands right here.",
 				},
 				badge,
 				sound: "default",

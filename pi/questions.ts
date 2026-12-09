@@ -169,14 +169,14 @@ export function buildQuestion(args: AskArgs): PiQuestion {
 
 /** Check a device's answer the way the terminal dialog constrains one. */
 export function checkAnswer(fields: readonly PiField[], raw: unknown): AnswerCheck {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: { "": "Answer must be an object" } };
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: { "": "That answer came through garbled. Try sending it again." } };
 	const input = raw as Record<string, unknown>;
 	const errors: Record<string, string> = {};
 	const data: FormData = {};
 	for (const field of fields) {
 		const value = input[field.id];
 		if (!field.options) {
-			if (typeof value !== "string" || value.trim() === "") errors[field.id] = "Type an answer";
+			if (typeof value !== "string" || value.trim() === "") errors[field.id] = "This one needs an answer.";
 			else data[field.id] = value.trim();
 			continue;
 		}
@@ -186,18 +186,18 @@ export function checkAnswer(fields: readonly PiField[], raw: unknown): AnswerChe
 			if (value === undefined || value === null) picked = [];
 			else if (Array.isArray(value) && value.every(item => typeof item === "string")) picked = value;
 			else {
-				errors[field.id] = "Expected a list of choices";
+				errors[field.id] = "Pick from the options.";
 				continue;
 			}
 		} else if (typeof value === "string") picked = [value];
 		else {
-			errors[field.id] = "Pick one";
+			errors[field.id] = "Pick one of the options.";
 			continue;
 		}
 		const typed = picked.filter(item => !allowed.has(item));
 		// A typed "something else" answer stands in for one option, where the question allows it.
 		if (typed.length > (field.other ? 1 : 0) || typed.some(item => item.trim() === "")) {
-			errors[field.id] = "Not one of the options";
+			errors[field.id] = field.other ? "Pick from the options, or type one answer of your own." : "That isn't one of the options. Pick from the list.";
 			continue;
 		}
 		const cleaned = picked.map(item => (allowed.has(item) ? item : item.trim()));
@@ -205,7 +205,7 @@ export function checkAnswer(fields: readonly PiField[], raw: unknown): AnswerChe
 		data[field.id] = answer;
 	}
 	for (const name of Object.keys(input)) {
-		if (!fields.some(field => field.id === name)) errors[name] = "Not a question of this ask";
+		if (!fields.some(field => field.id === name)) errors[name] = "This question isn't part of the ask any more.";
 	}
 	return Object.keys(errors).length > 0 ? { ok: false, errors } : { ok: true, data };
 }

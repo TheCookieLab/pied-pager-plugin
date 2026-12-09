@@ -14,12 +14,13 @@ export interface DialogUI {
 const OTHER = "✎ Something else…";
 const DONE = "✓ Done";
 
-function heading(question: PiQuestion, field: PiField, index: number): string {
+function heading(question: PiQuestion, field: PiField, index: number, note?: string): string {
 	const count = question.fields.length > 1 ? ` (${index + 1} of ${question.fields.length})` : "";
 	const lines = [];
 	if (question.title && index === 0) lines.push(question.title, "");
 	lines.push(`${field.question}${count}`);
 	if (field.context) lines.push("", field.context);
+	if (note && index === 0) lines.push("", note);
 	return lines.join("\n");
 }
 
@@ -40,11 +41,14 @@ function stopIfAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("Dialog closed");
 }
 
-/** Ask every question in the terminal. Undefined when the user closed the dialog. */
-export async function askInTerminal(ui: DialogUI, question: PiQuestion, signal: AbortSignal): Promise<FormData | undefined> {
+/**
+ * Ask every question in the terminal. Undefined when the user closed the dialog. `note` goes under the
+ * first question, e.g. that paired devices can answer it too.
+ */
+export async function askInTerminal(ui: DialogUI, question: PiQuestion, signal: AbortSignal, note?: string): Promise<FormData | undefined> {
 	const data: FormData = {};
 	for (const [index, field] of question.fields.entries()) {
-		const title = heading(question, field, index);
+		const title = heading(question, field, index, note);
 		const answer = field.options
 			? field.multi
 				? await pickSeveral(ui, field, title, signal)
@@ -90,7 +94,7 @@ async function pickSeveral(ui: DialogUI, field: PiField, title: string, signal: 
 		const count = answer().length;
 		const done = count > 0 ? `${DONE} (${count} picked)` : DONE;
 		entries.push(done);
-		const choice = await ui.select(`${title}\n\nPick any, then Done.`, entries, { signal });
+		const choice = await ui.select(`${title}\n\nPick as many as you like, then Done.`, entries, { signal });
 		if (choice === undefined || signal.aborted) return undefined;
 		if (choice === done) return answer();
 		const index = entries.indexOf(choice);

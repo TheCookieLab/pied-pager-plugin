@@ -289,3 +289,23 @@ describe("hub", () => {
 		expect((await device.call(base, "GET", "/v1/requests")).status).toBe(401);
 	});
 });
+
+describe("reach", () => {
+	test("says whether paired devices can get here, and never guesses while starting", async () => {
+		const reachable = await testState();
+		const bridge = await Bridge.create(reachable, new RequestBook({ hostId: reachable.config.hostId, hostName: "Test Mac" }));
+		// Tailscale never runs in tests, so `tailscale` can't serve anyone.
+		const lonely = await testState({ listen: "tailscale" });
+		const stranded = await Bridge.create(lonely, new RequestBook({ hostId: lonely.config.hostId, hostName: "Test Mac" }));
+		try {
+			expect(bridge.reach()).toBe("unknown");
+			await bridge.start();
+			expect(bridge.reach()).toBe("reachable");
+			await stranded.start();
+			expect(stranded.reach()).toBe("unreachable");
+		} finally {
+			bridge.stop();
+			stranded.stop();
+		}
+	});
+});

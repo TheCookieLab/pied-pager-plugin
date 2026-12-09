@@ -48,7 +48,12 @@ describe("Pi questions", () => {
 		const bad = question.check({ db: ["sqlite"], extras: ["Logs"], name: "", stray: 1 });
 		expect(bad).toEqual({
 			ok: false,
-			errors: { db: "Pick one", extras: "Not one of the options", name: "Type an answer", stray: "Not a question of this ask" },
+			errors: {
+				db: "Pick one of the options.",
+				extras: "That isn't one of the options. Pick from the list.",
+				name: "This one needs an answer.",
+				stray: "This question isn't part of the ask any more.",
+			},
 		});
 		expect(question.check([]).ok).toBe(false);
 	});

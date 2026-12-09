@@ -118,7 +118,7 @@ describe("Pied Pager in a real Pi (Node.js)", () => {
 		pi.send({ id: "go", type: "prompt", message: "Set up storage" });
 
 		const dialog = await pi.find(line => line.method === "select");
-		expect(dialog.title).toBe("Which database?");
+		expect(dialog.title).toBe("Which database?\n\n📟 Also on Test iPhone. Answer wherever's handy.");
 		expect(dialog.options).toEqual(["Postgres (recommended)", "SQLite", "✎ Something else…"]);
 		const opened = (await events.next("request")) as Extract<HostEvent, { type: "request" }>;
 		expect(opened.request.origin).toMatchObject({ hostName: "Pi Test Mac", subagent: false });
@@ -126,7 +126,7 @@ describe("Pied Pager in a real Pi (Node.js)", () => {
 
 		const receipt = await phone.answer(baseUrl, opened.request.requestId, opened.request.revision, { db: "sqlite" });
 		expect(receipt.status).toBe("accepted");
-		await pi.find(line => line.method === "notify" && line.message === "📟 Answered on Test iPhone");
+		await pi.find(line => line.method === "notify" && line.message === "📟 Answered on Test iPhone. Carrying on!");
 		const reply = await pi.find(line => line.type === "message_end" && JSON.stringify(line).includes("Model saw:"));
 		expect(JSON.stringify(reply)).toContain(JSON.stringify(`Model saw: User answers:\n${JSON.stringify({ db: "sqlite" }, null, 2)}`).slice(1, -1));
 		expect(events.badSignatures).toBe(0);

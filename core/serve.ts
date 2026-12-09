@@ -4,6 +4,7 @@
  * hub only sees {@link serveHttp} and {@link serveAgent}.
  */
 import type * as http from "node:http";
+import { loadDependency } from "./deps";
 
 export interface Served {
 	stop(): void;
@@ -32,6 +33,9 @@ export interface AgentOptions<D> {
 	message(peer: AgentPeer<D>, text: string): void;
 	close(peer: AgentPeer<D>): void;
 }
+
+/** Packages loaded on first use. Tests swap one out to act as a folder where `bun install` never ran. */
+export const optionalModules = { ws: () => import("ws") };
 
 const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
@@ -213,7 +217,7 @@ async function toRequest(options: HttpOptions, req: NodeRequest): Promise<Reques
 }
 
 async function nodeAgent<D>(options: AgentOptions<D>): Promise<Served> {
-	const { WebSocketServer } = await import("ws");
+	const { WebSocketServer } = await loadDependency("ws", optionalModules.ws);
 	const server = new WebSocketServer({ host: options.hostname, port: options.port });
 	await new Promise<void>((resolve, reject) => {
 		server.once("listening", resolve);

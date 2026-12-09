@@ -28,7 +28,7 @@ test("the extension registers ask and /pager, and shuts down cleanly", async () 
 		}
 		await handlers.get("session_start")![0]!({}, ctx);
 		await commands.get("pager")!.handler("status", ctx);
-		await waitFor(() => notes.find(note => note.includes("Devices connect to")));
+		await waitFor(() => notes.find(note => note.includes("Reachable at")));
 	} finally {
 		await handlers.get("session_shutdown")?.[0]?.({}, ctx);
 		delete process.env.PIED_PAGER_HOME;

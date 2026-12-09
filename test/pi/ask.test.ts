@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PairedDevice } from "../../core/state";
 import { RequestBook } from "../../core/requests";
-import { createAskTool } from "../../pi/ask";
+import { createAskTool, devicesNote } from "../../pi/ask";
 import { TestDevice } from "../helpers";
 import { ARGS, fakeDialogs } from "./fixtures";
 
@@ -94,5 +94,22 @@ describe("Pi ask tool", () => {
 		const { run, dialogs } = await setup();
 		await expect(run({ questions: [] })).rejects.toThrow("at least one");
 		await expect(run(ARGS, undefined, { hasUI: false, ui: dialogs.ui })).rejects.toThrow("interactive");
+	});
+});
+
+describe("Pi ask dialog note", () => {
+	test("tells the user which paired devices can answer too", () => {
+		expect(devicesNote([])).toBeUndefined();
+		expect(devicesNote(["iPhone"])).toBe("📟 Also on iPhone. Answer wherever's handy.");
+		expect(devicesNote(["iPhone", "Watch"])).toBe("📟 Also on iPhone or Watch. Answer wherever's handy.");
+		expect(devicesNote(["A", "B", "C", "D"])).toBe("📟 Also on A, B, or 2 more. Answer wherever's handy.");
+	});
+
+	test("never promises a device that can't reach this computer", () => {
+		expect(devicesNote(["iPhone"], "unreachable")).toContain("can't reach this computer right now");
+		expect(devicesNote(["iPhone"], "unreachable")).not.toContain("Also on");
+		// Still starting: say nothing rather than guess.
+		expect(devicesNote(["iPhone"], "unknown")).toBeUndefined();
+		expect(devicesNote([], "unreachable")).toBeUndefined();
 	});
 });

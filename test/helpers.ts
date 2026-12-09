@@ -47,11 +47,11 @@ export function freePort(): number {
 }
 
 /** A host home on loopback with a random port. */
-export async function testState(): Promise<HostState> {
+export async function testState(overrides: Record<string, unknown> = {}): Promise<HostState> {
 	const home = tempHome();
 	fs.writeFileSync(
 		path.join(home, "config.json"),
-		JSON.stringify({ hostName: "Test Mac", port: freePort(), listen: "loopback", answerWindowSeconds: 0 }),
+		JSON.stringify({ hostName: "Test Mac", port: freePort(), listen: "loopback", answerWindowSeconds: 0, ...overrides }),
 	);
 	return HostState.open(home);
 }

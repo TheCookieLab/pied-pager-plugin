@@ -6,7 +6,7 @@
  * window on the computer shares one set of paired devices.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { PAGER_USAGE, pagerCompletions } from "../core/commands";
+import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import { createAskTool } from "./ask";
 import { piPagerUI } from "./ui";
@@ -24,12 +24,16 @@ export default function piedPager(pi: ExtensionAPI): void {
 			book: () => handle?.current()?.book,
 			hostName: () => handle?.current()?.state.config.hostName ?? "this computer",
 			ensureStarted: () => void handle?.current()?.bridge.start().catch(() => {}),
-			onRemoteAnswer: (deviceName, ctx) => ctx.ui.notify(`📟 Answered on ${deviceName}`, "info"),
+			devices: () => {
+				const current = handle?.current();
+				return { names: current?.state.devices().map(device => device.name) ?? [], reach: current?.bridge.reach() ?? "unknown" };
+			},
+			onRemoteAnswer: (deviceName, ctx) => ctx.ui.notify(answeredOnMessage(deviceName), "info"),
 		}),
 	);
 
 	pi.registerCommand("pager", {
-		description: "Answer questions from a phone or watch: pair, devices, revoke, status",
+		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
 		getArgumentCompletions: prefix => pagerCompletions(prefix, handle?.current()?.state.devices() ?? []),
 		handler: async (args, ctx) => {
 			const current = runtime();
@@ -37,7 +41,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 				const { commands } = await current.ready;
 				await commands.run(args, { ui: piPagerUI(ctx) });
 			} catch (error) {
-				ctx.ui.notify(current.failureText() ?? `${error instanceof Error ? error.message : String(error)}\n${PAGER_USAGE}`, "error");
+				ctx.ui.notify(current.failureText() ?? snagMessage(error), "error");
 			}
 		},
 	});
@@ -50,8 +54,11 @@ export default function piedPager(pi: ExtensionAPI): void {
 			const { bridge, state } = await current.ready;
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.
 			if (state.devices().length > 0) await bridge.start();
+			const status = bridge.status();
+			// A missing install: say so where the user looks, since retrying cannot fix it.
+			if (status.role === "offline" && status.error) ctx.ui.setStatus(STATUS_KEY, "📟 pager off · /pager status");
 		} catch {
-			ctx.ui.setStatus(STATUS_KEY, "pager: off");
+			ctx.ui.setStatus(STATUS_KEY, "📟 pager off · /pager status");
 		}
 	});
 	pi.on("session_shutdown", () => {

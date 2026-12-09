@@ -174,7 +174,7 @@ describe("banner copy", () => {
 
 	test("keeps the question private when previews are off, and says when a helper agent asks", () => {
 		const alert = questionAlert(request({ origin: { hostId: "h", hostName: "Studio Mac", sessionId: "s", project: "", subagent: true } }), false, 3);
-		expect(alert.title).toBe("🙋 Oh My Pi has a question");
+		expect(alert.title).toBe("🙋 Your agent has a question");
 		expect(alert.subtitle).toBe("A helper agent on Studio Mac");
 		expect(alert.body).not.toContain("database");
 	});
@@ -353,7 +353,7 @@ describe("/pager push", () => {
 		expect(fake.sent[0]!.message.payload.aps.alert?.title).toContain("Testing");
 
 		await pager.run("status", ui.ctx);
-		expect(ui.notes.at(-1)!.text).toContain("Push banners: on (key KEY1234567) · 1 device listening");
+		expect(ui.notes.at(-1)!.text).toMatch(/Push banners +on \(key KEY1234567\) · 1 device listening/);
 	});
 
 	test("refuses files that aren't APNs keys", async () => {
