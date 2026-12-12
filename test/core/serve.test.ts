@@ -3,10 +3,10 @@ import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { handleNode, type HttpOptions, type NodeRequest, type NodeResponse } from "../../core/serve";
 
-function fakeRequest(options: { method?: string; chunks?: string[]; fail?: Error } = {}): NodeRequest {
+function fakeRequest(options: { method?: string; chunks?: string[]; fail?: Error; headers?: Record<string, string> } = {}): NodeRequest {
 	const emitter = new EventEmitter();
 	return Object.assign(emitter, {
-		headers: { host: "127.0.0.1:1" },
+		headers: { host: "127.0.0.1:1", ...options.headers },
 		method: options.method ?? "GET",
 		url: "/v1/events",
 		socket: { setTimeout: () => {} },
@@ -61,10 +61,28 @@ function streamResponse() {
 	return { response: new Response(body), push: (text: string) => push(text), cancelled: () => cancelled };
 }
 
-const options = (fetch: HttpOptions["fetch"]): HttpOptions => ({ hostname: "127.0.0.1", port: 1, idleTimeoutSeconds: 30, fetch });
+const options = (fetch: HttpOptions["fetch"]): HttpOptions => ({ hostname: "127.0.0.1", port: 1, idleTimeoutSeconds: 30, maxBodyBytes: 64, fetch });
 const tick = () => new Promise(resolve => setTimeout(resolve, 5));
 
 describe("Node HTTP adapter", () => {
+	test("a body over the limit is refused with 413 before the handler sees it, whatever content-length says", async () => {
+		let called = false;
+		const handler = options(() => {
+			called = true;
+			return new Response("ok");
+		});
+		for (const request of [
+			fakeRequest({ method: "POST", chunks: ["x".repeat(40), "x".repeat(40)] }),
+			fakeRequest({ method: "POST", chunks: ["x"], headers: { "content-length": "100000" } }),
+		]) {
+			const { res, node } = fakeResponse();
+			await handleNode(handler, request, node);
+			expect(res.statusCode).toBe(413);
+			expect(res.ended).toBe(true);
+		}
+		expect(called).toBe(false);
+	});
+
 	test("a request body that fails is closed with 400, and never rejects", async () => {
 		const { res, node } = fakeResponse();
 		let called = false;

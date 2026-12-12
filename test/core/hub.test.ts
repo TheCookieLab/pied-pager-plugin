@@ -204,6 +204,63 @@ describe("hub", () => {
 		if (status.role === "follower") expect(status.note).toContain("older Pied Pager");
 	});
 
+	test("a program squatting on the agent port learns neither the token nor any question", async () => {
+		const state = await testState();
+		const heard: string[] = [];
+		// Holds the port and answers hellos with a challenge it can't prove, then waits to be told things.
+		const squatter = Bun.serve({
+			hostname: "127.0.0.1",
+			port: state.config.port + 1,
+			fetch: (req, server) => (server.upgrade(req) ? undefined : new Response("", { status: 426 })),
+			websocket: {
+				message: (ws, raw) => {
+					heard.push(String(raw));
+					ws.send(JSON.stringify({ type: "challenge", nonce: "n".repeat(43), proof: "forged" }));
+				},
+			},
+		});
+		cleanup.push(() => squatter.stop(true));
+		const follower = await omp(state);
+		follower.ask("secret-session");
+		await new Promise(resolve => setTimeout(resolve, 200));
+		expect(heard.length).toBeGreaterThan(0);
+		for (const text of heard) {
+			expect(text).not.toContain(state.agentToken);
+			expect(JSON.parse(text).type).toBe("hello");
+		}
+		expect(follower.bridge.status().role).not.toBe("leader");
+	});
+
+	test("the leader turns away a follower that can't prove the token, and lets in an older one that sends it", async () => {
+		const state = await testState();
+		await omp(state);
+		const url = `ws://127.0.0.1:${state.config.port + 1}/v1/agent`;
+		const talk = (first: object, then?: (challenge: { nonce: string }) => object) =>
+			new Promise<{ messages: { type: string }[]; code?: number }>(resolve => {
+				const socket = new WebSocket(url);
+				const messages: { type: string; nonce: string }[] = [];
+				socket.onopen = () => socket.send(JSON.stringify(first));
+				socket.onmessage = event => {
+					const message = JSON.parse(String(event.data));
+					messages.push(message);
+					if (message.type === "challenge" && then) socket.send(JSON.stringify(then(message)));
+					if (message.type === "welcome") socket.close();
+				};
+				socket.onclose = event => resolve({ messages, code: event.code });
+			});
+
+		const forged = await talk({ type: "hello", nonce: "f".repeat(43) }, () => ({ type: "auth", proof: "guess" }));
+		expect(forged.messages.map(message => message.type)).toEqual(["challenge"]);
+		expect(forged.code).toBe(1008);
+
+		const wrongToken = await talk({ type: "hello", token: "not-the-token" });
+		expect(wrongToken.messages).toEqual([]);
+		expect(wrongToken.code).toBe(1008);
+
+		const legacy = await talk({ type: "hello", token: state.agentToken });
+		expect(legacy.messages.map(message => message.type)).toEqual(["welcome"]);
+	});
+
 	test("a leader that leaves during the welcome wait triggers a fresh election", async () => {
 		const state = await testState();
 		// A leader that accepts the hello, then exits before welcoming.

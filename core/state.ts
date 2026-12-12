@@ -171,6 +171,10 @@ export class HostState {
 	/** Load state, creating the folder, host id, host key and config defaults on first use. */
 	static async open(home = defaultHome()): Promise<HostState> {
 		fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+		// mkdir's mode only applies to a folder it creates; one from an older version may be world-readable.
+		try {
+			fs.chmodSync(home, 0o700);
+		} catch {}
 		const configFile = path.join(home, "config.json");
 		// The first session to start picks the host id; any others started alongside adopt it.
 		const stored =
@@ -228,7 +232,8 @@ export class HostState {
 		return withLock(this.home, () => {
 			const file = this.file("devices.json");
 			const { devices, result } = change(readJson<{ devices?: PairedDevice[] }>(file)?.devices ?? []);
-			if (devices) writeJson(file, { devices });
+			// Device keys, push tokens and relay credentials: for this user only.
+			if (devices) writeJson(file, { devices }, true);
 			this.devicesCache = undefined;
 			return result;
 		});

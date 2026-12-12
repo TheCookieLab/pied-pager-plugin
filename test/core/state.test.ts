@@ -41,6 +41,15 @@ describe("host state", () => {
 		expect(fs.statSync(path.join(home, "host-key.json")).mode & 0o777).toBe(0o600);
 	});
 
+	test("only this user can read the home folder and the paired devices", async () => {
+		const home = tempHome();
+		fs.chmodSync(home, 0o755);
+		const state = await HostState.open(home);
+		state.addDevice({ deviceId: "phone-1234", name: "Phone", publicKey: "k", pairedAt: "now" });
+		expect(fs.statSync(home).mode & 0o777).toBe(0o700);
+		expect(fs.statSync(path.join(home, "devices.json")).mode & 0o777).toBe(0o600);
+	});
+
 	test("sessions starting at once on a fresh computer agree on one identity", async () => {
 		const home = tempHome();
 		const states = await Promise.all([HostState.open(home), HostState.open(home), HostState.open(home)]);

@@ -10,7 +10,7 @@
  */
 import * as os from "node:os";
 import { MissingDependencyError } from "./deps";
-import { hostCertificate, keyFingerprint, normalizeCode, sha256Hex, Signer, verify } from "./crypto";
+import { agentProof, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
 import {
 	type AnswerSubmission,
 	type HostEvent,
@@ -115,8 +115,17 @@ interface StreamClient {
 	close(): void;
 }
 
+/**
+ * The loopback agent channel. Both sides prove they hold the computer's agent token without sending it:
+ * the follower says hello with a nonce, the leader answers with its own nonce and a proof over both, and
+ * the follower answers that only once the leader's proof checks out. So a program squatting on the port
+ * learns neither the token nor any question, and a follower can't join without the token.
+ */
 type AgentMessage =
-	| { type: "hello"; token: string }
+	/** `token` is what followers before the challenge sent; leaders still accept it so old windows keep working. */
+	| { type: "hello"; nonce?: string; token?: string }
+	| { type: "challenge"; nonce: string; proof: string }
+	| { type: "auth"; proof: string }
 	/** The leader's answer to a good hello: where devices reach it. Leaders before HTTPS never send it. */
 	| { type: "welcome"; urls: string[] }
 	| { type: "update"; request: PendingRequest }
@@ -127,7 +136,11 @@ type AgentMessage =
 interface AgentSocketData {
 	authed: boolean;
 	owner?: RemoteOwner;
+	/** The follower's hello nonce and this leader's challenge nonce, between hello and auth. */
+	challenge?: { follower: string; leader: string };
 }
+
+const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 
 class RemoteOwner implements Owner {
 	private nextId = 1;
@@ -212,6 +225,7 @@ export class Hub {
 						port: state.config.port,
 						tls,
 						idleTimeoutSeconds: 30,
+						maxBodyBytes: MAX_BODY,
 						fetch: (req, keepOpen) => hub.handle(req, keepOpen),
 					}),
 				);
@@ -305,11 +319,25 @@ export class Hub {
 			return;
 		}
 		if (!socket.data.authed) {
-			if (message.type === "hello" && message.token === this.state.agentToken) {
-				socket.data.authed = true;
-				socket.data.owner = new RemoteOwner(socket);
-				socket.send(JSON.stringify({ type: "welcome", urls: this.urls } satisfies AgentMessage));
-			} else socket.close(1008, "Bad token");
+			const token = this.state.agentToken;
+			const challenge = socket.data.challenge;
+			let authed = false;
+			if (message?.type === "hello" && !challenge && typeof message.nonce === "string" && NONCE.test(message.nonce)) {
+				const leader = randomToken();
+				socket.data.challenge = { follower: message.nonce, leader };
+				socket.send(JSON.stringify({ type: "challenge", nonce: leader, proof: agentProof(token, "leader", leader, message.nonce) } satisfies AgentMessage));
+				return;
+			}
+			if (message?.type === "auth" && challenge) authed = sameSecret(message.proof, agentProof(token, "follower", challenge.follower, challenge.leader));
+			else if (message?.type === "hello" && !challenge) authed = sameSecret(message.token, token);
+			if (!authed) {
+				socket.close(1008, "Bad token");
+				return;
+			}
+			socket.data.authed = true;
+			socket.data.challenge = undefined;
+			socket.data.owner = new RemoteOwner(socket);
+			socket.send(JSON.stringify({ type: "welcome", urls: this.urls } satisfies AgentMessage));
 			return;
 		}
 		const owner = socket.data.owner!;
@@ -531,7 +559,7 @@ export class Hub {
 
 const WELCOME_WAIT_MS = 1000;
 const OUTDATED_LEADER =
-	"Another agent window serves devices with an older Pied Pager that your devices can't talk to. Restart that window and they'll pick up the new one.";
+	"Another agent window runs an older Pied Pager, so this window's questions can't reach your devices yet. Restart that window and they'll pick up the new one.";
 
 export type BridgeStatus =
 	| { role: "leader"; urls: string[]; note?: string; error?: string }
@@ -545,8 +573,13 @@ export type BridgeStatus =
 export class Bridge {
 	private hub?: Hub;
 	private socket?: WebSocket;
-	/** What the leader said in its welcome; undefined while following one too old to send it. */
+	/**
+	 * What the leader said in its welcome, set only once it proved it holds the agent token. Undefined while
+	 * following one too old to prove it: that one gets no questions.
+	 */
 	private leaderUrls?: string[];
+	/** Follows that ended without a welcome in a row, for backing off from a leader that won't let this process in. */
+	private failedFollows = 0;
 	private stopped = false;
 	private retry?: ReturnType<typeof setTimeout>;
 	private readonly localOwner: Owner;
@@ -635,20 +668,21 @@ export class Bridge {
 		this.hub = undefined;
 	}
 
+	/** The socket to the leader, once the leader proved itself. */
+	private get leader(): WebSocket | undefined {
+		return this.leaderUrls && this.socket?.readyState === WebSocket.OPEN ? this.socket : undefined;
+	}
+
 	private forward(request: PendingRequest): void {
 		if (this.hub) this.hub.update(request, this.localOwner);
-		else if (this.socket?.readyState === WebSocket.OPEN) {
-			this.socket.send(JSON.stringify({ type: "update", request } satisfies AgentMessage));
-		}
+		else this.leader?.send(JSON.stringify({ type: "update", request } satisfies AgentMessage));
 	}
 
 	/** Tell a (new) leader about everything this process owns: open requests, and closed ones retries may still reach. */
 	private republish(): void {
 		for (const requestId of this.book.closedIds()) {
 			if (this.hub) this.hub.route(requestId, this.localOwner);
-			else if (this.socket?.readyState === WebSocket.OPEN) {
-				this.socket.send(JSON.stringify({ type: "route", requestId } satisfies AgentMessage));
-			}
+			else this.leader?.send(JSON.stringify({ type: "route", requestId } satisfies AgentMessage));
 		}
 		for (const request of this.book.open()) this.forward(request);
 	}
@@ -680,10 +714,12 @@ export class Bridge {
 		return new Promise(resolve => {
 			const socket = new WebSocket(`ws://127.0.0.1:${this.state.config.port + 1}/v1/agent`);
 			this.socket = socket;
+			const nonce = randomToken();
+			let leaderNonce: string | undefined;
+			let welcomed = false;
 			socket.onopen = () => {
-				socket.send(JSON.stringify({ type: "hello", token: this.state.agentToken } satisfies AgentMessage));
-				this.republish();
-				// A leader too old to send a welcome still serves this process's questions.
+				socket.send(JSON.stringify({ type: "hello", nonce } satisfies AgentMessage));
+				// A leader too old to prove itself gets no questions; status() names it.
 				setTimeout(resolve, WELCOME_WAIT_MS).unref?.();
 			};
 			socket.onmessage = async event => {
@@ -693,12 +729,26 @@ export class Bridge {
 				} catch {
 					return;
 				}
-				if (message.type === "welcome") {
-					this.leaderUrls = message.urls;
+				if (message?.type === "challenge" && leaderNonce === undefined && typeof message.nonce === "string") {
+					// Whoever holds the port must prove it knows the token before it hears anything from us.
+					if (!sameSecret(message.proof, agentProof(this.state.agentToken, "leader", message.nonce, nonce))) {
+						socket.close();
+						return;
+					}
+					leaderNonce = message.nonce;
+					socket.send(JSON.stringify({ type: "auth", proof: agentProof(this.state.agentToken, "follower", nonce, leaderNonce) } satisfies AgentMessage));
+					return;
+				}
+				if (leaderNonce === undefined) return;
+				if (message?.type === "welcome" && !welcomed && Array.isArray(message.urls)) {
+					welcomed = true;
+					this.failedFollows = 0;
+					this.leaderUrls = message.urls.filter(url => typeof url === "string");
+					this.republish();
 					resolve();
 					return;
 				}
-				if (message.type !== "submit") return;
+				if (!welcomed || message?.type !== "submit") return;
 				// Trust only this computer's own pairing records, never a device the socket describes.
 				const receipt = await this.book.submit(message.submission, this.state.device(message.device?.deviceId ?? ""));
 				if (socket.readyState === WebSocket.OPEN) {
@@ -714,8 +764,11 @@ export class Bridge {
 				// instead of reusing this attempt's promise.
 				resolve();
 				if (this.stopped) return;
-				// The leader left (or was never ready): elect again after a short random pause.
-				this.retry = setTimeout(() => void this.start(), 50 + Math.random() * 250);
+				// The leader left (or was never ready): elect again after a short random pause, longer each
+				// time a leader turns this process away, so a stranger holding the port can't make it spin.
+				if (!welcomed) this.failedFollows++;
+				const backoff = Math.min(5000, 50 * 2 ** Math.min(this.failedFollows, 7));
+				this.retry = setTimeout(() => void this.start(), backoff + Math.random() * 250);
 				this.retry.unref?.();
 			};
 		});

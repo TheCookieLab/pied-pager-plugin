@@ -16,6 +16,8 @@ export interface HttpOptions {
 	tls?: { cert: string; key: string };
 	/** Close connections idle this long. */
 	idleTimeoutSeconds: number;
+	/** Refuse request bodies larger than this (413) before reading them into memory. */
+	maxBodyBytes: number;
 	/** Answer one request. `keepOpen()` lifts the idle timeout for a long-lived response (event streams). */
 	fetch(req: Request, keepOpen: () => void): Response | Promise<Response>;
 }
@@ -47,6 +49,7 @@ export async function serveHttp(options: HttpOptions): Promise<Served> {
 			port: options.port,
 			tls: options.tls,
 			idleTimeout: options.idleTimeoutSeconds,
+			maxRequestBodySize: options.maxBodyBytes,
 			fetch: (req, server) => options.fetch(req, () => server.timeout(req, 0)),
 		});
 		return { stop: () => server.stop(true) };
@@ -131,6 +134,9 @@ export type NodeResponse = Pick<
  * body stream errors, the handler throws, the client goes away) is closed here, so nothing reaches
  * the agent's process-wide error handlers. A response whose client left stops its body stream at once.
  */
+/** A request body over {@link HttpOptions.maxBodyBytes}. */
+class BodyTooLarge extends Error {}
+
 export async function handleNode(options: HttpOptions, req: NodeRequest, res: NodeResponse): Promise<void> {
 	// Watch for the client leaving from the start, so a stream returned after it left is still stopped.
 	let closed = false;
@@ -183,9 +189,9 @@ export async function handleNode(options: HttpOptions, req: NodeRequest, res: No
 			}
 		}
 		if (!closed) res.end();
-	} catch {
+	} catch (error) {
 		if (!res.headersSent && !closed) {
-			res.statusCode = 400;
+			res.statusCode = error instanceof BodyTooLarge ? 413 : 400;
 			res.end();
 		} else res.destroy();
 	} finally {
@@ -205,8 +211,15 @@ async function toRequest(options: HttpOptions, req: NodeRequest): Promise<Reques
 	const method = req.method ?? "GET";
 	let body: Uint8Array<ArrayBuffer> | undefined;
 	if (method !== "GET" && method !== "HEAD") {
+		// Unpaired callers can reach this, so never buffer more than the limit, whatever content-length says.
+		if (Number(req.headers["content-length"] ?? 0) > options.maxBodyBytes) throw new BodyTooLarge();
 		const chunks: Buffer[] = [];
-		for await (const chunk of req) chunks.push(chunk as Buffer);
+		let size = 0;
+		for await (const chunk of req) {
+			size += (chunk as Buffer).length;
+			if (size > options.maxBodyBytes) throw new BodyTooLarge();
+			chunks.push(chunk as Buffer);
+		}
 		body = new Uint8Array(Buffer.concat(chunks));
 	}
 	return new Request(`${scheme}://${req.headers.host ?? `${options.hostname}:${options.port}`}${req.url ?? "/"}`, {

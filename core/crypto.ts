@@ -3,7 +3,7 @@
  * uncompressed points (`P256.Signing.PublicKey.x963Representation`), signatures as raw r||s
  * (`P256.Signing.ECDSASignature.rawRepresentation`), both base64.
  */
-import { createHash, createPrivateKey, createPublicKey, randomBytes, randomInt, sign } from "node:crypto";
+import { createHash, createHmac, createPrivateKey, createPublicKey, randomBytes, randomInt, sign, timingSafeEqual } from "node:crypto";
 
 const ALGORITHM = { name: "ECDSA", namedCurve: "P-256" } as const;
 const SIGN = { name: "ECDSA", hash: "SHA-256" } as const;
@@ -153,6 +153,23 @@ export function normalizeCode(code: string): string {
 
 export function randomToken(): string {
 	return randomBytes(32).toString("base64url");
+}
+
+/**
+ * Proof that a local agent process holds the computer's agent token, bound to both sides' nonces and
+ * its role, so the token itself never crosses the loopback socket and a proof can't be replayed or
+ * reflected.
+ */
+export function agentProof(token: string, role: "leader" | "follower", ownNonce: string, peerNonce: string): string {
+	return createHmac("sha256", token).update(`PP1-agent-${role}\n${ownNonce}\n${peerNonce}`).digest("base64url");
+}
+
+/** Compare secrets without leaking where they differ through timing. */
+export function sameSecret(a: unknown, b: string): boolean {
+	if (typeof a !== "string") return false;
+	const left = Buffer.from(a);
+	const right = Buffer.from(b);
+	return left.length === right.length && timingSafeEqual(left, right);
 }
 
 /** UUIDv7: time-ordered, so request ids sort by creation. */
