@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { answeredOnMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../core/commands";
-import { Bridge } from "../../core/hub";
-import { RequestBook } from "../../core/requests";
-import { ompPagerUI } from "../../omp/ui";
-import { TestDevice, testState, waitFor } from "../helpers";
+import { answeredOnMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../../core/commands";
+import type { PagerBridge } from "../../../core/commands";
+import { RequestBook } from "../../../core/requests";
+import type { HostState } from "../../../core/state";
+import { ompPagerUI } from "../../../omp/ui";
+import { FAST_TIMING, testState, waitFor } from "../../helpers";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -28,16 +29,30 @@ function fakeUi() {
 	return { ctx: { ui: ompPagerUI(ctx as never) }, notes, widgets };
 }
 
+/** A bridge that leads on loopback without serving anything: `/pager` only reads what it reports. */
+function fakeBridge(): PagerBridge {
+	return {
+		start: async () => {},
+		urls: () => ["https://127.0.0.1:47474"],
+		status: () => ({ role: "leader", urls: ["https://127.0.0.1:47474"] }),
+		keyFingerprint: "ab12 cd34",
+		pushError: undefined,
+		testPush: async () => [],
+	};
+}
+
 async function setup() {
 	const state = await testState();
 	const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
-	const bridge = await Bridge.create(state, book);
-	const commands = new PagerCommands(state, book, bridge);
-	cleanup.push(() => {
-		commands.dispose();
-		bridge.stop();
-	});
-	return { state, bridge, commands };
+	const commands = new PagerCommands(state, book, fakeBridge(), FAST_TIMING);
+	cleanup.push(() => commands.dispose());
+	return { state, commands };
+}
+
+/** What the hub does when a device redeems a pairing code. */
+function redeem(state: HostState, code: string, deviceId: string, name: string) {
+	expect(state.consumePairingCode(code)).toBe(true);
+	state.addDevice({ deviceId, name, publicKey: "k", pairedAt: new Date().toISOString() });
 }
 
 describe("/pager", () => {
@@ -51,7 +66,7 @@ describe("/pager", () => {
 	});
 
 	test("pair shows a code, then celebrates the new device", async () => {
-		const { state, bridge, commands } = await setup();
+		const { state, commands } = await setup();
 		const ui = fakeUi();
 		await commands.run("pair", ui.ctx);
 		const lines = ui.widgets.get("pied-pager-pair")!;
@@ -65,8 +80,7 @@ describe("/pager", () => {
 		const codeLine = lines.find(line => line.startsWith("Or enter code"))!;
 		const code = codeLine.split(" ")[3]!;
 
-		const device = await TestDevice.create("David's Watch");
-		expect((await device.pair(bridge.urls()[0]!, state.config.hostId, code)).status).toBe(200);
+		redeem(state, code, "watch-0001", "David's Watch");
 		await waitFor(() => ui.notes.find(note => note.text.includes("Pied Pager is paired with David's Watch")));
 		expect(ui.widgets.size).toBe(0);
 
@@ -75,7 +89,7 @@ describe("/pager", () => {
 		await commands.run("pair", ui.ctx);
 		const again = ui.widgets.get("pied-pager-pair")!.find(line => line.startsWith("Or enter code"))!.split(" ")[3]!;
 		await Bun.sleep(5);
-		expect((await device.pair(bridge.urls()[0]!, state.config.hostId, again)).status).toBe(200);
+		redeem(state, again, "watch-0001", "David's Watch");
 		await waitFor(() => ui.notes.find(note => note.text.includes("Pied Pager is paired with David's Watch")));
 	});
 

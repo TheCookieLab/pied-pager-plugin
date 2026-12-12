@@ -116,9 +116,13 @@ This computer pages your iPhone (and, through it, your Apple Watch) when a quest
 ## Develop
 
 ```bash
-bun test           # core, both adapters, and end to end against a real Pi on Node.js (test/pi-e2e)
+bun run test               # unit tests: no ports, no child processes, about a second
+bun run test:integration   # the hub over loopback HTTPS, setup.sh, and a real Pi on Node.js (about 6 seconds)
+bun test                   # both
 bun run typecheck
-PIED_PAGER_NODE_SERVERS=1 bun test   # the same suite with the Node.js servers Pi uses
+PIED_PAGER_NODE_SERVERS=1 bun run test:integration   # the hub on the Node.js servers Pi uses
 ```
+
+Tests are split by what they touch. `test/unit` runs in-process against fakes (a fake bridge for `/pager`, a fake sender for push, fake dialogs for Pi), so it stays fast enough to run on every save. `test/integration` keeps only what a fake can't prove: devices pairing and answering over the real HTTPS hub, leader election between processes sharing one home, the file lock across processes, `setup.sh`, and Pied Pager loaded by a real Pi. Waits (`core/timing.ts`) are injected, so no test sits through a real second.
 
 The wire protocol is in [docs/omp-watch/protocol.md](../docs/omp-watch/protocol.md).

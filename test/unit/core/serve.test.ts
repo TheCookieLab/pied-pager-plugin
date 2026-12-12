@@ -1,7 +1,7 @@
 /** The Node.js HTTP adapter (Pi on npm), with stand-ins for Node's request and response. */
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { handleNode, type HttpOptions, type NodeRequest, type NodeResponse } from "../../core/serve";
+import { handleNode, type HttpOptions, type NodeRequest, type NodeResponse } from "../../../core/serve";
 
 function fakeRequest(options: { method?: string; chunks?: string[]; fail?: Error; headers?: Record<string, string> } = {}): NodeRequest {
 	const emitter = new EventEmitter();

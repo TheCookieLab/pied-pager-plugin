@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { parseAsk } from "../../omp/form";
-import { RELINK_WINDOW_MS, type RemoteAnswer, RequestBook } from "../../core/requests";
-import type { PairedDevice } from "../../core/state";
-import { FORM, TestDevice } from "../helpers";
+import { parseAsk } from "../../../omp/form";
+import { RELINK_WINDOW_MS, type RemoteAnswer, RequestBook } from "../../../core/requests";
+import type { PairedDevice } from "../../../core/state";
+import { FORM, TestDevice } from "../../helpers";
 
 let clock = Date.parse("2026-12-02T12:00:00Z");
 let book: RequestBook;

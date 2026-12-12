@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-const SCRIPT = path.resolve(import.meta.dir, "../setup.sh");
+const SCRIPT = path.resolve(import.meta.dir, "../../setup.sh");
 const bin = fs.mkdtempSync(path.join(os.tmpdir(), "pp-setup-"));
 afterAll(() => fs.rmSync(bin, { recursive: true, force: true }));
 

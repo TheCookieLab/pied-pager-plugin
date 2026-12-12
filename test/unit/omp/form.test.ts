@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { answerResult, checkAnswer, parseAsk, readAskHtml } from "../../omp/form";
-import { FORM } from "../helpers";
+import { answerResult, checkAnswer, parseAsk, readAskHtml } from "../../../omp/form";
+import { FORM } from "../../helpers";
 
 describe("form", () => {
 	test("reads html from params", () => {

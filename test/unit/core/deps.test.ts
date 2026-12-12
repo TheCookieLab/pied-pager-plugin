@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { loadDependency, PLUGIN_DIR } from "../../core/deps";
+import { loadDependency, PLUGIN_DIR } from "../../../core/deps";
 
 test("a missing package says how to install it, instead of 'Cannot find package'", async () => {
 	const missing = loadDependency("not-a-real-package", () => import("not-a-real-package" as string));

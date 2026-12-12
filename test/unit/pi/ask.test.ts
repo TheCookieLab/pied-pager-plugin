@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { PairedDevice } from "../../core/state";
-import { RequestBook } from "../../core/requests";
-import { createAskTool, devicesNote } from "../../pi/ask";
-import { TestDevice } from "../helpers";
+import type { PairedDevice } from "../../../core/state";
+import { RequestBook } from "../../../core/requests";
+import { createAskTool, devicesNote } from "../../../pi/ask";
+import { TestDevice } from "../../helpers";
 import { ARGS, fakeDialogs } from "./fixtures";
 
 async function setup(withBook = true) {

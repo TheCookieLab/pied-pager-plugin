@@ -12,6 +12,7 @@ import { createHash, createPrivateKey, sign } from "node:crypto";
 import * as http2 from "node:http2";
 import type { PendingRequest } from "./protocol";
 import type { ApnsCredentials, HostState, PushRegistration } from "./state";
+import { DEFAULT_TIMING } from "./timing";
 
 export const APNS_ORIGINS = {
 	production: "https://api.push.apple.com",
@@ -31,7 +32,6 @@ const PROVIDER_TOKEN_TTL_MS = 40 * 60 * 1000;
 const SEND_TIMEOUT_MS = 10_000;
 /** A request this old when a leader first hears of it was republished after a leader change, not just asked. */
 const FRESH_MS = 2 * 60 * 1000;
-const BADGE_DEBOUNCE_MS = 750;
 const ALERTED_MAX = 512;
 
 export interface ApnsAlert {
@@ -402,6 +402,7 @@ export class PushNotifier {
 		private readonly state: HostState,
 		private readonly connect: SenderFactory = defaultSender,
 		private readonly now: () => number = Date.now,
+		private readonly badgeDebounceMs = DEFAULT_TIMING.badgeDebounceMs,
 	) {}
 
 	/** A request opened or changed. `isNew` when the hub had not seen it open before. */
@@ -418,7 +419,7 @@ export class PushNotifier {
 	/** An open request closed: settle the badge once a burst of closes is over. */
 	closed(openCount: number): void {
 		clearTimeout(this.badgeTimer);
-		this.badgeTimer = setTimeout(() => void this.deliver(badgeMessage(openCount)), BADGE_DEBOUNCE_MS);
+		this.badgeTimer = setTimeout(() => void this.deliver(badgeMessage(openCount)), this.badgeDebounceMs);
 		this.badgeTimer.unref?.();
 	}
 

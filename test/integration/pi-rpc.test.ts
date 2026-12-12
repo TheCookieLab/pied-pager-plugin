@@ -44,7 +44,7 @@ class PiProcess {
 				"-e",
 				path.join(ROOT, "pi/index.ts"),
 				"-e",
-				path.join(ROOT, "test/pi-e2e/faux-model.ts"),
+				path.join(ROOT, "test/integration/faux-model.ts"),
 				"--provider",
 				"faux",
 				"--model",

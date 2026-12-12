@@ -13,6 +13,7 @@ import {
 	responseSigningString,
 } from "../core/protocol";
 import { HostState } from "../core/state";
+import type { Timing } from "../core/timing";
 
 export const FORM = `<form>
 <fieldset><legend>Which database?</legend>
@@ -26,6 +27,9 @@ export const FORM = `<form>
 export function hostFetch(url: string, init: RequestInit = {}): Promise<Response> {
 	return fetch(url, { ...init, tls: { rejectUnauthorized: false } } as RequestInit);
 }
+
+/** Waits short enough that no test sits through a real second. */
+export const FAST_TIMING: Timing = { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10 };
 
 export function tempHome(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "pied-pager-test-"));

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { answerResult, argumentsProblem, buildQuestion } from "../../pi/questions";
+import { answerResult, argumentsProblem, buildQuestion } from "../../../pi/questions";
 import { ARGS } from "./fixtures";
 
 

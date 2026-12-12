@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { askInTerminal } from "../../pi/dialog";
-import { buildQuestion } from "../../pi/questions";
+import { askInTerminal } from "../../../pi/dialog";
+import { buildQuestion } from "../../../pi/questions";
 import { ARGS, fakeDialogs } from "./fixtures";
 
 describe("Pi terminal dialog", () => {

@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { generateKeyPair, keyFingerprint, normalizeCode, pairingCode, Signer, uuidv7, verify } from "../../core/crypto";
-import { HostState } from "../../core/state";
-import { tempHome } from "../helpers";
+import { generateKeyPair, keyFingerprint, normalizeCode, pairingCode, Signer, uuidv7, verify } from "../../../core/crypto";
+import { HostState } from "../../../core/state";
+import { tempHome } from "../../helpers";
 
 describe("crypto", () => {
 	test("signatures verify only for their message and key", async () => {
@@ -79,16 +79,6 @@ describe("host state", () => {
 		const state = await HostState.open(tempHome());
 		const { code } = state.createPairingCode(Date.now() - 11 * 60 * 1000);
 		expect(state.consumePairingCode(code)).toBe(false);
-	});
-
-	test("device changes from several processes at once are never lost", async () => {
-		const home = tempHome();
-		const script = path.join(import.meta.dir, "..", "fixtures", "add-devices.ts");
-		const procs = [0, 1, 2, 3].map(worker =>
-			Bun.spawn([process.execPath, script, home, String(worker), "25"], { stdout: "ignore", stderr: "inherit" }),
-		);
-		expect(await Promise.all(procs.map(proc => proc.exited))).toEqual([0, 0, 0, 0]);
-		expect((await HostState.open(home)).devices()).toHaveLength(100);
 	});
 
 	test("a lock left by a crashed process is broken", async () => {

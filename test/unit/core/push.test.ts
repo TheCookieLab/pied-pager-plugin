@@ -1,0 +1,218 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
+import { badgeMessage, checkApnsKey, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
+import { FORM, testState, waitFor } from "../../helpers";
+import { CREDENTIALS, fakeSender, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
+
+const FAST = 10;
+const cleanup: (() => void)[] = [];
+afterEach(() => {
+	for (const fn of cleanup.splice(0)) fn();
+});
+
+describe("APNs provider token and key check", () => {
+	test("the provider token is an ES256 JWT APNs can check with the key", () => {
+		const token = providerToken(CREDENTIALS, Date.UTC(2026, 11, 9));
+		const [header, claims, signature] = token.split(".");
+		expect(JSON.parse(Buffer.from(header!, "base64url").toString())).toEqual({ alg: "ES256", kid: "KEY1234567" });
+		expect(JSON.parse(Buffer.from(claims!, "base64url").toString())).toEqual({ iss: "TEAM123456", iat: Date.UTC(2026, 11, 9) / 1000 });
+		const key = createPublicKey(CREDENTIALS.privateKey);
+		expect(verify("sha256", Buffer.from(`${header}.${claims}`), { key, dsaEncoding: "ieee-p1363" }, Buffer.from(signature!, "base64url"))).toBe(true);
+	});
+
+	test("only P-256 .p8 keys pass the setup check", () => {
+		expect(checkApnsKey(CREDENTIALS.privateKey)).toBeUndefined();
+		expect(checkApnsKey("not a key")).toContain(".p8");
+		const rsa = generateKeyPairSync("rsa", { modulusLength: 1024 }).privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+		expect(checkApnsKey(rsa)).toContain("isn't an APNs key");
+	});
+});
+
+describe("banner copy", () => {
+	test("names the project and computer, and previews the question", () => {
+		const alert = questionAlert(request(), true, 0);
+		expect(alert.title).toBe("📟 Beep beep! pied-pager needs you");
+		expect(alert.subtitle).toBe("On Studio Mac");
+		expect(alert.body).toBe("Which database? (+1 more)");
+		// Like the app's list, a form's intro wins over its first field, and a lone field stands alone.
+		expect(questionAlert(request({}, `<form><h2>Ship it?</h2>${FORM.slice(6)}`), true).body).toBe("Ship it?");
+		expect(questionAlert(request({}, `<form><label>Name? <input type="text" name="n"></label></form>`), true).body).toBe("Name?");
+		// Every title is branded and names the project.
+		for (let pick = 0; pick < 5; pick++) expect(questionAlert(request(), true, pick).title).toContain("pied-pager");
+	});
+
+	test("keeps the question private when previews are off, and says when a helper agent asks", () => {
+		const alert = questionAlert(request({ origin: { hostId: "h", hostName: "Studio Mac", sessionId: "s", project: "", subagent: true } }), false, 3);
+		expect(alert.title).toBe("🙋 Your agent has a question");
+		expect(alert.subtitle).toBe("A helper agent on Studio Mac");
+		expect(alert.body).not.toContain("database");
+	});
+
+	test("clips long questions to fit a banner", () => {
+		const long = `<form><label>${"Should we really ".repeat(30)}? <input type="text" name="x"></label></form>`;
+		const body = questionAlert(request({}, long), true).body;
+		expect(body.length).toBeLessThanOrEqual(178);
+		expect(body).toEndWith("…");
+	});
+});
+
+describe("push notifier", () => {
+	test("pages every listening device once per new question, with the open count as badge", async () => {
+		const state = await stateWithDevice();
+		state.addDevice({ deviceId: "watch-0001", name: "Watch", publicKey: "k", pairedAt: "" });
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
+		cleanup.push(() => notifier.stop());
+
+		notifier.opened(request(), 3, true);
+		notifier.opened(request(), 3, false);
+		notifier.opened(request(), 3, true);
+		await waitFor(() => fake.sent.length === 1);
+		const { target, message } = fake.sent[0]!;
+		expect(target.token).toBe(TOKEN);
+		expect(message.urgent).toBe(true);
+		expect(message.collapseId).toBe(request().requestId);
+		expect(message.payload.aps).toMatchObject({ badge: 3, sound: "default", "thread-id": "s1", category: "PP_QUESTION" });
+		expect(message.payload.pp).toEqual({ requestId: request().requestId, hostId: "host" });
+	});
+
+	test("a new leader doesn't page again for questions asked before it took over", async () => {
+		const state = await stateWithDevice();
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
+		notifier.opened(request({ createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }), 1, true);
+		await Bun.sleep(20);
+		expect(fake.sent).toHaveLength(0);
+	});
+
+	test("closing questions settles the badge quietly, once per burst", async () => {
+		const state = await stateWithDevice();
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
+		cleanup.push(() => notifier.stop());
+		notifier.closed(2);
+		notifier.closed(1);
+		notifier.closed(0);
+		await waitFor(() => fake.sent.length === 1, 2000);
+		await Bun.sleep(50);
+		expect(fake.sent).toHaveLength(1);
+		expect(fake.sent[0]!.message).toEqual({ payload: { aps: { badge: 0 } }, urgent: false });
+	});
+
+	test("drops a dead token, and remembers why a push failed", async () => {
+		const state = await stateWithDevice();
+		const fake = fakeSender([{ ok: false, status: 410, reason: "Unregistered" }]);
+		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
+		const reports = await notifier.test(0);
+		expect(reports).toEqual([{ device: "David's iPhone", result: { ok: false, status: 410, reason: "Unregistered" } }]);
+		expect(state.device("phone-0001")!.push).toBeUndefined();
+		expect(notifier.lastError).toContain("stale");
+
+		const keyProblem = new PushNotifier(state, fakeSender([{ ok: false, status: 403, reason: "InvalidProviderToken" }]).factory);
+		state.setPush("phone-0001", TARGET);
+		await keyProblem.test(0);
+		expect(keyProblem.lastError).toContain("Team ID");
+		// Only dead tokens are dropped.
+		expect(state.device("phone-0001")!.push?.token).toBe(TOKEN);
+	});
+
+	test("does nothing without a key or a listening device", async () => {
+		const quiet = await stateWithDevice(false);
+		const fake = fakeSender();
+		expect(await new PushNotifier(quiet, fake.factory).test(0)).toEqual([]);
+		const keyless = await testState();
+		keyless.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
+		keyless.setPush("phone-0001", TARGET);
+		expect(await new PushNotifier(keyless, fake.factory).test(0)).toEqual([]);
+		expect(fake.sent).toHaveLength(0);
+	});
+});
+
+describe("push relay", () => {
+	function fakeRelay(reply: () => Response = () => new Response(JSON.stringify({ ok: true }))) {
+		const seen: { url: string; headers: Record<string, string>; body: any }[] = [];
+		const fetcher = (async (url: string, init: RequestInit) => {
+			seen.push({ url, headers: init.headers as Record<string, string>, body: JSON.parse(init.body as string) });
+			return reply();
+		}) as unknown as typeof fetch;
+		return { seen, client: new RelayClient("https://relay.test/", fetcher) };
+	}
+
+	test("sends only the kind, badge and opaque ids, never the question", () => {
+		const question = relayRequest(questionMessage(request(), 2, true));
+		expect(question).toEqual({
+			kind: "question",
+			badge: 2,
+			requestId: request().requestId,
+			hostId: "host",
+			threadId: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+		});
+		expect(JSON.stringify(question)).not.toMatch(/database|pied-pager|Studio Mac|s1/);
+		expect(relayRequest(testMessage("Studio Mac", 1))).toEqual({ kind: "test", badge: 1 });
+		expect(relayRequest(badgeMessage(0))).toEqual({ kind: "badge", badge: 0 });
+	});
+
+	test("posts to the relay with the device's credential and reads its answers", async () => {
+		const ok = fakeRelay();
+		expect(await ok.client.send({ ...TARGET, relay: RELAY }, badgeMessage(3))).toEqual({ ok: true });
+		expect(ok.seen[0]).toMatchObject({ url: "https://relay.test/v1/pushes", headers: { authorization: `Bearer ${RELAY}` }, body: { kind: "badge", badge: 3 } });
+
+		const unpaid = fakeRelay(() => new Response(JSON.stringify({ error: "subscription_required" }), { status: 402 }));
+		expect(await unpaid.client.send({ ...TARGET, relay: RELAY }, badgeMessage(0))).toEqual({ ok: false, status: 402, reason: "subscription_required" });
+
+		const apple = fakeRelay(() => new Response(JSON.stringify({ error: "apns", reason: "TopicDisallowed" }), { status: 502 }));
+		expect(await apple.client.send({ ...TARGET, relay: RELAY }, badgeMessage(0))).toMatchObject({ reason: "TopicDisallowed" });
+
+		const down = new RelayClient("https://relay.test/", (async () => {
+			throw new TypeError("fetch failed");
+		}) as unknown as typeof fetch);
+		expect((await down.send({ ...TARGET, relay: RELAY }, badgeMessage(0))).ok).toBe(false);
+	});
+
+	test("without a key of its own, the computer pages relay-registered devices through the relay", async () => {
+		const state = await testState();
+		state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
+		state.addDevice({ deviceId: "phone-0002", name: "Old iPhone", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0001", { ...TARGET, relay: RELAY });
+		state.setPush("phone-0002", { ...TARGET, token: "b".repeat(64) });
+		const fake = fakeSender();
+		const asked: unknown[] = [];
+		const notifier = new PushNotifier(state, credentials => {
+			asked.push(credentials);
+			return fake.factory();
+		});
+		const reports = await notifier.test(0);
+		expect(asked).toEqual([undefined]);
+		expect(reports.map(report => report.device)).toEqual(["iPhone"]);
+		expect(fake.sent[0]!.target.relay).toBe(RELAY);
+	});
+
+	test("a credential the relay forgot is dropped, the token kept; a 402 explains the subscription", async () => {
+		const state = await testState();
+		state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0001", { ...TARGET, relay: RELAY });
+		const unpaid = new PushNotifier(state, fakeSender([{ ok: false, status: 402, reason: "subscription_required" }]).factory);
+		await unpaid.test(0);
+		expect(unpaid.lastError).toContain("Pied Pager Plus");
+		expect(state.device("phone-0001")!.push?.relay).toBe(RELAY);
+
+		const forgot = new PushNotifier(state, fakeSender([{ ok: false, status: 401, reason: "unknown_credential" }]).factory);
+		await forgot.test(0);
+		expect(state.device("phone-0001")!.push).toMatchObject({ token: TOKEN });
+		expect(state.device("phone-0001")!.push?.relay).toBeUndefined();
+		expect(forgot.lastError).toContain("signs up again");
+
+		// A credential the app replaced while that push was in flight stays.
+		const fresh = `ppr1.${"1".repeat(32)}.${"y".repeat(43)}`;
+		state.setPush("phone-0001", { ...TARGET, relay: RELAY });
+		const racing = new PushNotifier(state, () => ({
+			send: async () => {
+				state.setPush("phone-0001", { ...TARGET, relay: fresh });
+				return { ok: false, status: 401, reason: "unknown_credential" };
+			},
+			close: () => {},
+		}));
+		await racing.test(0);
+		expect(state.device("phone-0001")!.push?.relay).toBe(fresh);
+	});
+});

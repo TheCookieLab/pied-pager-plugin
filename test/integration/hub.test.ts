@@ -4,7 +4,7 @@ import { parseAsk } from "../../omp/form";
 import { Bridge, isTailscaleAddress, listenPlan } from "../../core/hub";
 import { RequestBook } from "../../core/requests";
 import { HostState } from "../../core/state";
-import { FORM, hostFetch, TestDevice, testState, waitFor } from "../helpers";
+import { FAST_TIMING, FORM, hostFetch, TestDevice, testState, waitFor } from "../helpers";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -15,7 +15,7 @@ async function omp(state: HostState) {
 	// A second "process" shares the home folder but has its own book and bridge.
 	const own = await HostState.open(state.home);
 	const book = new RequestBook({ hostId: own.config.hostId, hostName: own.config.hostName });
-	const bridge = await Bridge.create(own, book);
+	const bridge = await Bridge.create(own, book, { timing: FAST_TIMING });
 	cleanup.push(() => bridge.stop());
 	await bridge.start();
 	const answers: unknown[] = [];

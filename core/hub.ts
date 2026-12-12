@@ -30,6 +30,7 @@ import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory
 import type { RequestBook } from "./requests";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
+import { DEFAULT_TIMING, type Timing, timing } from "./timing";
 
 /** Requests signed further than this from the host's clock are refused. */
 export const CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -194,15 +195,16 @@ export class Hub {
 	private constructor(
 		private readonly state: HostState,
 		private readonly signer: Signer,
-		pushSender?: SenderFactory,
+		pushSender: SenderFactory | undefined,
+		timing: Timing,
 	) {
 		this.plan = listenPlan(state.config);
-		this.push = new PushNotifier(state, pushSender);
+		this.push = new PushNotifier(state, pushSender, Date.now, timing.badgeDebounceMs);
 	}
 
 	/** Become the leader, or undefined when another process already is. */
-	static async tryLead(state: HostState, signer: Signer, pushSender?: SenderFactory): Promise<Hub | undefined> {
-		const hub = new Hub(state, signer, pushSender);
+	static async tryLead(state: HostState, signer: Signer, pushSender: SenderFactory | undefined, timing: Timing): Promise<Hub | undefined> {
+		const hub = new Hub(state, signer, pushSender, timing);
 		try {
 			hub.agentServer = await serveAgent<AgentSocketData>({
 				hostname: "127.0.0.1",
@@ -557,9 +559,13 @@ export class Hub {
 // ---------------------------------------------------------------------------------------------
 // Bridge: what each agent process runs
 
-const WELCOME_WAIT_MS = 1000;
 const OUTDATED_LEADER =
 	"Another agent window runs an older Pied Pager, so this window's questions can't reach your devices yet. Restart that window and they'll pick up the new one.";
+
+export interface BridgeOptions {
+	pushSender?: SenderFactory;
+	timing?: Partial<Timing>;
+}
 
 export type BridgeStatus =
 	| { role: "leader"; urls: string[]; note?: string; error?: string }
@@ -593,13 +599,14 @@ export class Bridge {
 		private readonly book: RequestBook,
 		private readonly signer: Signer,
 		private readonly pushSender?: SenderFactory,
+		private readonly timing: Timing = DEFAULT_TIMING,
 	) {
 		this.localOwner = { submit: (submission, device) => this.book.submit(submission, device) };
 	}
 
-	/** `pushSender` stands in for APNs in tests. */
-	static async create(state: HostState, book: RequestBook, pushSender?: SenderFactory): Promise<Bridge> {
-		return new Bridge(state, book, await Signer.from(state.hostKey), pushSender);
+	/** Tests pass a `pushSender` that stands in for APNs, and shorter waits. */
+	static async create(state: HostState, book: RequestBook, options: BridgeOptions = {}): Promise<Bridge> {
+		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing));
 	}
 
 	/** The latest push failure, when this process leads (only the leader pages devices). */
@@ -609,7 +616,7 @@ export class Bridge {
 
 	/** Page every registered device with a test banner, from this process whether it leads or not. */
 	async testPush(): Promise<DeliveryReport[]> {
-		const notifier = new PushNotifier(this.state, this.pushSender);
+		const notifier = new PushNotifier(this.state, this.pushSender, Date.now, this.timing.badgeDebounceMs);
 		try {
 			return await notifier.test(this.hub?.openRequests().length ?? this.book.open().length);
 		} finally {
@@ -692,7 +699,7 @@ export class Bridge {
 		clearTimeout(this.retry);
 		let hub: Hub | undefined;
 		try {
-			hub = await Hub.tryLead(this.state, this.signer, this.pushSender);
+			hub = await Hub.tryLead(this.state, this.signer, this.pushSender, this.timing);
 		} catch (error) {
 			if (!(error instanceof MissingDependencyError)) throw error;
 			this.startError = error.message;
@@ -720,7 +727,7 @@ export class Bridge {
 			socket.onopen = () => {
 				socket.send(JSON.stringify({ type: "hello", nonce } satisfies AgentMessage));
 				// A leader too old to prove itself gets no questions; status() names it.
-				setTimeout(resolve, WELCOME_WAIT_MS).unref?.();
+				setTimeout(resolve, this.timing.welcomeWaitMs).unref?.();
 			};
 			socket.onmessage = async event => {
 				let message: AgentMessage;

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { createAskTool } from "../../omp/ask";
-import { RequestBook } from "../../core/requests";
-import type { PairedDevice } from "../../core/state";
-import { FORM, TestDevice } from "../helpers";
+import { createAskTool } from "../../../omp/ask";
+import { RequestBook } from "../../../core/requests";
+import type { PairedDevice } from "../../../core/state";
+import { FORM, TestDevice } from "../../helpers";
 
 /** A stand-in for OMP's dialog: settles when the test answers locally, or rejects when aborted. */
 function fakeContext(options: { hasUI?: boolean } = {}) {

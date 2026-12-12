@@ -11,9 +11,9 @@ import type { Bridge } from "./hub";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RequestBook } from "./requests";
 import type { HostState, PairedDevice } from "./state";
+import { type Timing, timing } from "./timing";
 
 const WIDGET = "pied-pager-pair";
-const POLL_MS = 1000;
 
 const SUBCOMMANDS = [
 	{ name: "pair", usage: "pair", description: "Show a QR code to pair your iPhone (and its Watch)" },
@@ -154,14 +154,21 @@ export function snagMessage(error: unknown): string {
 	return `😵 /pager hit a snag: ${error instanceof Error ? error.message : String(error)}\nTry again, or run /pager help.`;
 }
 
+/** The part of the {@link Bridge} `/pager` uses, so its copy can be tested without serving anything. */
+export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "pushError" | "testPush">;
+
 export class PagerCommands {
 	private stopPairing?: () => void;
+	private readonly timing: Timing;
 
 	constructor(
 		private readonly state: HostState,
 		private readonly book: RequestBook,
-		private readonly bridge: Bridge,
-	) {}
+		private readonly bridge: PagerBridge,
+		overrides: Partial<Timing> = {},
+	) {
+		this.timing = timing(overrides);
+	}
 
 	async run(args: string, ctx: { ui: PagerUI }): Promise<void> {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
@@ -250,7 +257,7 @@ export class PagerCommands {
 				stop();
 				ctx.ui.notify("⌛ The pairing code ran out (they last 10 minutes, to keep strangers out). Run /pager pair for a fresh one whenever you're ready.", "warning");
 			}
-		}, POLL_MS);
+		}, this.timing.pairPollMs);
 		timer.unref?.();
 		const stop = () => {
 			clearInterval(timer);
