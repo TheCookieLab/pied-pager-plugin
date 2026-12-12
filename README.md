@@ -60,7 +60,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
-| `/pager push` | Shows push setup and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your APNs key; `/pager push test` sends a test banner. |
+| `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
 | `/pager help` | Lists all of the above. |
 
 Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
@@ -108,7 +108,10 @@ Tailscale is the recommended way, because it also works away from home. Either w
 
 ## Push banners
 
-With an Apple Developer Program key, this computer pages your iPhone (and, through it, your Apple Watch) when a question arrives, even with the app closed, and keeps the app badge at the number of open questions. It talks to Apple Push Notification service directly; nothing else sits in between. Setup takes three steps: see [docs/omp-watch/push-setup.md](../docs/omp-watch/push-setup.md).
+This computer pages your iPhone (and, through it, your Apple Watch) when a question arrives, even with the app closed, and keeps the app badge at the number of open questions. Two ways:
+
+- **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. Relayed banners carry only the badge and opaque ids, never the question, the project or this computer's name, so they say just that something needs your call. See [relay/README.md](../relay/README.md). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
+- **Building from source:** this computer talks to Apple Push Notification service directly with your own Apple Developer key, and banners preview the question. Setup takes three steps: see [docs/omp-watch/push-setup.md](../docs/omp-watch/push-setup.md). A computer with its own key always uses it.
 
 ## Develop
 

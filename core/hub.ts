@@ -26,7 +26,7 @@ import {
 	requestSigningString,
 	responseSigningString,
 } from "./protocol";
-import { type DeliveryReport, PushNotifier, type SenderFactory } from "./push";
+import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
@@ -380,8 +380,9 @@ export class Hub {
 		} catch {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const { token, environment, topic } = registration;
+		const { token, environment, topic, relay } = registration;
 		if (
+			(relay !== undefined && (typeof relay !== "string" || !RELAY_CREDENTIAL.test(relay))) ||
 			typeof token !== "string" ||
 			!/^([0-9A-Fa-f]{64,200})?$/.test(token) ||
 			(environment !== "development" && environment !== "production") ||
@@ -390,9 +391,12 @@ export class Hub {
 		) {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const push = token ? { token: token.toLowerCase(), environment, topic, updatedAt: new Date().toISOString() } : undefined;
+		const push = token
+			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), updatedAt: new Date().toISOString() }
+			: undefined;
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
-		return this.respond({ registered, hostReady: this.state.apns() !== undefined } satisfies PushTokenResponse, time);
+		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;
+		return this.respond({ registered, hostReady: via !== null, via } satisfies PushTokenResponse, time);
 	}
 
 	/** A paired device asks for a fresh one-time code, so it can hand pairing to a companion (its watch). */

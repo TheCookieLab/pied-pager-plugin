@@ -1,10 +1,14 @@
 /**
- * Push banners and the app badge, sent straight from this computer to Apple Push Notification service
- * (APNs) with the owner's own auth key: there is no Pied Pager server in between.
+ * Push banners and the app badge. Two ways out:
  *
- * APNs takes HTTP/2 only, with a short ES256 JWT (the "provider token") signed by the `.p8` key.
+ * - With the owner's own APNs auth key (`/pager push setup`, for builds from source), straight from this
+ *   computer to Apple Push Notification service. APNs takes HTTP/2 only, with a short ES256 JWT (the
+ *   "provider token") signed by the `.p8` key.
+ * - Otherwise through Pied Pager's push relay, with the credential the app got there. The relay holds
+ *   the App Store app's key and checks the subscription. It gets only the badge and opaque ids, never
+ *   the question, the project or this computer's name, so relayed banners say just that something waits.
  */
-import { createPrivateKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, sign } from "node:crypto";
 import * as http2 from "node:http2";
 import type { PendingRequest } from "./protocol";
 import type { ApnsCredentials, HostState, PushRegistration } from "./state";
@@ -15,6 +19,12 @@ export const APNS_ORIGINS = {
 } as const;
 
 export type ApnsOrigins = Record<PushRegistration["environment"], string>;
+
+/** Pied Pager's push relay. `PIED_PAGER_RELAY_URL` points elsewhere, e.g. at staging. */
+export const DEFAULT_RELAY_URL = "https://relay.piedpager.com";
+
+/** What the relay hands out: `ppr1.<id>.<secret>`. */
+export const RELAY_CREDENTIAL = /^ppr1\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}$/;
 
 /** APNs refuses tokens older than an hour and throttles ones refreshed more often than every 20 minutes. */
 const PROVIDER_TOKEN_TTL_MS = 40 * 60 * 1000;
@@ -186,9 +196,78 @@ export function isDeadToken(result: PushResult): boolean {
 	return !result.ok && (result.status === 410 || (result.status === 400 && ["BadDeviceToken", "DeviceTokenNotForTopic"].includes(result.reason)));
 }
 
+/** The relay no longer knows the device's credential. The app registers again and sends a new one. */
+export function isStaleRelayCredential(result: PushResult): boolean {
+	return !result.ok && result.status === 401 && result.reason === "unknown_credential";
+}
+
+/** A short opaque stand-in, so the relay can group banners without learning the session id. */
+function opaque(text: string): string {
+	return createHash("sha256").update(text).digest("base64url").slice(0, 22);
+}
+
+/** The relay's push request for a message: only its kind, the badge and opaque ids. */
+export function relayRequest(message: ApnsMessage): Record<string, unknown> {
+	const { aps, pp } = message.payload;
+	if (!aps.alert) return { kind: "badge", badge: aps.badge };
+	if (!pp) return { kind: "test", badge: aps.badge };
+	const thread = aps["thread-id"];
+	return {
+		kind: "question",
+		badge: aps.badge,
+		requestId: pp.requestId,
+		hostId: pp.hostId,
+		...(thread ? { threadId: opaque(thread) } : {}),
+	};
+}
+
+/** Sends through Pied Pager's push relay, with the credential each device registered. */
+export class RelayClient implements PushSender {
+	constructor(
+		readonly baseUrl: string = process.env.PIED_PAGER_RELAY_URL || DEFAULT_RELAY_URL,
+		private readonly fetcher: typeof fetch = fetch,
+	) {}
+
+	async send(target: PushRegistration, message: ApnsMessage): Promise<PushResult> {
+		if (!target.relay) return { ok: false, status: 0, reason: "NoRelayCredential" };
+		try {
+			const res = await this.fetcher(`${this.baseUrl.replace(/\/$/, "")}/v1/pushes`, {
+				method: "POST",
+				headers: { authorization: `Bearer ${target.relay}`, "content-type": "application/json" },
+				body: JSON.stringify(relayRequest(message)),
+				signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+			});
+			if (res.ok) return { ok: true };
+			let reason = "Unknown";
+			try {
+				const body = (await res.json()) as { error?: string; reason?: string };
+				// Apple's own reason when the relay passes one on, else the relay's error code.
+				reason = body.reason ?? body.error ?? reason;
+			} catch {}
+			return { ok: false, status: res.status, reason };
+		} catch (error) {
+			return { ok: false, status: 0, reason: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	close(): void {}
+}
+
 /** What a failed push means, in words someone at the terminal can act on. */
 export function describeFailure(result: Exclude<PushResult, { ok: true }>): string {
 	switch (result.reason) {
+		case "subscription_required":
+			return "Banners while the app is closed come with Pied Pager Plus. Subscribe in the app on your iPhone and they start right away.";
+		case "unknown_credential":
+		case "NoRelayCredential":
+			return "The push relay forgot this device. Open Pied Pager on it once and it signs up again.";
+		case "device_gone":
+			return "That device stopped taking banners (the app was removed or notifications turned off).";
+		case "slow_down":
+			return "That's a lot of pages at once, so the relay is taking a short breather. Banners resume on their own.";
+		case "not_configured":
+		case "internal":
+			return "Pied Pager's push relay is having a moment. Banners resume once it's back.";
 		case "InvalidProviderToken":
 		case "MissingProviderToken":
 			return "Apple didn't accept the APNs key. Double-check the Team ID and Key ID, then run /pager push setup again.";
@@ -298,7 +377,10 @@ export function badgeMessage(badge: number): ApnsMessage {
 // ---------------------------------------------------------------------------------------------
 // Who gets paged, and when
 
-export type SenderFactory = (credentials: ApnsCredentials) => PushSender;
+/** Makes the sender for this computer's own APNs key, or with no key, for the push relay. */
+export type SenderFactory = (credentials: ApnsCredentials | undefined) => PushSender;
+
+export const defaultSender: SenderFactory = credentials => (credentials ? new ApnsClient(credentials) : new RelayClient());
 
 export interface DeliveryReport {
 	device: string;
@@ -318,7 +400,7 @@ export class PushNotifier {
 
 	constructor(
 		private readonly state: HostState,
-		private readonly connect: SenderFactory = credentials => new ApnsClient(credentials),
+		private readonly connect: SenderFactory = defaultSender,
 		private readonly now: () => number = Date.now,
 	) {}
 
@@ -351,21 +433,23 @@ export class PushNotifier {
 		this.sender = undefined;
 	}
 
-	private currentSender(): PushSender | undefined {
+	/** This computer's own key when it has one (builds from source), else the relay. */
+	private currentSender(): { sender: PushSender; viaRelay: boolean } {
 		const credentials = this.state.apns();
-		if (!credentials) return undefined;
-		const key = `${credentials.teamId}:${credentials.keyId}:${credentials.privateKey}`;
+		const key = credentials ? `${credentials.teamId}:${credentials.keyId}:${credentials.privateKey}` : "relay";
 		if (this.sender?.key !== key) {
 			this.sender?.sender.close();
 			this.sender = { key, sender: this.connect(credentials) };
 		}
-		return this.sender.sender;
+		return { sender: this.sender.sender, viaRelay: !credentials };
 	}
 
 	private async deliver(message: ApnsMessage): Promise<DeliveryReport[]> {
-		const devices = this.state.devices().filter(device => device.push);
-		const sender = devices.length > 0 ? this.currentSender() : undefined;
-		if (!sender) return [];
+		const listening = this.state.devices().filter(device => device.push);
+		if (listening.length === 0) return [];
+		const { sender, viaRelay } = this.currentSender();
+		// Without a key of our own, only devices that registered with the relay can be paged.
+		const devices = viaRelay ? listening.filter(device => device.push!.relay) : listening;
 		return Promise.all(
 			devices.map(async device => {
 				const push = device.push!;
@@ -374,6 +458,10 @@ export class PushNotifier {
 				else {
 					this.lastError = describeFailure(result);
 					if (isDeadToken(result)) this.state.setPush(device.deviceId, undefined, push.token);
+					else if (viaRelay && isStaleRelayCredential(result)) {
+						const { relay: _stale, ...rest } = push;
+						this.state.setPush(device.deviceId, rest, push.token, push.relay);
+					}
 				}
 				return { device: device.name, result };
 			}),

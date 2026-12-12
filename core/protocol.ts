@@ -203,12 +203,16 @@ export interface PushTokenRequest {
 	environment: "development" | "production";
 	/** The app's bundle id. */
 	topic: string;
+	/** The device's push relay credential, when the app registered with the relay. */
+	relay?: string;
 }
 
 export interface PushTokenResponse {
 	registered: boolean;
-	/** False until `/pager push setup` gave this computer an APNs key. */
+	/** True when this computer can page the device: with its own APNs key, or through the relay. */
 	hostReady: boolean;
+	/** How banners will go out: this computer's own key, Pied Pager's relay, or not at all yet. */
+	via?: "key" | "relay" | null;
 }
 
 // Signing strings. Each starts with a domain tag so a signature for one purpose never verifies another.

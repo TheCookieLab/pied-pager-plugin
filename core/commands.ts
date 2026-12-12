@@ -327,17 +327,32 @@ export class PagerCommands {
 		];
 		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
-		else if (!this.state.apns()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
+		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
 		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
 	}
 
 	/** One line on push banners, for `/pager status` and `/pager push`. */
 	private pushSummary(): string {
 		const credentials = this.state.apns();
-		if (!credentials) return "not set up yet";
-		const ready = this.state.devices().filter(device => device.push).length;
 		const error = this.bridge.pushError;
-		return `on (key ${credentials.keyId}) · ${count(ready, "device")} listening${error ? ` · ⚠️  ${error}` : ""}`;
+		const warning = error ? ` · ⚠️  ${error}` : "";
+		if (credentials) {
+			const ready = this.state.devices().filter(device => device.push).length;
+			return `on (key ${credentials.keyId}) · ${count(ready, "device")} listening${warning}`;
+		}
+		const relayed = this.relayedDevices().length;
+		if (relayed === 0) return "not set up yet";
+		return `on, through Pied Pager's relay · ${count(relayed, "device")} listening${warning}`;
+	}
+
+	/** Devices that can be paged through the relay, for computers without a key of their own. */
+	private relayedDevices() {
+		return this.state.devices().filter(device => device.push?.relay);
+	}
+
+	/** Whether any banner can go out from here at all. */
+	private canPush(): boolean {
+		return this.state.apns() !== undefined || this.relayedDevices().length > 0;
 	}
 
 	private async push(args: string[], ctx: { ui: PagerUI }): Promise<void> {
@@ -353,16 +368,18 @@ export class PagerCommands {
 					devices.map(device => [
 						device.name,
 						device.push
-							? `listening (${device.push.environment === "development" ? "Xcode build" : "App Store build"})`
+							? `listening (${device.push.environment === "development" ? "Xcode build" : "App Store build"}${!this.state.apns() && device.push.relay ? ", via the relay" : ""})`
 							: "notifications not turned on in the app yet",
 					]),
 				),
 			);
 		}
-		if (!this.state.apns()) {
+		if (!this.canPush()) {
 			lines.push(
 				"",
-				"To page your iPhone even when Pied Pager is closed, this computer needs an APNs key from your Apple Developer account. Three steps:",
+				"With the App Store app, there's nothing to set up here: turn on notifications in Pied Pager on your iPhone, and banners come through Pied Pager's relay (part of Pied Pager Plus).",
+				"",
+				"Building the app from source? Then this computer sends banners itself, with an APNs key from your Apple Developer account. Three steps:",
 				"",
 				"  1. On developer.apple.com, open Certificates, IDs & Profiles → Keys → +.",
 				"     Tick Apple Push Notifications service (APNs) and download AuthKey_KEYID.p8.",
@@ -371,7 +388,8 @@ export class PagerCommands {
 				"",
 				`The full walkthrough: ${PUSH_GUIDE}`,
 			);
-		} else lines.push("", "/pager push test sends a test banner. /pager push setup swaps in a new key.");
+		} else if (this.state.apns()) lines.push("", "/pager push test sends a test banner. /pager push setup swaps in a new key.");
+		else lines.push("", "/pager push test sends a test banner through the relay.");
 		ctx.ui.notify(lines.join("\n"), "info");
 	}
 
@@ -446,8 +464,8 @@ export class PagerCommands {
 	}
 
 	private async pushTest(ctx: { ui: PagerUI }): Promise<void> {
-		if (!this.state.apns()) {
-			ctx.ui.notify("This computer has no APNs key yet, so it can't send banners. /pager push shows how to add one.", "warning");
+		if (!this.canPush()) {
+			ctx.ui.notify("No device has turned on banners yet. Allow notifications in Pied Pager on your iPhone, or see /pager push.", "warning");
 			return;
 		}
 		const reports = await this.bridge.testPush();

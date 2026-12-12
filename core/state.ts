@@ -41,6 +41,11 @@ export interface PushRegistration {
 	environment: "development" | "production";
 	/** The app's bundle id, which APNs calls the topic. */
 	topic: string;
+	/**
+	 * The device's push relay credential (`ppr1.…`), for computers without their own APNs key: App Store
+	 * builds page through Pied Pager's relay, which holds the key and checks the subscription.
+	 */
+	relay?: string;
 	updatedAt: string;
 }
 
@@ -238,12 +243,14 @@ export class HostState {
 
 	/**
 	 * Set or clear where pushes for a device go. With `ifToken`, only a device still registered with that
-	 * token changes, so dropping a dead token never clobbers a fresh one. Returns whether the device exists.
+	 * token (and, with `ifRelay`, that relay credential) changes, so dropping a dead one never clobbers a fresh
+	 * one. Returns whether the device exists.
 	 */
-	setPush(deviceId: string, push: PushRegistration | undefined, ifToken?: string): boolean {
+	setPush(deviceId: string, push: PushRegistration | undefined, ifToken?: string, ifRelay?: string): boolean {
 		return this.updateDevices(devices => {
 			const device = devices.find(existing => existing.deviceId === deviceId);
-			if (!device || (ifToken !== undefined && device.push?.token !== ifToken)) return { result: device !== undefined };
+			const stale = (ifToken !== undefined && device?.push?.token !== ifToken) || (ifRelay !== undefined && device?.push?.relay !== ifRelay);
+			if (!device || stale) return { result: device !== undefined };
 			const { push: _old, ...rest } = device;
 			return { devices: devices.map(existing => (existing === device ? { ...rest, ...(push ? { push } : {}) } : existing)), result: true };
 		});
