@@ -11,7 +11,7 @@
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import * as http2 from "node:http2";
 import type { PendingRequest } from "./protocol";
-import type { ApnsCredentials, HostState, PushRegistration } from "./state";
+import type { ApnsCredentials, HostState, PairedDevice, PushRegistration } from "./state";
 import { DEFAULT_TIMING } from "./timing";
 
 export const APNS_ORIGINS = {
@@ -58,6 +58,8 @@ export interface ApnsMessage {
 	collapseId?: string;
 	/** True for banners; badge-only updates go at low priority. */
 	urgent: boolean;
+	/** The computer sending it. The relay keeps each computer's count and sends the device their sum. */
+	hostId?: string;
 }
 
 export type PushResult = { ok: true } | { ok: false; status: number; reason: string };
@@ -209,14 +211,17 @@ function opaque(text: string): string {
 /** The relay's push request for a message: only its kind, the badge and opaque ids. */
 export function relayRequest(message: ApnsMessage): Record<string, unknown> {
 	const { aps, pp } = message.payload;
-	if (!aps.alert) return { kind: "badge", badge: aps.badge };
-	if (!pp) return { kind: "test", badge: aps.badge };
+	// Each computer knows only its own open questions, so the relay adds the counts up per computer.
+	// `sumBadges` tells the relay this plugin names itself on badge-only pushes too, so its counts can be summed.
+	const host = message.hostId ? { hostId: message.hostId, sumBadges: true } : pp?.hostId ? { hostId: pp.hostId } : {};
+	if (!aps.alert) return { kind: "badge", badge: aps.badge, ...host };
+	if (!pp) return { kind: "test", badge: aps.badge, ...host };
 	const thread = aps["thread-id"];
 	return {
 		kind: "question",
 		badge: aps.badge,
 		requestId: pp.requestId,
-		hostId: pp.hostId,
+		...host,
 		...(thread ? { threadId: opaque(thread) } : {}),
 	};
 }
@@ -428,6 +433,16 @@ export class PushNotifier {
 		return this.deliver(testMessage(this.state.config.hostName, openCount));
 	}
 
+	/**
+	 * Devices this computer just unpaired: through the relay, which adds up each computer's count, set this
+	 * computer's share to zero, since nothing it says later reaches them. A computer's own key sets the badge
+	 * outright, so there it's left alone rather than wiping the other computers' counts.
+	 */
+	async release(devices: PairedDevice[]): Promise<DeliveryReport[]> {
+		if (this.state.apns()) return [];
+		return this.deliver(badgeMessage(0), devices.filter(device => device.push?.relay));
+	}
+
 	stop(): void {
 		clearTimeout(this.badgeTimer);
 		this.sender?.sender.close();
@@ -445,8 +460,8 @@ export class PushNotifier {
 		return { sender: this.sender.sender, viaRelay: !credentials };
 	}
 
-	private async deliver(message: ApnsMessage): Promise<DeliveryReport[]> {
-		const listening = this.state.devices().filter(device => device.push);
+	private async deliver(message: ApnsMessage, to: PairedDevice[] = this.state.devices()): Promise<DeliveryReport[]> {
+		const listening = to.filter(device => device.push);
 		if (listening.length === 0) return [];
 		const { sender, viaRelay } = this.currentSender();
 		// Without a key of our own, only devices that registered with the relay can be paged.
@@ -454,7 +469,7 @@ export class PushNotifier {
 		return Promise.all(
 			devices.map(async device => {
 				const push = device.push!;
-				const result = await sender.send(push, message);
+				const result = await sender.send(push, { ...message, hostId: this.state.config.hostId });
 				if (result.ok) this.lastError = undefined;
 				else {
 					this.lastError = describeFailure(result);

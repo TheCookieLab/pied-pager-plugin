@@ -124,7 +124,7 @@ describe("push through the hub", () => {
 
 		expect((await device.answer(base, asked.requestId, 1, { db: "sqlite" })).status).toBe("accepted");
 		await waitFor(() => fake.sent.length === 2, 2000);
-		expect(fake.sent[1]!.message).toEqual({ payload: { aps: { badge: 0 } }, urgent: false });
+		expect(fake.sent[1]!.message).toEqual({ payload: { aps: { badge: 0 } }, urgent: false, hostId: state.config.hostId });
 
 		// An empty token turns pushes off for this device.
 		expect((await device.call(base, "POST", "/v1/push-token", body(""))).body).toEqual({ registered: false, hostReady: true, via: "key" });

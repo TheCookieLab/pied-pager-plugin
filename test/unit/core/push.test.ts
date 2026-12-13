@@ -96,7 +96,7 @@ describe("push notifier", () => {
 		await waitFor(() => fake.sent.length === 1, 2000);
 		await Bun.sleep(50);
 		expect(fake.sent).toHaveLength(1);
-		expect(fake.sent[0]!.message).toEqual({ payload: { aps: { badge: 0 } }, urgent: false });
+		expect(fake.sent[0]!.message).toEqual({ payload: { aps: { badge: 0 } }, urgent: false, hostId: state.config.hostId });
 	});
 
 	test("drops a dead token, and remembers why a push failed", async () => {
@@ -152,6 +152,13 @@ describe("push relay", () => {
 		expect(relayRequest(badgeMessage(0))).toEqual({ kind: "badge", badge: 0 });
 	});
 
+	test("names the sending computer on every push, so the relay can add up badges across computers", () => {
+		const from = (message: ReturnType<typeof badgeMessage>) => relayRequest({ ...message, hostId: "laptop" });
+		expect(from(badgeMessage(1))).toEqual({ kind: "badge", badge: 1, hostId: "laptop", sumBadges: true });
+		expect(from(testMessage("Studio Mac", 2))).toEqual({ kind: "test", badge: 2, hostId: "laptop", sumBadges: true });
+		expect(from(questionMessage(request(), 3, true))).toMatchObject({ kind: "question", badge: 3, hostId: "laptop", sumBadges: true });
+	});
+
 	test("posts to the relay with the device's credential and reads its answers", async () => {
 		const ok = fakeRelay();
 		expect(await ok.client.send({ ...TARGET, relay: RELAY }, badgeMessage(3))).toEqual({ ok: true });
@@ -167,6 +174,29 @@ describe("push relay", () => {
 			throw new TypeError("fetch failed");
 		}) as unknown as typeof fetch);
 		expect((await down.send({ ...TARGET, relay: RELAY }, badgeMessage(0))).ok).toBe(false);
+	});
+
+	test("unpairing a device zeroes this computer's share of its relay badge, and nobody else's", async () => {
+		const state = await testState();
+		state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
+		state.addDevice({ deviceId: "phone-0002", name: "iPad", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0001", { ...TARGET, relay: RELAY });
+		state.setPush("phone-0002", { ...TARGET, token: "b".repeat(64), relay: RELAY });
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, () => fake.factory());
+		const [iPhone] = state.devices();
+		await notifier.release([iPhone!]);
+		expect(fake.sent).toHaveLength(1);
+		expect(fake.sent[0]!.target.token).toBe(TOKEN);
+		expect(relayRequest(fake.sent[0]!.message)).toEqual({ kind: "badge", badge: 0, hostId: state.config.hostId, sumBadges: true });
+	});
+
+	test("with its own key, unpairing leaves the badge alone, since a zero there would wipe every computer's count", async () => {
+		const state = await stateWithDevice();
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, fake.factory);
+		expect(await notifier.release(state.devices())).toEqual([]);
+		expect(fake.sent).toHaveLength(0);
 	});
 
 	test("without a key of its own, the computer pages relay-registered devices through the relay", async () => {

@@ -624,6 +624,18 @@ export class Bridge {
 		}
 	}
 
+	/** Zero this computer's share of the badge on devices it just unpaired. Best effort. */
+	async releaseBadges(devices: PairedDevice[]): Promise<void> {
+		const notifier = new PushNotifier(this.state, this.pushSender, Date.now, this.timing.badgeDebounceMs);
+		try {
+			await notifier.release(devices);
+		} catch {
+			// The relay ages the count out after a week anyway.
+		} finally {
+			notifier.stop();
+		}
+	}
+
 	get keyFingerprint(): string {
 		return keyFingerprint(this.signer.publicKey);
 	}

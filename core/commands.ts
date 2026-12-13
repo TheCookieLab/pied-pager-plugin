@@ -155,7 +155,7 @@ export function snagMessage(error: unknown): string {
 }
 
 /** The part of the {@link Bridge} `/pager` uses, so its copy can be tested without serving anything. */
-export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "pushError" | "testPush">;
+export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "pushError" | "testPush" | "releaseBadges">;
 
 export class PagerCommands {
 	private stopPairing?: () => void;
@@ -291,6 +291,8 @@ export class PagerCommands {
 			ctx.ui.notify(`No paired device goes by "${query}".${paired}`, "warning");
 			return;
 		}
+		// Their badge still counts this computer's open questions; nothing it sends reaches them now.
+		void this.bridge.releaseBadges(removed);
 		const pronoun = removed.length === 1 ? "It" : "They";
 		ctx.ui.notify(
 			`👋 Unpaired ${listNames(removed.map(device => device.name))}. ${pronoun} can no longer see or answer this computer's questions. Changed your mind? Pair again with /pager pair.`,

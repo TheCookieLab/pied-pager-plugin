@@ -30,7 +30,7 @@ function fakeUi() {
 }
 
 /** A bridge that leads on loopback without serving anything: `/pager` only reads what it reports. */
-function fakeBridge(): PagerBridge {
+function fakeBridge(released: string[][] = []): PagerBridge {
 	return {
 		start: async () => {},
 		urls: () => ["https://127.0.0.1:47474"],
@@ -38,15 +38,19 @@ function fakeBridge(): PagerBridge {
 		keyFingerprint: "ab12 cd34",
 		pushError: undefined,
 		testPush: async () => [],
+		releaseBadges: async devices => {
+			released.push(devices.map(device => device.name));
+		},
 	};
 }
 
 async function setup() {
 	const state = await testState();
 	const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
-	const commands = new PagerCommands(state, book, fakeBridge(), FAST_TIMING);
+	const released: string[][] = [];
+	const commands = new PagerCommands(state, book, fakeBridge(released), FAST_TIMING);
 	cleanup.push(() => commands.dispose());
-	return { state, commands };
+	return { state, commands, released };
 }
 
 /** What the hub does when a device redeems a pairing code. */
@@ -94,7 +98,7 @@ describe("/pager", () => {
 	});
 
 	test("devices, revoke and status", async () => {
-		const { state, commands } = await setup();
+		const { state, commands, released } = await setup();
 		const ui = fakeUi();
 		await commands.run("devices", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("Nothing paired yet");
@@ -111,6 +115,8 @@ describe("/pager", () => {
 		expect(ui.notes.pop()!.text).toContain('No paired device goes by "ipad"');
 		await commands.run("revoke iphone", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("👋 Unpaired iPhone. It can no longer");
+		// Its badge stops counting this computer's questions.
+		expect(released).toEqual([["iPhone"]]);
 		await commands.run("", ui.ctx);
 		const status = ui.notes.pop()!.text;
 		expect(status).toMatch(/Reachable at +https:\/\/127\.0\.0\.1:/);
