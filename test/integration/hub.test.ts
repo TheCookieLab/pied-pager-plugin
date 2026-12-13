@@ -351,8 +351,8 @@ describe("reach", () => {
 	test("says whether paired devices can get here, and never guesses while starting", async () => {
 		const reachable = await testState();
 		const bridge = await Bridge.create(reachable, new RequestBook({ hostId: reachable.config.hostId, hostName: "Test Mac" }));
-		// Tailscale never runs in tests, so `tailscale` can't serve anyone.
-		const lonely = await testState({ listen: "tailscale" });
+		// 192.0.2.1 is reserved for documentation, so no computer has it, Tailscale or not.
+		const lonely = await testState({ listen: "192.0.2.1" });
 		const stranded = await Bridge.create(lonely, new RequestBook({ hostId: lonely.config.hostId, hostName: "Test Mac" }));
 		try {
 			expect(bridge.reach()).toBe("unknown");

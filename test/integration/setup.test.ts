@@ -25,7 +25,10 @@ fs.writeFileSync(path.join(bin, "pi"), `#!/bin/sh\necho "pi $*" >> "$LOG"\n[ -z 
 function setup(env: Record<string, string> = {}) {
 	const log = path.join(bin, `log-${Math.random()}`);
 	fs.writeFileSync(log, "");
-	const run = Bun.spawnSync(["bash", SCRIPT], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, ...env } });
+	const run = Bun.spawnSync(["bash", SCRIPT], {
+		// BASH_ENV would make bash read a startup file that can put the real omp ahead of the stand-ins.
+		env: { ...process.env, BASH_ENV: "", ENV: "", PATH: `${bin}:${process.env.PATH}`, LOG: log, ...env },
+	});
 	return { code: run.exitCode, out: run.stdout.toString(), calls: fs.readFileSync(log, "utf8").trim().split("\n") };
 }
 
