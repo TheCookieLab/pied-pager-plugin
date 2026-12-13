@@ -6,7 +6,8 @@ It works with [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) and with [Pi
 
 ## Quick start
 
-1. Run `plugin/setup.sh` (see [Install](#install)) and restart your agent.
+1. Install it with one command (see [Install](#install)) and restart your agent:
+   `omp plugin install pied-pager` for Oh My Pi, or `pi install npm:pied-pager` for Pi.
 2. Type `/pager pair`. A QR code appears above the prompt.
 3. Open Pied Pager on your iPhone, tap **Pair a computer**, and scan it. Your Apple Watch comes along through the phone.
 
@@ -28,13 +29,27 @@ A new agent needs only a new adapter: turn its question into a `Question` (`core
 
 ## Install
 
-One command installs the dependencies and hooks Pied Pager into every agent it finds (Oh My Pi, Pi, or both). Run it again after every update; it's safe to repeat.
+Pied Pager is on npm as [`pied-pager`](https://www.npmjs.com/package/pied-pager). Install it through your agent, then restart its windows (in Pi, `/reload` works too).
+
+| | Oh My Pi | Pi |
+| - | - | - |
+| Install | `omp plugin install pied-pager` | `pi install npm:pied-pager` |
+| Update | `omp plugin upgrade pied-pager` | `pi update --extensions` |
+| Remove | `omp plugin uninstall pied-pager` | `pi remove npm:pied-pager` |
+
+Using both? Install it in each. They share one set of paired devices, so you pair your phone once.
+
+Name the package when you update in Oh My Pi: a bare `omp plugin upgrade` skips plugins installed from npm.
+
+### From a checkout
+
+Working on Pied Pager itself? One command installs the dependencies and hooks your checkout into every agent it finds (Oh My Pi, Pi, or both). Run it again after every pull; it's safe to repeat.
 
 ```bash
 /path/to/pied-pager/plugin/setup.sh
 ```
 
-Then restart your agent windows (in Pi, `/reload` works too).
+If you installed Pied Pager from npm before, remove that copy first (see above), so `ask` isn't registered twice.
 
 <details>
 <summary>Doing it by hand</summary>
@@ -116,6 +131,7 @@ This computer pages your iPhone (and, through it, your Apple Watch) when a quest
 ## Develop
 
 ```bash
+bun run gate               # everything below, as one pass/fail: run it before every push
 bun run test               # unit tests: no ports, no child processes, about a second
 bun run test:integration   # the hub over loopback HTTPS, setup.sh, and a real Pi on Node.js (about 6 seconds)
 bun test                   # both
@@ -123,6 +139,17 @@ bun run typecheck
 PIED_PAGER_NODE_SERVERS=1 bun run test:integration   # the hub on the Node.js servers Pi uses
 ```
 
-Tests are split by what they touch. `test/unit` runs in-process against fakes (a fake bridge for `/pager`, a fake sender for push, fake dialogs for Pi), so it stays fast enough to run on every save. `test/integration` keeps only what a fake can't prove: devices pairing and answering over the real HTTPS hub, leader election between processes sharing one home, the file lock across processes, `setup.sh`, and Pied Pager loaded by a real Pi. Waits (`core/timing.ts`) are injected, so no test sits through a real second.
+Tests are split by what they touch. `test/unit` runs in-process against fakes (a fake bridge for `/pager`, a fake sender for push, fake dialogs for Pi), so it stays fast enough to run on every save. `test/integration` keeps only what a fake can't prove: devices pairing and answering over the real HTTPS hub, leader election between processes sharing one home, the file lock across processes, `setup.sh`, and Pied Pager loaded by a real Pi, both from the checkout and from the packed npm package. Waits (`core/timing.ts`) are injected, so no test sits through a real second.
 
 The wire protocol is in [docs/omp-watch/protocol.md](../docs/omp-watch/protocol.md).
+
+## Release
+
+Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI.
+
+1. In a PR, bump `version` in `package.json` (semver, independent of the app's version) and merge it.
+2. On an up-to-date, clean `main`, signed in to npm (`npm login`), run `plugin/scripts/publish.sh`. It checks the branch, the tree and that the version is new. Then `npm publish` runs the gate (`prepublishOnly`) and asks for your npm one-time code. Once the package is published, the script tags the commit `plugin-v<version>` and pushes the tag.
+
+`plugin/scripts/publish.sh --dry-run` does every check and an `npm publish --dry-run`, and tags nothing.
+
+The package holds only `core/`, `omp/`, `pi/`, this README and the licence. Both harnesses run the TypeScript as it is, so there's no build step. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.

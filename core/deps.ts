@@ -2,16 +2,37 @@
  * Pied Pager's npm dependencies load on first use, so a plugin folder where `bun install` never ran
  * still loads, and says how to fix itself instead of failing with "Cannot find package".
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The plugin folder: where `bun install` has to run. */
 export const PLUGIN_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+/**
+ * A git checkout ships `setup.sh`; the npm package doesn't, because its harness installs the
+ * dependencies itself. Which one this is decides the fix to suggest.
+ */
+export function isCheckout(dir: string = PLUGIN_DIR): boolean {
+	return fs.existsSync(path.join(dir, "setup.sh"));
+}
+
 /** What to tell the user when a package is missing. */
-export function missingDependencyMessage(pkg: string): string {
+export function missingDependencyMessage(pkg: string, checkout: boolean = isCheckout()): string {
+	const head = `📦 Pied Pager is missing a piece (the "${pkg}" package): its dependencies were never installed.`;
+	if (!checkout) {
+		return [
+			head,
+			"Installing it again through your agent fixes it:",
+			"",
+			"  omp plugin install pied-pager     # Oh My Pi",
+			"  pi install npm:pied-pager         # Pi",
+			"",
+			`(or run \`npm install --omit=dev\` in ${PLUGIN_DIR}), then restart your agent.`,
+		].join("\n");
+	}
 	return [
-		`📦 Pied Pager is missing a piece (the "${pkg}" package): its dependencies were never installed.`,
+		head,
 		"One command fixes it:",
 		"",
 		`  ${path.join(PLUGIN_DIR, "setup.sh")}`,
