@@ -143,6 +143,36 @@ Tests are split by what they touch. `test/unit` runs in-process against fakes (a
 
 The wire protocol is in [docs/omp-watch/protocol.md](../docs/omp-watch/protocol.md).
 
+### End-to-end tests
+
+A suite of scenarios (`dev/scenarios.ts`) that runs the whole path an agent's question takes: one choice with a Recommended option you don't take, pick-several, a typed answer, your own "Other" answer, a three-question form, long context with code, swipe cards, a question that changes while it's open, and three ways a question closes without you (the agent gives up, the computer answers first, the answer window runs out). Each question says on the device what to pick, and the run checks what came back to the agent.
+
+```bash
+bun run e2e                    # host + relay: automatic, nobody needs a phone (about 5 seconds)
+bun run e2e host               # a throwaway computer on loopback and a simulated iPhone: every scenario,
+                               # plus forged signatures, replays, stale revisions, wrong codes, oversized
+                               # bodies, and a check that relayed pushes carry no question text or names
+bun run e2e relay              # the staging relay through the plugin's own client, APNs included
+                               # (a made-up token, so no phone rings); `relay production` to aim at production
+bun run e2e devices [ids…]     # your real paired iPhone and Watch: answer on the device
+bun run e2e list               # the scenarios
+```
+
+The `host` stage also runs in the gate. The others talk to real services, so they run by hand.
+
+Inside an agent window, `/pager debug` does the same as `e2e devices`, once you start the window with `PIED_PAGER_DEBUG=1` from a checkout. It isn't in the npm package (`dev/` and `scripts/` are left out of `files`) and `/pager` doesn't mention it without the variable.
+
+```text
+/pager debug run                          the whole suite, one question at a time
+/pager debug run pick typed               some of it
+/pager debug ask "Which database?" "Postgres*,SQLite" "Anything else?"
+                                          your own: star the option you'll pick (star several for
+                                          pick-several); a question with no options takes typed text
+/pager debug stop
+```
+
+Debug questions go out like any `ask`, so push banners go through whichever relay each device signed up with (production, for TestFlight and App Store builds). They page only your own devices and count against each device's own relay rate limit, so they open no door a plugin checkout didn't already have. Ad-hoc asks are capped at 8 questions of 12 options, and one run at a time.
+
 ## Release
 
 Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI.

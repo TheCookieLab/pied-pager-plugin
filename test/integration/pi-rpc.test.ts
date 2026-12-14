@@ -206,7 +206,7 @@ describe("the published package in a real Pi", () => {
 		expect(packed).toContain("omp/index.ts");
 		expect(packed).toContain("pi/index.ts");
 		expect(packed).toContain("core/hub.ts");
-		expect(packed.filter(file => /^(test|node_modules)\/|^(setup\.sh|bun\.lock|tsconfig\.json)$/.test(file))).toEqual([]);
+		expect(packed.filter(file => /^(test|node_modules|dev|scripts)\/|^(setup\.sh|bun\.lock|tsconfig\.json)$/.test(file))).toEqual([]);
 		// Neither harness is installed alongside it: each host brings its own.
 		expect(fs.existsSync(path.join(dir, "node_modules/@earendil-works"))).toBe(false);
 		expect(fs.existsSync(path.join(dir, "node_modules/@oh-my-pi"))).toBe(false);

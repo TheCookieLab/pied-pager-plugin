@@ -8,7 +8,17 @@
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
-    "types": ["bun", "node"]
+    "types": [
+      "bun",
+      "node"
+    ]
   },
-  "include": ["core", "omp", "pi", "test"]
+  "include": [
+    "core",
+    "omp",
+    "pi",
+    "dev",
+    "scripts",
+    "test"
+  ]
 }

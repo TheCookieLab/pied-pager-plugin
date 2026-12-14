@@ -24,6 +24,18 @@ const SUBCOMMANDS = [
 	{ name: "help", usage: "help", description: "Show this list" },
 ];
 
+/**
+ * `/pager debug` (the end-to-end tests) exists only in a source checkout, and only with this set to 1.
+ * Its code lives in `dev/`, which the npm package leaves out.
+ */
+export function debugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.PIED_PAGER_DEBUG === "1";
+}
+
+function subcommands() {
+	return debugEnabled() ? [...SUBCOMMANDS.slice(0, -1), { name: "debug", usage: "debug", description: "Run the end-to-end tests on your devices" }, SUBCOMMANDS.at(-1)!] : SUBCOMMANDS;
+}
+
 const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID]";
 const PUSH_GUIDE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../docs/omp-watch/push-setup.md");
 
@@ -44,13 +56,17 @@ export interface PagerUI {
 	setPanel(key: string, lines: readonly string[] | undefined): void;
 }
 
-export const PAGER_USAGE = [
-	"📟 Pied Pager: answer your agent's questions from your iPhone and Apple Watch.",
-	"",
-	...SUBCOMMANDS.map(sub => `  /pager ${sub.usage.padEnd(20)}${sub.description}`),
-	"",
-	"/pager on its own shows the status.",
-].join("\n");
+export function pagerUsage(): string {
+	return [
+		"📟 Pied Pager: answer your agent's questions from your iPhone and Apple Watch.",
+		"",
+		...subcommands().map(sub => `  /pager ${sub.usage.padEnd(20)}${sub.description}`),
+		"",
+		"/pager on its own shows the status.",
+	].join("\n");
+}
+
+export const PAGER_USAGE = pagerUsage();
 
 /** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
 export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[]): AutocompleteItem[] | null {
@@ -74,7 +90,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else if (/\s/.test(text)) {
 		return null;
 	} else {
-		items = SUBCOMMANDS.filter(sub => sub.name.startsWith(text)).map(sub => ({
+		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
 			value: sub.name === "revoke" || sub.name === "push" ? `${sub.name} ` : sub.name,
 			label: sub.usage,
@@ -159,6 +175,7 @@ export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerp
 
 export class PagerCommands {
 	private stopPairing?: () => void;
+	private stopDebug?: () => void;
 	private readonly timing: Timing;
 
 	constructor(
@@ -185,14 +202,29 @@ export class PagerCommands {
 				return this.status(ctx);
 			case "push":
 				return this.push(rest, ctx);
+			case "debug":
+				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
+				break;
 			case "help":
 			case "-h":
 			case "--help":
-				ctx.ui.notify(PAGER_USAGE, "info");
+				ctx.ui.notify(pagerUsage(), "info");
 				return;
-			default:
-				ctx.ui.notify(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${PAGER_USAGE}`, "warning");
 		}
+		ctx.ui.notify(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${pagerUsage()}`, "warning");
+	}
+
+	/** The end-to-end tests, loaded only when asked for: they aren't in the npm package. */
+	private async debug(args: string, ctx: { ui: PagerUI }): Promise<void> {
+		let debug: typeof import("../dev/debug");
+		try {
+			debug = await import("../dev/debug");
+		} catch {
+			ctx.ui.notify("🧪 /pager debug comes with a source checkout of Pied Pager, not the npm package. Clone the repo and run plugin/setup.sh.", "warning");
+			return;
+		}
+		this.stopDebug = debug.stopDebug;
+		await debug.runDebug(args, { state: this.state, book: this.book, bridge: this.bridge, ui: ctx.ui });
 	}
 
 	private async pair(ctx: { ui: PagerUI }): Promise<void> {
@@ -492,6 +524,8 @@ export class PagerCommands {
 
 	dispose(): void {
 		this.stopPairing?.();
+		// A debug run must not outlive the window's session: it would keep asking into a closed book.
+		this.stopDebug?.();
 	}
 }
 

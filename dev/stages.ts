@@ -1,0 +1,330 @@
+/**
+ * The automatic stages of the end-to-end suite (`bun run e2e`), which need nobody holding a phone:
+ *
+ * - `host`: a throwaway computer on loopback and a simulated iPhone run every scenario over real HTTPS and
+ *   the signed event stream, then poke the device API with the things an attacker would try.
+ * - `relay`: the push relay (staging unless told otherwise) is called through the plugin's own relay
+ *   client: sign-up, a page that APNs must judge, the Plus check, sign-out, and the requests it must refuse.
+ *
+ * Dev-only: `dev/` is left out of the npm package.
+ */
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { uuidv7 } from "../core/crypto";
+import { Bridge } from "../core/hub";
+import type { PendingRequest } from "../core/protocol";
+import { type ApnsMessage, describeFailure, type PushResult, type PushSender, questionMessage, RELAY_CREDENTIAL, RelayClient, relayRequest } from "../core/push";
+import { RequestBook } from "../core/requests";
+import { HostState } from "../core/state";
+import { runScenarios, type ScenarioResult } from "./runner";
+import { type Scenario, SCENARIOS } from "./scenarios";
+import { SimDevice } from "./sim-device";
+
+export interface Check {
+	name: string;
+	ok: boolean;
+	detail?: string;
+}
+
+export const STAGING_RELAY = "https://pied-pager-relay-staging.pied-pager-relay.workers.dev";
+export const PRODUCTION_RELAY = "https://relay.piedpager.com";
+
+function check(name: string, ok: boolean, detail?: string): Check {
+	return { name, ok, ...(detail ? { detail } : {}) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// host
+
+/** Stands in for the relay and records what would have been sent, so the run can check what leaks. */
+class RecordingSender implements PushSender {
+	readonly sent: Record<string, unknown>[] = [];
+	async send(_target: unknown, message: ApnsMessage): Promise<PushResult> {
+		this.sent.push(relayRequest(message));
+		return { ok: true };
+	}
+	close(): void {}
+}
+
+async function throwawayHost(): Promise<HostState> {
+	const home = fs.mkdtempSync(path.join(os.tmpdir(), "pied-pager-e2e-"));
+	const port = 20000 + Math.floor(Math.random() * 20000) * 2;
+	fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ hostName: "E2E Mac", port, listen: "loopback", answerWindowSeconds: 0 }));
+	return HostState.open(home);
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function until<T>(get: () => T | undefined, timeoutMs = 3000): Promise<T | undefined> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const value = get();
+		if (value !== undefined || Date.now() > deadline) return value;
+		await sleep(10);
+	}
+}
+
+export interface HostStageResult {
+	scenarios: ScenarioResult[];
+	checks: Check[];
+}
+
+export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: string) => void } = {}): Promise<HostStageResult> {
+	const log = options.log ?? (() => {});
+	const scenarios = options.scenarios ?? SCENARIOS;
+	const checks: Check[] = [];
+	const state = await throwawayHost();
+	const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
+	const sender = new RecordingSender();
+	const bridge = await Bridge.create(state, book, { pushSender: () => sender, timing: { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10 } });
+	const device = await SimDevice.create();
+	let answering = true;
+	try {
+		await bridge.start();
+		const base = bridge.urls()[0];
+		if (!base) throw new Error(`the throwaway host isn't serving: ${JSON.stringify(bridge.status())}`);
+
+		// Pairing, as the app does it after scanning the code.
+		const { code } = state.createPairingCode();
+		const stranger = await SimDevice.create("Stranger");
+		const wrongCode = await stranger.call(base, "POST", "/v1/pair", JSON.stringify({ code: "WRONG-CODE", deviceId: stranger.deviceId, deviceName: "x", publicKey: stranger.publicKey, proof: "x" }));
+		checks.push(check("pairing refuses a wrong code", wrongCode.status === 403, `HTTP ${wrongCode.status}`));
+		await device.pair(base, state.config.hostId, code, bridge.keyFingerprint);
+		checks.push(check("pairs with the one-time code and pins the host key", true));
+		const reused = await stranger.call(base, "POST", "/v1/pair", JSON.stringify({ code, deviceId: stranger.deviceId, deviceName: "x", publicKey: stranger.publicKey, proof: "x" }));
+		checks.push(check("a used pairing code doesn't work twice", reused.status === 403, `HTTP ${reused.status}`));
+
+		// Push sign-up, as the app does it once notifications are allowed (the relay stands in here).
+		const credential = `ppr1.${"0".repeat(32)}.${"A".repeat(43)}`;
+		const pushToken = await device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: "ab".repeat(32), environment: "development", topic: "com.thecookielab.piedpager", relay: credential }));
+		checks.push(check("registers the device for push banners", pushToken.status === 200 && pushToken.body.registered === true && pushToken.signed, JSON.stringify(pushToken.body)));
+
+		await device.listen(base);
+		const snapshot = await until(() => device.events.find(event => event.type === "snapshot"));
+		checks.push(check("opens the signed event stream", snapshot !== undefined));
+
+		// The simulated thumb: answers each scenario's question with its sample, at the revision it expects.
+		const answered = new Set<string>();
+		const thumb = (async () => {
+			while (answering) {
+				for (const request of device.requests().values()) {
+					const scenario = scenarios.find(s => request.toolCallId === `debug-${s.id}`);
+					const want = scenario?.expect.kind === "answer" ? (scenario.expect.revision ?? 1) : undefined;
+					const key = `${request.requestId}#${request.revision}`;
+					if (!scenario?.sample || request.state !== "open" || request.revision !== want || answered.has(key)) continue;
+					answered.add(key);
+					await device.answer(base, request, scenario.sample);
+				}
+				await sleep(5);
+			}
+		})();
+
+		const results = await runScenarios(scenarios, { book, hostName: state.config.hostName, log, timeScale: 0.005, answerTimeoutMs: 5000 });
+		answering = false;
+		await thumb;
+
+		checks.push(...(await deviceSawChecks(device, results)));
+		checks.push(...(await protocolChecks(base, book, device, stranger)));
+		checks.push(check("every event's signature checks out", device.badSignatures === 0, `${device.badSignatures} bad`));
+		checks.push(...privacyChecks(sender.sent, results, state));
+		return { scenarios: results, checks };
+	} finally {
+		answering = false;
+		device.close();
+		bridge.stop();
+		book.endAll();
+		fs.rmSync(state.home, { recursive: true, force: true });
+	}
+}
+
+/** How each scenario's request must end up on the device: answered by it, or closed the way its steps close it. */
+function expectedEnd(scenario: Scenario, deviceName: string): { state: string; acceptedBy?: Record<string, unknown>; revision?: number } {
+	if (scenario.expect.kind === "answer") return { state: "accepted", acceptedBy: { kind: "device", deviceName }, revision: scenario.expect.revision ?? 1 };
+	const last = scenario.steps?.at(-1)?.action;
+	if (last === "cancel") return { state: "cancelled" };
+	return { state: "accepted", acceptedBy: { kind: "local", timedOut: last === "expire" } };
+}
+
+/** The device, not just the agent, has to see every question arrive and end the way it ended. */
+async function deviceSawChecks(device: SimDevice, results: ScenarioResult[]): Promise<Check[]> {
+	const checks: Check[] = [];
+	for (const { scenario, outcome } of results) {
+		if (outcome.kind === "skipped") continue;
+		const want = expectedEnd(scenario, device.name);
+		const matches = (request: PendingRequest) =>
+			request.state === want.state &&
+			(want.revision === undefined || request.revision === want.revision) &&
+			Object.entries(want.acceptedBy ?? {}).every(([key, value]) => (request.acceptedBy as Record<string, unknown> | undefined)?.[key] === value);
+		const seen = await until(() => {
+			const request = [...device.requests().values()].find(r => r.toolCallId === `debug-${scenario.id}`);
+			return request && matches(request) ? request : undefined;
+		}, 2000);
+		const last = [...device.requests().values()].find(r => r.toolCallId === `debug-${scenario.id}`);
+		checks.push(
+			check(
+				`the device saw ${scenario.id} open, then end as it should`,
+				seen !== undefined,
+				`wanted ${JSON.stringify(want)}, saw ${last ? JSON.stringify({ state: last.state, revision: last.revision, acceptedBy: last.acceptedBy }) : "nothing"}`,
+			),
+		);
+	}
+	return checks;
+}
+
+/** What a stranger, a replay or a sloppy client can't get past. */
+async function protocolChecks(base: string, book: RequestBook, device: SimDevice, stranger: SimDevice): Promise<Check[]> {
+	const checks: Check[] = [];
+	const pick = SCENARIOS.find(s => s.id === "pick")!;
+	const answers: unknown[] = [];
+	const request = book.publish(
+		{ question: await pick.question(), toolCallId: "debug-protocol", sessionId: `debug-${uuidv7()}`, project: "proto", subagent: false, expiresAt: null },
+		answer => answers.push(answer.data),
+	);
+	const seen = await until(() => device.requests().get(request.requestId));
+	checks.push(check("a new question reaches the device", seen?.state === "open"));
+
+	const unpaired = await stranger.call(base, "GET", "/v1/requests");
+	checks.push(check("an unpaired device sees nothing", unpaired.status === 401 && JSON.stringify(unpaired.body).indexOf("Which database") < 0, `HTTP ${unpaired.status}`));
+
+	const forged = await device.headers("GET", "/v1/requests", "");
+	forged["x-pp-signature"] = (await stranger.headers("GET", "/v1/requests", ""))["x-pp-signature"]!;
+	const badSig = await device.call(base, "GET", "/v1/requests", "", forged);
+	checks.push(check("a forged signature is refused", badSig.status === 401 && badSig.body.error === "bad_signature", JSON.stringify(badSig.body)));
+
+	const old = Date.now() - 10 * 60_000;
+	const skewed = await device.call(base, "GET", "/v1/requests", "", await device.headers("GET", "/v1/requests", "", old), old);
+	checks.push(check("a replayed old request is refused (clock window)", skewed.status === 401 && skewed.body.error === "clock_skew", JSON.stringify(skewed.body)));
+
+	const big = await device.call(base, "POST", "/v1/answers", "x".repeat(300 * 1024));
+	checks.push(check("an oversized body is refused", big.status === 413, `HTTP ${big.status}`));
+
+	const unknown = await device.answer(base, { requestId: uuidv7(), revision: 1 }, { db: "SQLite" });
+	checks.push(check("an answer to an unknown question is refused", unknown.status === "rejected" && unknown.reason === "unknown_request", JSON.stringify(unknown)));
+
+	const stale = await device.answer(base, { requestId: request.requestId, revision: 7 }, { db: "SQLite" });
+	checks.push(check("an answer to an old revision is refused", stale.status === "rejected" && stale.reason === "stale_revision", JSON.stringify(stale)));
+
+	const invalid = await device.answer(base, request, { db: "Oracle" });
+	checks.push(check("an option the question never offered is refused", invalid.status === "rejected" && invalid.reason === "invalid_answer", JSON.stringify(invalid)));
+
+	const key = uuidv7();
+	const accepted = await device.answer(base, request, { db: "SQLite" }, key);
+	checks.push(check("a good answer is accepted and reaches the agent", accepted.status === "accepted" && answers.length === 1, JSON.stringify(accepted)));
+	const retried = await device.answer(base, request, { db: "SQLite" }, key);
+	checks.push(check("retrying the same answer is safe (same receipt)", JSON.stringify(retried) === JSON.stringify(accepted) && answers.length === 1));
+	const second = await device.answer(base, request, { db: "MySQL" });
+	checks.push(check("a second, different answer is refused", second.status === "rejected" && second.reason === "already_answered", JSON.stringify(second)));
+	const closed = await until(() => (device.requests().get(request.requestId)?.state === "accepted" ? true : undefined));
+	checks.push(check("the device hears that it was answered", closed === true));
+	return checks;
+}
+
+/** The relay must never learn the question, the answer, the project or the computer's name. */
+function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[], state: HostState): Check[] {
+	const questions = sent.filter(push => push.kind === "question");
+	const text = JSON.stringify(sent);
+	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper"];
+	const leaked = secrets.filter(secret => text.includes(secret));
+	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId"]);
+	const extra = [...new Set(sent.flatMap(push => Object.keys(push)).filter(key => !allowed.has(key)))];
+	const answered = results.filter(r => r.outcome.kind !== "skipped").length;
+	return [
+		check("every new question pages the device", questions.length >= answered, `${questions.length} question pushes for ${answered} questions`),
+		check("relayed pushes carry no question, answer, project or computer name", leaked.length === 0 && extra.length === 0, [...leaked, ...extra].join(", ")),
+	];
+}
+
+// ---------------------------------------------------------------------------------------------
+// relay
+
+async function call(url: string, init: RequestInit = {}): Promise<{ status: number; body: Record<string, unknown> }> {
+	const response = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
+	const text = await response.text();
+	let body: Record<string, unknown> = {};
+	try {
+		body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+	} catch {
+		body = { text };
+	}
+	return { status: response.status, body };
+}
+
+function fakeDeviceToken(): string {
+	return [...crypto.getRandomValues(new Uint8Array(32))].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sampleRequest(): PendingRequest {
+	return {
+		requestId: uuidv7(),
+		revision: 1,
+		fingerprint: "0".repeat(64),
+		toolCallId: "debug-relay",
+		origin: { hostId: uuidv7(), hostName: "E2E Mac", sessionId: "debug-relay", project: "Pied Pager test", subagent: false },
+		form: { context: [], fields: [], cards: [] },
+		defaults: {},
+		createdAt: new Date().toISOString(),
+		expiresAt: null,
+		state: "open",
+	};
+}
+
+/**
+ * Checks a deployed relay end to end with a made-up device token, so no real phone is paged: Apple
+ * answers BadDeviceToken, which it only does once it has accepted the relay's APNs key. Signs up at
+ * most twice (the relay allows 20 a minute per address) and signs out again.
+ */
+export async function relayStage(baseUrl: string, log: (line: string) => void = () => {}): Promise<Check[]> {
+	const relay = baseUrl.replace(/\/$/, "");
+	const checks: Check[] = [];
+	const client = new RelayClient(relay);
+	const register = (environment: string, token = fakeDeviceToken()) =>
+		call(`${relay}/v1/registrations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceToken: token, environment }) });
+	const target = (credential: string) => ({ token: "00", environment: "development" as const, topic: "com.thecookielab.piedpager", relay: credential, updatedAt: "" });
+	const note = (result: PushResult) => (result.ok ? "sent" : `${result.status} ${result.reason}: ${describeFailure(result)}`);
+
+	const health = await call(`${relay}/`);
+	checks.push(check("answers its health check", health.status === 200 && health.body.ok === true, JSON.stringify(health.body)));
+	log(`relay ${relay}: ${health.status}`);
+
+	const anonymous = await call(`${relay}/v1/pushes`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "test", badge: 0 }) });
+	checks.push(check("refuses a page with no credential", anonymous.status === 401, `HTTP ${anonymous.status}`));
+	const forged = await client.send(target(`ppr1.${"f".repeat(32)}.${"A".repeat(43)}`), questionMessage(sampleRequest(), 1, false));
+	checks.push(check("refuses a made-up credential", !forged.ok && forged.status === 401 && forged.reason === "unknown_credential", note(forged)));
+	const badToken = await call(`${relay}/v1/registrations`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ deviceToken: "not-hex", environment: "development" }) });
+	checks.push(check("refuses a sign-up without a real-looking device token", badToken.status === 400, `HTTP ${badToken.status}`));
+
+	// An Xcode build's sign-up: free paging where the relay allows it (staging does).
+	const dev = await register("development");
+	const devCredential = typeof dev.body.credential === "string" ? dev.body.credential : "";
+	checks.push(check("signs up a device and hands back a credential", dev.status === 201 && RELAY_CREDENTIAL.test(devCredential), `HTTP ${dev.status} entitled=${dev.body.entitled} via=${dev.body.via}`));
+	if (devCredential) {
+		const malformed = await call(`${relay}/v1/pushes`, { method: "POST", headers: { authorization: `Bearer ${devCredential}`, "content-type": "application/json" }, body: JSON.stringify({ kind: "question", badge: -1 }) });
+		checks.push(check("refuses a malformed page", malformed.status === 400, `HTTP ${malformed.status}`));
+		if (dev.body.entitled) {
+			const paged = await client.send(target(devCredential), { ...questionMessage(sampleRequest(), 1, false), hostId: uuidv7() });
+			// A made-up token: Apple must get as far as judging the token, which means it took the relay's key.
+			checks.push(check("pages through APNs (Apple accepts the relay's key, rejects the made-up token)", !paged.ok && paged.status === 410 && paged.reason === "device_gone", note(paged)));
+			const after = await client.send(target(devCredential), questionMessage(sampleRequest(), 1, false));
+			checks.push(check("forgets a device APNs says is gone", !after.ok && after.status === 401, note(after)));
+		} else {
+			// Production once Xcode builds stop getting Plus for free: nothing to page with, which is the point.
+			checks.push(check("development builds don't page for free here, so the APNs check is skipped", true));
+			await call(`${relay}/v1/registrations`, { method: "DELETE", headers: { authorization: `Bearer ${devCredential}` } });
+		}
+	}
+
+	// An App Store build that never bought Plus and has no trial: no banners.
+	const store = await register("production");
+	const storeCredential = typeof store.body.credential === "string" ? store.body.credential : "";
+	checks.push(check("signs up an App Store build without Plus as not entitled", store.status === 201 && store.body.entitled === false, `HTTP ${store.status} entitled=${store.body.entitled}`));
+	if (storeCredential) {
+		const refused = await client.send(target(storeCredential), questionMessage(sampleRequest(), 1, false));
+		checks.push(check("won't page without Plus, and says why", !refused.ok && refused.status === 402 && refused.reason === "subscription_required", note(refused)));
+		const signOut = await call(`${relay}/v1/registrations`, { method: "DELETE", headers: { authorization: `Bearer ${storeCredential}` } });
+		checks.push(check("signs a device out", signOut.status === 204, `HTTP ${signOut.status}`));
+		const gone = await client.send(target(storeCredential), questionMessage(sampleRequest(), 1, false));
+		checks.push(check("a signed-out credential stops working", !gone.ok && gone.status === 401, note(gone)));
+	}
+	return checks;
+}
