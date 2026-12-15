@@ -25,9 +25,13 @@ import {
 	type Receipt,
 	requestSigningString,
 	responseSigningString,
+	type SessionsResponse,
+	type TurnsResponse,
+	type WireSession,
 } from "./protocol";
 import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
+import { SessionStore, type SessionTracker } from "./sessions";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
 import { DEFAULT_TIMING, type Timing, timing } from "./timing";
@@ -37,6 +41,14 @@ export const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const PING_MS = 15_000;
 const RELAY_TIMEOUT_MS = 10_000;
 const MAX_BODY = 256 * 1024;
+/** How often the leader drops ended sessions whose 30 days are up. */
+const PRUNE_MS = 60 * 60 * 1000;
+/** How long a new leader waits for running processes to claim their saved sessions before calling the rest ended. */
+export const ORPHAN_GRACE_MS = 20_000;
+const TURNS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns$/;
+
+/** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
+export const CAPABILITIES = ["sessions"];
 
 // ---------------------------------------------------------------------------------------------
 // Where devices can reach this computer
@@ -104,9 +116,11 @@ export function listenPlan(config: Pick<HostConfig, "listen" | "port">, addresse
 // ---------------------------------------------------------------------------------------------
 // Leader: serves devices and relays to owners
 
-/** Something that owns requests and decides answers to them: a local book or a follower process. */
+/** Something that owns requests and sessions: this process, or a follower process. */
 interface Owner {
 	submit(submission: AnswerSubmission, device: PairedDevice): Promise<Receipt>;
+	/** A page of one of its sessions' turns; undefined when it can't say (an older follower, or gone). */
+	turns(sessionId: string, before?: string): Promise<TurnsResponse | undefined>;
 }
 
 interface StreamClient {
@@ -132,7 +146,12 @@ type AgentMessage =
 	| { type: "update"; request: PendingRequest }
 	| { type: "route"; requestId: string }
 	| { type: "receipt"; id: number; receipt: Receipt }
-	| { type: "submit"; id: number; submission: AnswerSubmission; device: PairedDevice };
+	| { type: "submit"; id: number; submission: AnswerSubmission; device: PairedDevice }
+	/** A follower's session was listed or changed. Leaders before sessions ignore it. */
+	| { type: "session"; session: WireSession }
+	/** The leader asks a follower for a page of turns; followers before sessions never answer, so it times out. */
+	| { type: "turns"; id: number; sessionId: string; before?: string }
+	| { type: "turns_page"; id: number; page: TurnsResponse | null };
 
 interface AgentSocketData {
 	authed: boolean;
@@ -145,32 +164,42 @@ const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 
 class RemoteOwner implements Owner {
 	private nextId = 1;
-	private readonly pending = new Map<number, (receipt: Receipt) => void>();
+	/** Calls waiting for the follower's reply; each settles with undefined when the follower goes. */
+	private readonly pending = new Map<number, (reply: unknown) => void>();
 	constructor(private readonly socket: AgentPeer<AgentSocketData>) {}
 
-	submit(submission: AnswerSubmission, device: PairedDevice): Promise<Receipt> {
+	private ask<T>(message: (id: number) => AgentMessage, timeoutMs = RELAY_TIMEOUT_MS): Promise<T | undefined> {
 		const id = this.nextId++;
 		return new Promise(resolve => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				resolve({ status: "rejected", requestId: submission.requestId, reason: "session_ended" });
-			}, RELAY_TIMEOUT_MS);
-			this.pending.set(id, receipt => {
+				resolve(undefined);
+			}, timeoutMs);
+			this.pending.set(id, reply => {
 				clearTimeout(timer);
-				resolve(receipt);
+				resolve(reply as T | undefined);
 			});
-			this.socket.send(JSON.stringify({ type: "submit", id, submission, device } satisfies AgentMessage));
+			this.socket.send(JSON.stringify(message(id)));
 		});
 	}
 
-	settle(id: number, receipt: Receipt): void {
-		this.pending.get(id)?.(receipt);
+	async submit(submission: AnswerSubmission, device: PairedDevice): Promise<Receipt> {
+		const receipt = await this.ask<Receipt>(id => ({ type: "submit", id, submission, device }));
+		return receipt ?? { status: "rejected", requestId: submission.requestId, reason: "session_ended" };
+	}
+
+	turns(sessionId: string, before?: string): Promise<TurnsResponse | undefined> {
+		return this.ask<TurnsResponse>(id => ({ type: "turns", id, sessionId, ...(before ? { before } : {}) }), 4000);
+	}
+
+	settle(id: number, reply: unknown): void {
+		this.pending.get(id)?.(reply);
 		this.pending.delete(id);
 	}
 
 	dropAll(): void {
 		for (const [id, resolve] of this.pending) {
-			resolve({ status: "rejected", requestId: "", reason: "session_ended" });
+			resolve(undefined);
 			this.pending.delete(id);
 		}
 	}
@@ -185,9 +214,14 @@ export class Hub {
 	/** Who owned recently closed requests, so a device retrying a lost answer reaches the owner's stored receipt. */
 	private readonly closedOwners = new Map<string, { owner: Owner; at: number }>();
 	private readonly clients = new Set<StreamClient>();
+	/** Every listed session: live ones with the process that owns them, ended ones from disk without. */
+	private readonly sessions = new Map<string, { session: WireSession; owner?: Owner }>();
+	readonly sessionStore: SessionStore;
 	private agentServer?: Served;
 	private deviceServers: Served[] = [];
 	private pinger?: ReturnType<typeof setInterval>;
+	private pruner?: ReturnType<typeof setInterval>;
+	private orphanTimer?: ReturnType<typeof setTimeout>;
 	readonly plan: ListenPlan;
 	readonly push: PushNotifier;
 	deviceError?: string;
@@ -200,6 +234,8 @@ export class Hub {
 	) {
 		this.plan = listenPlan(state.config);
 		this.push = new PushNotifier(state, pushSender, Date.now, timing.badgeDebounceMs);
+		this.sessionStore = new SessionStore(state.home);
+		for (const session of this.sessionStore.ended()) this.sessions.set(session.sessionId, { session });
 	}
 
 	/** Become the leader, or undefined when another process already is. */
@@ -238,6 +274,10 @@ export class Hub {
 		if (hub.plan.hosts.length > 0 && hub.deviceServers.length === 0 && !hub.deviceError) hub.deviceError = "Devices can't connect: Pied Pager isn't listening for them. Restart this window to try again.";
 		hub.pinger = setInterval(() => hub.ping(), PING_MS);
 		hub.pinger.unref?.();
+		hub.pruner = setInterval(() => hub.pruneSessions(), PRUNE_MS);
+		hub.pruner.unref?.();
+		hub.orphanTimer = setTimeout(() => hub.endOrphans(), ORPHAN_GRACE_MS);
+		hub.orphanTimer.unref?.();
 		return hub;
 	}
 
@@ -248,6 +288,8 @@ export class Hub {
 
 	stop(): void {
 		clearInterval(this.pinger);
+		clearInterval(this.pruner);
+		clearTimeout(this.orphanTimer);
 		this.push.stop();
 		for (const client of this.clients) client.close();
 		this.clients.clear();
@@ -287,8 +329,61 @@ export class Hub {
 		}
 	}
 
+	/** A session's latest state from the process that owns it. */
+	updateSession(session: WireSession, owner: Owner): void {
+		this.sessions.set(session.sessionId, session.state === "ended" ? { session } : { session, owner });
+		this.broadcast({ type: "session", session });
+	}
+
+	/** Every listed session: what needs attention first, then the newest. */
+	listSessions(): WireSession[] {
+		const rank = { waiting: 0, working: 1, resting: 2, ended: 3 } as const;
+		return [...this.sessions.values()]
+			.map(entry => entry.session)
+			.sort((a, b) => rank[a.state] - rank[b.state] || Date.parse(b.lastActivityAt) - Date.parse(a.lastActivityAt));
+	}
+
+	/**
+	 * Sessions saved by a process that died without ending them (a crash, a killed leader). Once running
+	 * processes have had time to claim theirs, the rest are ended, so they land in Home › Earlier.
+	 */
+	endOrphans(): void {
+		for (const saved of this.sessionStore.unfinished()) {
+			if (this.sessions.get(saved.sessionId)?.owner) continue;
+			const ended = this.sessionStore.markEnded(saved);
+			this.sessions.set(ended.sessionId, { session: ended });
+			this.broadcast({ type: "session", session: ended });
+		}
+	}
+
+	/** Ended sessions leave the list once their 30 days are up. */
+	pruneSessions(): void {
+		for (const [id, { session }] of [...this.sessions]) {
+			if (session.state !== "ended" || !this.sessionStore.expired(session)) continue;
+			this.sessions.delete(id);
+			this.broadcast({ type: "session_closed", sessionId: id });
+		}
+		this.sessionStore.ended();
+	}
+
+	/** A page of a session's turns: from the process running it, or what was saved when it ended. */
+	async sessionTurns(sessionId: string, before?: string): Promise<TurnsResponse | undefined> {
+		const entry = this.sessions.get(sessionId);
+		if (!entry) return undefined;
+		const live = entry.owner ? await entry.owner.turns(sessionId, before) : undefined;
+		if (live) return live;
+		const saved = this.sessionStore.load(sessionId)?.turns ?? [];
+		if (!before) return { sessionId, turns: saved, more: false };
+		const index = saved.findIndex(turn => turn.turnId === before);
+		return { sessionId, turns: index >= 0 ? saved.slice(index + 1) : [], more: false };
+	}
+
 	/** An owner went away: its open requests can no longer be answered, and its receipts are gone with it. */
 	private dropOwner(owner: Owner): void {
+		for (const { session, owner: entryOwner } of [...this.sessions.values()]) {
+			if (entryOwner !== owner) continue;
+			this.updateSession(this.sessionStore.markEnded(session), owner);
+		}
 		for (const { request, owner: entryOwner } of [...this.mirror.values()]) {
 			if (entryOwner !== owner) continue;
 			this.update({ ...request, state: "session_ended", closedAt: new Date().toISOString() }, owner);
@@ -307,6 +402,7 @@ export class Hub {
 			hostName: this.state.config.hostName,
 			hostPublicKey: this.signer.publicKey,
 			remoteApprovals: false,
+			capabilities: CAPABILITIES,
 		};
 	}
 
@@ -346,6 +442,8 @@ export class Hub {
 		if (message.type === "update") this.update(message.request, owner);
 		else if (message.type === "route" && typeof message.requestId === "string") this.route(message.requestId, owner);
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
+		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
+		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 	}
 
 	private onAgentClose(socket: AgentPeer<AgentSocketData>): void {
@@ -379,8 +477,9 @@ export class Hub {
 		if (route === "GET /v1/host") return this.respond(this.hostInfo(), time);
 		if (route === "POST /v1/pair") return this.pair(body, time);
 
-		const known = ["GET /v1/requests", "GET /v1/events", "POST /v1/answers", "POST /v1/pairing-codes", "POST /v1/push-token"];
-		if (!known.includes(route)) return this.respond({ error: "not_found" }, time, 404);
+		const known = ["GET /v1/requests", "GET /v1/events", "POST /v1/answers", "POST /v1/pairing-codes", "POST /v1/push-token", "GET /v1/sessions"];
+		const turnsOf = req.method === "GET" ? TURNS_ROUTE.exec(url.pathname) : null;
+		if (!known.includes(route) && !turnsOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -393,6 +492,17 @@ export class Hub {
 		}
 
 		if (route === "GET /v1/requests") return this.respond({ host: this.hostInfo(), requests: this.openRequests() }, time);
+		if (route === "GET /v1/sessions") return this.respond({ host: this.hostInfo(), sessions: this.listSessions() } satisfies SessionsResponse, time);
+		if (turnsOf) {
+			let sessionId: string;
+			try {
+				sessionId = decodeURIComponent(turnsOf[1]!);
+			} catch {
+				return this.respond({ error: "bad_request" }, time, 400);
+			}
+			const page = await this.sessionTurns(sessionId, url.searchParams.get("before") ?? undefined);
+			return page ? this.respond(page, time) : this.respond({ error: "unknown_session" }, time, 404);
+		}
 		if (route === "GET /v1/events") {
 			keepOpen();
 			return this.events(device, requestTime);
@@ -517,7 +627,7 @@ export class Hub {
 					},
 				};
 				this.clients.add(client);
-				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests() });
+				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(), sessions: this.listSessions() });
 			},
 			cancel: () => client?.close(),
 		});
@@ -565,6 +675,8 @@ const OUTDATED_LEADER =
 export interface BridgeOptions {
 	pushSender?: SenderFactory;
 	timing?: Partial<Timing>;
+	/** This process's session, listed on devices. */
+	sessions?: SessionTracker;
 }
 
 export type BridgeStatus =
@@ -590,6 +702,7 @@ export class Bridge {
 	private retry?: ReturnType<typeof setTimeout>;
 	private readonly localOwner: Owner;
 	private unsubscribe?: () => void;
+	private unsubscribeSessions?: () => void;
 	private connecting?: Promise<void>;
 	/** Why this process can neither lead nor follow until the user fixes something (a missing install). */
 	private startError?: string;
@@ -600,13 +713,22 @@ export class Bridge {
 		private readonly signer: Signer,
 		private readonly pushSender?: SenderFactory,
 		private readonly timing: Timing = DEFAULT_TIMING,
+		private readonly tracker?: SessionTracker,
 	) {
-		this.localOwner = { submit: (submission, device) => this.book.submit(submission, device) };
+		this.localOwner = {
+			submit: (submission, device) => this.book.submit(submission, device),
+			turns: async (sessionId, before) => this.tracker?.turns(sessionId, before),
+		};
 	}
 
 	/** Tests pass a `pushSender` that stands in for APNs, and shorter waits. */
 	static async create(state: HostState, book: RequestBook, options: BridgeOptions = {}): Promise<Bridge> {
-		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing));
+		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing), options.sessions);
+	}
+
+	/** The hub, while this process leads (tests read it). */
+	get leading(): Hub | undefined {
+		return this.hub;
 	}
 
 	/** The latest push failure, when this process leads (only the leader pages devices). */
@@ -670,6 +792,7 @@ export class Bridge {
 
 	start(): Promise<void> {
 		this.unsubscribe ??= this.book.subscribe(request => this.forward(request));
+		if (this.tracker) this.unsubscribeSessions ??= this.tracker.subscribe(session => this.forwardSession(session));
 		// Already leading or following: nothing to do. Elections happen only when neither holds.
 		if (this.hub || this.socket?.readyState === WebSocket.OPEN || this.startError) return Promise.resolve();
 		this.connecting ??= this.connect().finally(() => (this.connecting = undefined));
@@ -681,6 +804,8 @@ export class Bridge {
 		clearTimeout(this.retry);
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
+		this.unsubscribeSessions?.();
+		this.unsubscribeSessions = undefined;
 		this.socket?.close();
 		this.socket = undefined;
 		this.hub?.stop();
@@ -697,8 +822,14 @@ export class Bridge {
 		else this.leader?.send(JSON.stringify({ type: "update", request } satisfies AgentMessage));
 	}
 
-	/** Tell a (new) leader about everything this process owns: open requests, and closed ones retries may still reach. */
+	private forwardSession(session: WireSession): void {
+		if (this.hub) this.hub.updateSession(session, this.localOwner);
+		else this.leader?.send(JSON.stringify({ type: "session", session } satisfies AgentMessage));
+	}
+
+	/** Tell a (new) leader about everything this process owns: its session, open requests, and closed ones retries may still reach. */
 	private republish(): void {
+		for (const session of this.tracker?.sessions() ?? []) this.forwardSession(session);
 		for (const requestId of this.book.closedIds()) {
 			if (this.hub) this.hub.route(requestId, this.localOwner);
 			else this.leader?.send(JSON.stringify({ type: "route", requestId } satisfies AgentMessage));
@@ -767,7 +898,13 @@ export class Bridge {
 					resolve();
 					return;
 				}
-				if (!welcomed || message?.type !== "submit") return;
+				if (!welcomed) return;
+				if (message?.type === "turns" && typeof message.sessionId === "string") {
+					const page = this.tracker?.turns(message.sessionId, typeof message.before === "string" ? message.before : undefined) ?? null;
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turns_page", id: message.id, page } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type !== "submit") return;
 				// Trust only this computer's own pairing records, never a device the socket describes.
 				const receipt = await this.book.submit(message.submission, this.state.device(message.device?.deviceId ?? ""));
 				if (socket.readyState === WebSocket.OPEN) {

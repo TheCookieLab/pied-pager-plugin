@@ -158,10 +158,84 @@ export type Receipt =
 
 /** Server-sent events on `GET /v1/events`. */
 export type HostEvent =
-	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[] }
+	/** `sessions` is there when the host has the `sessions` capability. */
+	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[]; sessions?: WireSession[] }
 	| { type: "request"; request: PendingRequest }
 	| { type: "closed"; request: PendingRequest }
+	/** A session was listed or changed (including ending). Status changes come at most every 2 seconds. */
+	| { type: "session"; session: WireSession }
+	/** A session left the list: its 30 days are up. */
+	| { type: "session_closed"; sessionId: string }
 	| { type: "revoked" };
+
+// ---------------------------------------------------------------------------------------------
+// Sessions (capability "sessions")
+
+/**
+ * `working`: a run is going. `waiting`: an open question holds it. `resting`: idle, ready for the next
+ * prompt. `ended`: its window closed or moved to another session; kept 30 days and never prompted.
+ */
+export type SessionState = "working" | "waiting" | "resting" | "ended";
+
+export type AgentKind = "omp" | "pi";
+
+/** One session as a device lists it. */
+export interface WireSession {
+	sessionId: string;
+	agent: AgentKind;
+	/** At most 80 characters. */
+	title: string;
+	/** Short project label: the session's working-directory name. */
+	project: string;
+	state: SessionState;
+	/** What it is doing, a few words from run events ("running tests"); "" unless working. Never a command. */
+	status: string;
+	/** When `state` last changed: a device shows "2 min" or "Finished 5 min ago" from it. */
+	stateSince: string;
+	/** Two plain sentences, at most 200 characters, on where it stands; "" until the first one. */
+	summary: string;
+	lastActivityAt: string;
+	/** Prompts this session took. */
+	turns: number;
+	/** Always false until the prompting capability. */
+	canPrompt: boolean;
+	/** Prompts from devices waiting for the run to end. Always 0 until the prompting capability. */
+	queued: number;
+}
+
+/** Who sent a turn's prompt. */
+export type TurnFrom = { kind: "local" } | { kind: "device"; deviceName: string };
+
+/** One prompt and what came of it, with tool work folded into counts. */
+export interface WireTurn {
+	/** Stable: the id of the session entry that holds the prompt. */
+	turnId: string;
+	/** At most 2,000 characters. */
+	prompt: string;
+	from: TurnFrom;
+	/** The agent's closing reply, at most 4,000 characters; "" while it hasn't replied. */
+	reply: string;
+	tools: number;
+	files: number;
+	startedAt: string;
+	endedAt: string;
+	/** The prompt or the reply was cut. */
+	truncated: boolean;
+}
+
+/** `GET /v1/sessions`. */
+export interface SessionsResponse {
+	host: HostInfo;
+	sessions: WireSession[];
+}
+
+/** `GET /v1/sessions/{id}/turns[?before=turnId]`: ten turns, newest first. */
+export interface TurnsResponse {
+	sessionId: string;
+	turns: WireTurn[];
+	/** Older turns exist: ask again with `before` set to the last turn's id. */
+	more: boolean;
+}
 
 export interface HostInfo {
 	protocol: number;
@@ -171,6 +245,11 @@ export interface HostInfo {
 	hostPublicKey: string;
 	/** Always false in this version: tool approvals stay on the computer. */
 	remoteApprovals: boolean;
+	/**
+	 * What this host can do beyond questions: `sessions` (the session list and turns). Older hosts leave it
+	 * out, so a device hides what they lack.
+	 */
+	capabilities?: string[];
 }
 
 /** `POST /v1/pair` body. */

@@ -5,10 +5,11 @@
  * computer, and the first answer wins. `/pager` pairs, lists and revokes devices. Every Pi and Oh My Pi
  * window on the computer shares one set of paired devices.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import { createAskTool } from "./ask";
+import { piSummarizer, trackSessions } from "./sessions";
 import { piPagerUI } from "./ui";
 
 const STATUS_KEY = "pied-pager";
@@ -17,7 +18,9 @@ export default function piedPager(pi: ExtensionAPI): void {
 	// Pi may load extensions without starting a session (`pi --list-models`, …), so nothing starts
 	// until a session, tool or command needs it. Pi makes a fresh instance for each session it replaces.
 	let handle: RuntimeHandle | undefined;
-	const runtime = () => (handle ??= startRuntime());
+	// The latest session context, for summary calls made after its event handler returned.
+	let latest: ExtensionContext | undefined;
+	const runtime = () => (handle ??= startRuntime({ summarize: piSummarizer(() => latest) }));
 
 	pi.registerTool(
 		createAskTool({
@@ -65,4 +68,6 @@ export default function piedPager(pi: ExtensionAPI): void {
 		handle?.shutdown();
 		handle = undefined;
 	});
+	// After the handlers above, so they run first on each event.
+	trackSessions(pi, runtime, ctx => (latest = ctx));
 }

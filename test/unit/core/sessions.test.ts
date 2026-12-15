@@ -1,0 +1,274 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { WireSession } from "../../../core/protocol";
+import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type SessionSource, SessionStore, SessionTracker, type Summarize } from "../../../core/sessions";
+import type { TranscriptEntry } from "../../../core/transcript";
+import { tempHome, waitFor } from "../../helpers";
+
+const trackers: SessionTracker[] = [];
+afterEach(() => {
+	for (const tracker of trackers.splice(0)) tracker.dispose();
+});
+
+function source(entries: TranscriptEntry[], id = "s-1", title?: string): SessionSource {
+	return { sessionId: id, agent: "omp", project: "pied-pager", title: () => title, entries: () => entries };
+}
+
+function prompt(entries: TranscriptEntry[], id: string, text: string, reply: string) {
+	entries.push({ type: "message", id: `u-${id}`, timestamp: new Date().toISOString(), message: { role: "user", content: text } });
+	entries.push({ type: "message", id: `a-${id}`, timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: reply }] } });
+}
+
+function setup(options: { summarize?: Summarize; summariesOn?: boolean; backfill?: boolean } = {}) {
+	const home = tempHome();
+	const store = new SessionStore(home);
+	const calls: string[] = [];
+	const summarize: Summarize | undefined = options.summarize
+		? async (instructions, digest, signal) => {
+				calls.push(digest);
+				return options.summarize!(instructions, digest, signal);
+			}
+		: undefined;
+	const tracker = new SessionTracker({
+		store,
+		summarize: () => summarize,
+		summariesOn: () => options.summariesOn ?? true,
+		backfill: () => options.backfill ?? false,
+		summaryDelayMs: 5,
+		statusThrottleMs: 40,
+	});
+	trackers.push(tracker);
+	const seen: WireSession[] = [];
+	tracker.subscribe(session => seen.push(session));
+	return { home, store, tracker, seen, calls };
+}
+
+describe("session tracker", () => {
+	test("is listed once it took a prompt, and follows the run", async () => {
+		const entries: TranscriptEntry[] = [];
+		const { tracker, seen } = setup({ summarize: async () => "Added the limiter. Next it runs the gate." });
+		tracker.start(source(entries));
+		expect(tracker.sessions()).toEqual([]);
+		expect(seen).toEqual([]);
+
+		entries.push({ type: "message", id: "u-1", timestamp: new Date().toISOString(), message: { role: "user", content: "Add a rate limiter\nwith tests" } });
+		tracker.runStart();
+		expect(tracker.sessions()[0]).toMatchObject({ state: "working", status: "thinking", title: "Add a rate limiter", turns: 1, canPrompt: false, queued: 0 });
+
+		tracker.tool("bash", { command: "bun test" });
+		expect(tracker.sessions()[0]!.status).toBe("running tests");
+		// Status words are held back to one update every so often; the latest one still goes out.
+		const before = seen.length;
+		tracker.tool("edit", { path: "a.ts" });
+		tracker.tool("read", { path: "a.ts" });
+		expect(seen.length).toBeLessThanOrEqual(before + 1);
+		await waitFor(() => seen.at(-1)?.status === "reading code");
+
+		entries.push({ type: "message", id: "a-1", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "Done." }] } });
+		tracker.runEnd();
+		expect(seen.at(-1)).toMatchObject({ state: "resting", status: "" });
+		await waitFor(() => seen.at(-1)?.summary === "Added the limiter. Next it runs the gate.");
+	});
+
+	test("a question makes it wait; closing it goes back to work", () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Hi", "Hello");
+		const { tracker } = setup();
+		tracker.start(source(entries));
+		tracker.runStart();
+		tracker.question("s-1", "r-1", true);
+		expect(tracker.sessions()[0]!.state).toBe("waiting");
+		tracker.question("other-session", "r-2", false);
+		tracker.question("s-1", "r-1", false);
+		expect(tracker.sessions()[0]).toMatchObject({ state: "working", status: "thinking" });
+	});
+
+	test("a follow-up prompt cancels the pending summary, and one key is never summarised twice", async () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "One", "First reply.");
+		const { tracker, calls, seen } = setup({ summarize: async () => "Summary." });
+		tracker.start(source(entries));
+		tracker.runEnd();
+		tracker.runStart();
+		await Bun.sleep(30);
+		expect(calls).toHaveLength(0);
+		tracker.runEnd();
+		await waitFor(() => calls.length === 1);
+		await waitFor(() => seen.at(-1)?.summary === "Summary.");
+		tracker.runStart();
+		tracker.runEnd();
+		await Bun.sleep(30);
+		expect(calls).toHaveLength(1);
+	});
+
+	test("without a model, or with summaries off, the agent's own words stand in", async () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "One", "Shipped the fix. Then more words here.");
+		const off = setup({ summarize: async () => "never", summariesOn: false });
+		off.tracker.start(source(entries));
+		off.tracker.runEnd();
+		await waitFor(() => off.seen.at(-1)?.summary === "Shipped the fix.");
+		expect(off.calls).toEqual([]);
+
+		const failing = setup({ summarize: async () => { throw new Error("rate limited"); } });
+		failing.tracker.start(source(entries, "s-2"));
+		failing.tracker.runEnd();
+		await waitFor(() => failing.seen.at(-1)?.summary === "Shipped the fix.");
+	});
+
+	test("ending keeps the session on disk, and resuming picks up its summary", async () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Tidy the docs", "Trimmed the README.");
+		const { tracker, store, seen, home } = setup({ summarize: async () => "Trimmed the README and moved old notes." });
+		tracker.start(source(entries, "s-1", "Docs tidy"));
+		tracker.runEnd();
+		await waitFor(() => seen.at(-1)?.summary.startsWith("Trimmed the README and"));
+		tracker.end();
+		expect(seen.at(-1)).toMatchObject({ state: "ended", title: "Docs tidy" });
+		expect(store.ended().map(session => session.sessionId)).toEqual(["s-1"]);
+		expect(store.load("s-1")?.turns?.[0]).toMatchObject({ prompt: "Tidy the docs", reply: "Trimmed the README." });
+		const mode = fs.statSync(path.join(home, "sessions", "s-1.json")).mode & 0o777;
+		expect(mode).toBe(0o600);
+
+		const again = setup({ summarize: async () => "fresh" });
+		const resumed = new SessionTracker({ store, summarize: () => undefined });
+		trackers.push(resumed);
+		resumed.start(source(entries, "s-1", "Docs tidy"));
+		expect(resumed.sessions()[0]).toMatchObject({ state: "resting", summary: "Trimmed the README and moved old notes." });
+		expect(again.calls).toEqual([]);
+	});
+
+	test("moving to another session ends the old one with its own turns, not the new one's", () => {
+		// One session manager, as in OMP and Pi: by the time the switch event arrives, it reads the new session.
+		let current = "s-old";
+		const branches: Record<string, TranscriptEntry[]> = { "s-old": [], "s-new": [] };
+		prompt(branches["s-old"]!, "1", "Old work", "Did the old work.");
+		prompt(branches["s-new"]!, "2", "New work", "Did the new work.");
+		const sourceFor = (id: string): SessionSource => ({
+			sessionId: id, agent: "omp", project: "pied-pager", title: () => undefined,
+			entries: () => branches[current]!, isCurrent: () => current === id,
+		});
+		const { tracker, store, seen } = setup();
+		tracker.start(sourceFor("s-old"));
+		tracker.runEnd();
+		current = "s-new";
+		tracker.start(sourceFor("s-new"));
+		expect(seen.find(session => session.sessionId === "s-old" && session.state === "ended")).toMatchObject({ title: "Old work" });
+		expect(store.load("s-old")?.turns?.map(turn => turn.prompt)).toEqual(["Old work"]);
+
+		// Cleared to an empty session: the old one still ends.
+		const { tracker: second, seen: seenSecond } = setup();
+		current = "s-old";
+		second.start(sourceFor("s-old"));
+		current = "s-empty";
+		branches["s-empty"] = [];
+		second.start(sourceFor("s-empty"));
+		expect(seenSecond.at(-1)).toMatchObject({ sessionId: "s-old", state: "ended" });
+	});
+
+	test("moving to another branch of the same session lists that branch", () => {
+		const two: TranscriptEntry[] = [];
+		prompt(two, "1", "First", "One.");
+		prompt(two, "2", "Second", "Two.");
+		const one = two.slice(0, 2);
+		const { tracker, seen } = setup();
+		tracker.start(source(two));
+		expect(tracker.sessions()[0]?.turns).toBe(2);
+		const before = seen.length;
+		tracker.start(source(one));
+		expect(tracker.sessions()[0]?.turns).toBe(1);
+		expect(tracker.turns("s-1")?.turns).toHaveLength(1);
+		expect(seen.length).toBeGreaterThan(before);
+	});
+
+	test("going back to a summarised branch drops the summary still being written for the other", async () => {
+		const a: TranscriptEntry[] = [];
+		prompt(a, "1", "First", "One.");
+		const b = [...a];
+		prompt(b, "2", "Second", "Two.");
+		let release: (() => void) | undefined;
+		const { tracker, seen, store } = setup({
+			summarize: async (_instructions, digest) => {
+				if (!digest.includes("Second")) return "Summary of A.";
+				await new Promise<void>(resolve => (release = resolve));
+				return "Summary of B.";
+			},
+		});
+		tracker.start(source(a));
+		tracker.runEnd();
+		await waitFor(() => tracker.sessions()[0]?.summary === "Summary of A.");
+		tracker.start(source(b));
+		await waitFor(() => release !== undefined);
+		tracker.start(source(a));
+		release!();
+		await new Promise(resolve => setTimeout(resolve, 30));
+		expect(tracker.sessions()[0]).toMatchObject({ summary: "Summary of A.", turns: 1 });
+		expect(seen.at(-1)?.summary).toBe("Summary of A.");
+		expect(store.load("s-1")?.turns).toHaveLength(1);
+	});
+
+	test("the first run is on disk before it finishes, so a crash leaves it to end", () => {
+		const entries: TranscriptEntry[] = [];
+		const { tracker, store } = setup();
+		tracker.start(source(entries));
+		expect(store.load("s-1")).toBeUndefined();
+		entries.push({ type: "message", id: "u-1", timestamp: new Date().toISOString(), message: { role: "user", content: "Fix the flaky test" } });
+		tracker.runStart();
+		expect(store.load("s-1")?.session).toMatchObject({ state: "working", title: "Fix the flaky test" });
+		expect(store.unfinished().map(session => session.sessionId)).toEqual(["s-1"]);
+	});
+
+	test("a window with no prompts leaves nothing behind", () => {
+		const { tracker, store, seen } = setup();
+		tracker.start(source([]));
+		tracker.end();
+		expect(seen).toEqual([]);
+		expect(store.ended()).toEqual([]);
+	});
+
+	test("a resumed session with history but no summary gets one when a device is paired", async () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Old work", "It was done.");
+		const { tracker, calls } = setup({ summarize: async () => "Back-filled.", backfill: true });
+		tracker.start(source(entries));
+		await waitFor(() => calls.length === 1);
+	});
+});
+
+describe("session store", () => {
+	test("forgets ended sessions after 30 days", () => {
+		const home = tempHome();
+		let now = Date.parse("2026-12-15T10:00:00Z");
+		const store = new SessionStore(home, () => now);
+		const session: WireSession = {
+			sessionId: "old", agent: "pi", title: "Old", project: "p", state: "ended", status: "", stateSince: new Date(now).toISOString(),
+			summary: "", lastActivityAt: new Date(now).toISOString(), turns: 1, canPrompt: false, queued: 0,
+		};
+		store.save({ session });
+		expect(store.ended()).toHaveLength(1);
+		now += ENDED_KEEP_MS + 1000;
+		expect(store.ended()).toHaveLength(0);
+		expect(store.load("old")).toBeUndefined();
+	});
+
+	test("spends at most the daily cap of summary calls", () => {
+		const store = new SessionStore(tempHome(), () => Date.parse("2026-12-15T10:00:00Z"));
+		let spent = 0;
+		while (store.takeSummaryBudget() && spent < DAILY_SUMMARY_CAP + 5) spent++;
+		expect(spent).toBe(DAILY_SUMMARY_CAP);
+	});
+
+	test("windows summarising at once share the cap", async () => {
+		const home = tempHome();
+		const module = path.resolve(import.meta.dir, "../../../core/sessions.ts");
+		const script = `const { SessionStore } = await import(${JSON.stringify(module)});
+const store = new SessionStore(${JSON.stringify(home)});
+let taken = 0;
+for (let i = 0; i < 100; i++) if (store.takeSummaryBudget()) taken++;
+console.log(taken);`;
+		const runs = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, "-e", script], { stdout: "pipe" }));
+		const taken = await Promise.all(runs.map(async run => Number((await new Response(run.stdout).text()).trim())));
+		expect(taken.reduce((a, b) => a + b, 0)).toBe(DAILY_SUMMARY_CAP);
+	});
+});

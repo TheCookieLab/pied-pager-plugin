@@ -31,6 +31,16 @@ export interface HostConfig {
 	answerWindowSeconds: number;
 	/** Push banners show the question itself. False sends only that a question is waiting. */
 	pushPreview: boolean;
+	/**
+	 * A small model writes each session's two-line summary when a run settles. False (`/pager summaries off`)
+	 * makes no model calls: rows then show the first sentence of the agent's last reply.
+	 */
+	summaries: boolean;
+	/**
+	 * The model that writes summaries, as `provider/id`. Empty picks one: Oh My Pi's tiny role (then smol),
+	 * or on Pi the cheapest model signed in for the session's provider.
+	 */
+	summaryModel: string;
 }
 
 /** Where APNs delivers to one device, as the app registered it. */
@@ -126,7 +136,7 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
  * Run `fn` while holding `dir`'s lock, so read-modify-write updates from different agent processes
  * never overwrite each other (a revoked device must stay revoked). `mkdir` is atomic everywhere.
  */
-function withLock<T>(dir: string, fn: () => T): T {
+export function withLock<T>(dir: string, fn: () => T): T {
 	const lock = path.join(dir, ".lock");
 	for (let attempt = 0; ; attempt++) {
 		try {
@@ -186,6 +196,8 @@ export class HostState {
 			listen: stored.listen ?? "auto",
 			answerWindowSeconds: stored.answerWindowSeconds ?? 0,
 			pushPreview: stored.pushPreview ?? true,
+			summaries: stored.summaries ?? true,
+			summaryModel: stored.summaryModel ?? "",
 		};
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
@@ -207,6 +219,26 @@ export class HostState {
 
 	private file(name: string): string {
 		return path.join(this.home, name);
+	}
+
+	/** Whether summaries are on right now: re-read, so `/pager summaries` in one window reaches them all. */
+	summariesOn(): boolean {
+		return readJson<Partial<HostConfig>>(this.file("config.json"))?.summaries ?? this.config.summaries;
+	}
+
+	/** The configured summary model, re-read like {@link summariesOn}. */
+	summaryModel(): string {
+		return readJson<Partial<HostConfig>>(this.file("config.json"))?.summaryModel ?? this.config.summaryModel;
+	}
+
+	/** Change config settings for every window on this computer. */
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel">>): void {
+		withLock(this.home, () => {
+			const file = this.file("config.json");
+			const stored = readJson<Partial<HostConfig>>(file) ?? {};
+			writeJson(file, { ...stored, ...change });
+		});
+		Object.assign(this.config, change);
 	}
 
 	/** Paired devices, re-read whenever another process changed the file (pairing, revoking). */

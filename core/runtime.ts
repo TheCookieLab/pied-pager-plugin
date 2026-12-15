@@ -5,6 +5,7 @@
 import { PagerCommands } from "./commands";
 import { Bridge } from "./hub";
 import { RequestBook } from "./requests";
+import { SessionStore, type Summarize, SessionTracker } from "./sessions";
 import { HostState } from "./state";
 
 export interface PagerRuntime {
@@ -12,6 +13,13 @@ export interface PagerRuntime {
 	book: RequestBook;
 	bridge: Bridge;
 	commands: PagerCommands;
+	/** This process's main session, as devices list it. */
+	sessions: SessionTracker;
+}
+
+export interface RuntimeOptions {
+	/** The small model call for summaries, when the harness has one right now. */
+	summarize?: (state: HostState) => Summarize | undefined;
 }
 
 export interface RuntimeHandle {
@@ -25,17 +33,27 @@ export interface RuntimeHandle {
 	shutdown(): void;
 }
 
-export function startRuntime(): RuntimeHandle {
+export function startRuntime(options: RuntimeOptions = {}): RuntimeHandle {
 	const ready = (async () => {
 		const state = await HostState.open();
 		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
-		const bridge = await Bridge.create(state, book);
-		return { state, book, bridge, commands: new PagerCommands(state, book, bridge) };
+		const sessions = new SessionTracker({
+			store: new SessionStore(state.home),
+			summarize: () => options.summarize?.(state),
+			summariesOn: () => state.summariesOn(),
+			backfill: () => state.devices().length > 0,
+		});
+		// A session waits while one of its questions is open.
+		book.subscribe(request => sessions.question(request.origin.sessionId, request.requestId, request.state === "open"));
+		const bridge = await Bridge.create(state, book, { sessions });
+		return { state, book, bridge, commands: new PagerCommands(state, book, bridge), sessions };
 	})();
 	let loaded: PagerRuntime | undefined;
 	let failure: unknown;
 	let shut = false;
 	const stop = (runtime: PagerRuntime) => {
+		// The session ends first, so the hub hears it while this process is still connected.
+		runtime.sessions.end();
 		runtime.book.endAll();
 		runtime.commands.dispose();
 		runtime.bridge.stop();

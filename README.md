@@ -21,11 +21,11 @@ That's it. The next time your agent asks you something, your phone buzzes too, a
 
 | Folder | What it is |
 | - | - |
-| `core/` | Everything that doesn't depend on the agent: the wire protocol, host keys and pairing, the request book that decides answers, the hub that serves devices, push banners, `/pager`, and the race between the terminal and devices. Runs on Bun and on Node.js. |
+| `core/` | Everything that doesn't depend on the agent: the wire protocol, host keys and pairing, the request book that decides answers, the hub that serves devices, the session list and its summaries (`sessions.ts`, `transcript.ts`), push banners, `/pager`, and the race between the terminal and devices. Runs on Bun and on Node.js. |
 | `omp/` | The Oh My Pi adapter. It shadows OMP's own `ask` (the model sees exactly the same tool and gets the same result text), turns its HTML form into the wire form, and maps `/pager` onto OMP's UI. |
 | `pi/` | The Pi adapter. Pi has no `ask` of its own, so this adds one: a short list of questions, each a pick from options (with a recommendation) or a typed answer. In the terminal it uses Pi's own dialogs. |
 
-A new agent needs only a new adapter: turn its question into a `Question` (`core/question.ts`), run its terminal dialog through `raceAsk` (`core/ask.ts`), and give `/pager` a `PagerUI`. Devices need no change.
+A new agent needs only a new adapter: turn its question into a `Question` (`core/question.ts`), run its terminal dialog through `raceAsk` (`core/ask.ts`), feed its run events to the `SessionTracker` with a small-model call for summaries (see `omp/sessions.ts`), and give `/pager` a `PagerUI`. Devices need no change.
 
 ## Install
 
@@ -76,6 +76,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
 | `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
+| `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager help` | Lists all of the above. |
 
 Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
@@ -87,6 +88,7 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Paired         David's iPhone and Apple Watch Ultra
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
+  Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
   Host key       853ab585b318981b
 ```
 
@@ -95,6 +97,12 @@ Anything that needs your attention shows under it with a ⚠️, along with what
 In Pi, the terminal question says which of your devices can answer it too, so you know you're free to walk away.
 
 One window serves devices for every OMP and Pi window on the computer, and another takes over when it closes.
+
+### Sessions on your phone
+
+Your devices also list every OMP and Pi window's session, with what it's doing ("running tests, 2 min") and a two-sentence summary of where it stands. When a run settles, a small model writes the summary from a short digest: the prompts, the agent's last reply and the names of tools and files, never tool output. On OMP that's your `tiny` role (or `smol`); on Pi, the cheapest model you're signed in to for that session's provider. Set `"summaryModel": "provider/id"` in `config.json` to pick one, or `/pager summaries off` to make no calls at all (rows then show the first sentence of the agent's last reply). A summary costs a fraction of a cent, and there are at most 200 a day.
+
+Sessions that end stay listed, greyed out, for 30 days, in `sessions/` under Pied Pager's folder.
 
 ## Reaching this computer
 

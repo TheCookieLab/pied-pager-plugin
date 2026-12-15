@@ -21,6 +21,7 @@ const SUBCOMMANDS = [
 	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
 	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
 	{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
+	{ name: "summaries", usage: "summaries [on|off]", description: "The two-line session summaries your devices show" },
 	{ name: "help", usage: "help", description: "Show this list" },
 ];
 
@@ -81,6 +82,12 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 				label: device.name,
 				description: `Paired ${sinceDay(device.pairedAt)}`,
 			}));
+	} else if (/^summaries\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^summaries\s+/, "");
+		items = [
+			{ value: "summaries on", label: "summaries on", description: "A small model sums up each session when it settles" },
+			{ value: "summaries off", label: "summaries off", description: "No model calls: rows show the agent's own last words" },
+		].filter(item => item.label.slice(10).startsWith(prefix));
 	} else if (/^push\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^push\s+/, "");
 		items = [
@@ -92,7 +99,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: sub.name === "revoke" || sub.name === "push" ? `${sub.name} ` : sub.name,
+			value: sub.name === "revoke" || sub.name === "push" || sub.name === "summaries" ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -202,6 +209,9 @@ export class PagerCommands {
 				return this.status(ctx);
 			case "push":
 				return this.push(rest, ctx);
+			case "summaries":
+			case "summary":
+				return this.summaries(rest[0], ctx);
 			case "debug":
 				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
 				break;
@@ -363,6 +373,7 @@ export class PagerCommands {
 				["Paired", devices.length > 0 ? listNames(devices.map(device => device.name)) : "nothing yet"],
 				["Waiting", open > 0 ? `${count(open, "question")} in this window` : "no questions right now"],
 				["Push banners", this.pushSummary()],
+				["Summaries", this.summariesLine()],
 				["Host key", this.bridge.keyFingerprint],
 			]),
 		];
@@ -370,6 +381,43 @@ export class PagerCommands {
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
 		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
 		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
+	}
+
+	/** One line on session summaries, for `/pager status` and `/pager summaries`. */
+	private summariesLine(): string {
+		if (!this.state.summariesOn()) return "off: rows show the agent's own last words";
+		const model = this.state.summaryModel();
+		return model ? `on, written by ${model}` : "on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)";
+	}
+
+	/** `/pager summaries [on|off]`: the two lines under each session on your devices. */
+	private async summaries(arg: string | undefined, ctx: { ui: PagerUI }): Promise<void> {
+		const choice = arg?.toLowerCase();
+		if (choice === "on" || choice === "off") {
+			this.state.updateConfig({ summaries: choice === "on" });
+			ctx.ui.notify(
+				choice === "on"
+					? "📝 Summaries are on. When a session settles, a small model sums it up in two lines for your devices. Each one costs a fraction of a cent on your own provider."
+					: "🤫 Summaries are off. No model calls from Pied Pager; each session shows the first sentence of the agent's last reply instead. /pager summaries on brings them back.",
+				"info",
+			);
+			return;
+		}
+		if (arg) {
+			ctx.ui.notify(`🤔 /pager summaries takes on or off, not "${arg}".`, "warning");
+			return;
+		}
+		ctx.ui.notify(
+			[
+				`📝 Summaries: ${this.summariesLine()}.`,
+				"",
+				"Your devices list every session here with two lines on where it stands. The digest a model reads holds prompts, replies and file names, never tool output, and goes only to the provider the session already uses.",
+				"",
+				this.state.summariesOn() ? "Turn them off: /pager summaries off" : "Turn them on: /pager summaries on",
+				`Pick the model: set "summaryModel" (provider/id) in ${path.join(this.state.home, "config.json")}`,
+			].join("\n"),
+			"info",
+		);
 	}
 
 	/** One line on push banners, for `/pager status` and `/pager push`. */
