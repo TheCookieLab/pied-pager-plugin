@@ -2,7 +2,7 @@
  * Pied Pager wire protocol, version 1.
  *
  * Everything a phone or watch sees of a host goes through these shapes. They mirror the Swift model in
- * `Shared/Model.swift` and the contract in docs/omp-watch/protocol.md; change all three together.
+ * `Shared/Model.swift` and the contract in plugin/docs/protocol.md; change all three together.
  */
 
 export const PROTOCOL_VERSION = 1;

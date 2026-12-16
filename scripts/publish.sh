@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Publishes plugin/ to npm as `pied-pager` from this computer, then tags the release.
 #
-#   plugin/scripts/publish.sh            publish package.json's version, then push plugin-v<version>
+#   plugin/scripts/publish.sh            publish package.json's version, push plugin-v<version>, sync the mirror
 #   plugin/scripts/publish.sh --dry-run  every check, then `npm publish --dry-run`; no tag
 #
 # Run it from an up-to-date, clean main after the version bump has merged, signed in to npm
@@ -38,3 +38,10 @@ npm publish --access public
 git tag -a "$tag" -m "Pied Pager plugin $version"
 git push origin "$tag"
 echo "✅ Published $name $version and pushed $tag: https://www.npmjs.com/package/$name"
+
+# The public mirror (github.com/TheCookieLab/pied-pager-plugin) follows every release. Its script
+# lives outside plugin/, so a copy of this file in the mirror skips this step.
+mirror="$(git rev-parse --show-toplevel)/scripts/mirror-plugin.sh"
+if [ -x "$mirror" ]; then
+	"$mirror" || echo "🚧 npm has $version, but the mirror didn't sync. Fix what it said, then run scripts/mirror-plugin.sh." >&2
+fi

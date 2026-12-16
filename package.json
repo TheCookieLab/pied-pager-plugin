@@ -5,14 +5,13 @@
   "type": "module",
   "license": "MIT",
   "author": "TheCookieLab",
-  "homepage": "https://github.com/TheCookieLab/pied-pager/tree/main/plugin#readme",
+  "homepage": "https://github.com/TheCookieLab/pied-pager-plugin#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/TheCookieLab/pied-pager.git",
-    "directory": "plugin"
+    "url": "git+https://github.com/TheCookieLab/pied-pager-plugin.git"
   },
   "bugs": {
-    "url": "https://github.com/TheCookieLab/pied-pager/issues"
+    "url": "https://github.com/TheCookieLab/pied-pager-plugin/issues"
   },
   "keywords": [
     "pi-package",
@@ -27,6 +26,7 @@
   ],
   "files": [
     "core/",
+    "docs/",
     "omp/",
     "pi/",
     "README.md",

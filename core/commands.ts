@@ -43,7 +43,7 @@ function subcommands() {
 }
 
 const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID]";
-const PUSH_GUIDE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../docs/omp-watch/push-setup.md");
+const PUSH_GUIDE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../docs/push-setup.md");
 
 /** One `/pager` completion; both harnesses' autocomplete items have this shape. */
 export interface AutocompleteItem {

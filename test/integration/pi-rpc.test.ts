@@ -206,6 +206,8 @@ describe("the published package in a real Pi", () => {
 		expect(packed).toContain("omp/index.ts");
 		expect(packed).toContain("pi/index.ts");
 		expect(packed).toContain("core/hub.ts");
+		// `/pager push setup` points at this guide by its path in the installed package.
+		expect(packed).toContain("docs/push-setup.md");
 		expect(packed.filter(file => /^(test|node_modules|dev|scripts)\/|^(setup\.sh|bun\.lock|tsconfig\.json)$/.test(file))).toEqual([]);
 		// Neither harness is installed alongside it: each host brings its own.
 		expect(fs.existsSync(path.join(dir, "node_modules/@earendil-works"))).toBe(false);

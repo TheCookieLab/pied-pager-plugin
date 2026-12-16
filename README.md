@@ -4,6 +4,8 @@ When your coding agent asks you something, the question also reaches the iPhone 
 
 It works with [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) and with [Pi](https://pi.dev), the coding agent OMP grew from. Every OMP and Pi window on the computer shares one set of paired devices, so a phone paired once sees questions from both. Pied Pager is unofficial and not affiliated with either project.
 
+This plugin is open source under the [MIT licence](LICENSE). The iPhone and Watch app and the push relay are not; [piedpager.com](https://piedpager.com) has the app, and [How this repository works](#how-this-repository-works) explains where changes land.
+
 ## Quick start
 
 1. Install it with one command (see [Install](#install)) and restart your agent:
@@ -46,7 +48,7 @@ Name the package when you update in Oh My Pi: a bare `omp plugin upgrade` skips 
 Working on Pied Pager itself? One command installs the dependencies and hooks your checkout into every agent it finds (Oh My Pi, Pi, or both). Run it again after every pull; it's safe to repeat.
 
 ```bash
-/path/to/pied-pager/plugin/setup.sh
+/path/to/your/checkout/setup.sh
 ```
 
 If you installed Pied Pager from npm before, remove that copy first (see above), so `ask` isn't registered twice.
@@ -57,11 +59,11 @@ If you installed Pied Pager from npm before, remove that copy first (see above),
 Run `bun install` (or `npm install`) in this folder, then:
 
 ```bash
-omp plugin link /path/to/pied-pager/plugin   # Oh My Pi
-pi install /path/to/pied-pager/plugin        # Pi
+omp plugin link /path/to/your/checkout   # Oh My Pi
+pi install /path/to/your/checkout        # Pi
 ```
 
-If you linked the older `omp-extension` folder before, run `omp plugin uninstall pied-pager-omp` first, so `ask` isn't registered twice (`setup.sh` does this for you). To try Pied Pager in Pi for one session only: `pi -e /path/to/pied-pager/plugin`.
+If you linked the older `omp-extension` folder before, run `omp plugin uninstall pied-pager-omp` first, so `ask` isn't registered twice (`setup.sh` does this for you). To try Pied Pager in Pi for one session only: `pi -e /path/to/your/checkout`.
 
 If the dependencies are missing, `/pager` says so and names the command that fixes it.
 
@@ -146,8 +148,8 @@ Tailscale is the recommended way, because it also works away from home. Either w
 
 This computer pages your iPhone (and, through it, your Apple Watch) when a question arrives, even with the app closed, and keeps the app badge at the number of open questions. Two ways:
 
-- **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. Relayed banners carry only the badge and opaque ids, never the question, the project or this computer's name, so they say just that something needs your call. See [relay/README.md](../relay/README.md). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
-- **Building from source:** this computer talks to Apple Push Notification service directly with your own Apple Developer key, and banners preview the question. Setup takes three steps: see [docs/omp-watch/push-setup.md](../docs/omp-watch/push-setup.md). A computer with its own key always uses it.
+- **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. Relayed banners carry only the badge and opaque ids, never the question, the project or this computer's name, so they say just that something needs your call. What the relay keeps is in the [privacy policy](https://piedpager.com/privacy). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
+- **Building from source:** this computer talks to Apple Push Notification service directly with your own Apple Developer key, and banners preview the question. Setup takes three steps: see [docs/push-setup.md](docs/push-setup.md). A computer with its own key always uses it.
 
 ## Develop
 
@@ -162,7 +164,7 @@ PIED_PAGER_NODE_SERVERS=1 bun run test:integration   # the hub on the Node.js se
 
 Tests are split by what they touch. `test/unit` runs in-process against fakes (a fake bridge for `/pager`, a fake sender for push, fake dialogs for Pi), so it stays fast enough to run on every save. `test/integration` keeps only what a fake can't prove: devices pairing and answering over the real HTTPS hub, leader election between processes sharing one home, the file lock across processes, `setup.sh`, and Pied Pager loaded by a real Pi, both from the checkout and from the packed npm package. Waits (`core/timing.ts`) are injected, so no test sits through a real second.
 
-The wire protocol is in [docs/omp-watch/protocol.md](../docs/omp-watch/protocol.md).
+The wire protocol is in [docs/protocol.md](docs/protocol.md): enough to write your own device client, and `test/helpers.ts` holds a reference one.
 
 ### End-to-end tests
 
@@ -196,11 +198,25 @@ Debug questions go out like any `ask`, so push banners go through whichever rela
 
 ## Release
 
-Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI.
+Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI. The steps below run in the private repository the plugin is developed in (see [How this repository works](#how-this-repository-works)), where it lives in `plugin/`.
 
 1. In a PR, bump `version` in `package.json` (semver, independent of the app's version) and merge it.
 2. On an up-to-date, clean `main`, signed in to npm (`npm login`), run `plugin/scripts/publish.sh`. It checks the branch, the tree and that the version is new. Then `npm publish` runs the gate (`prepublishOnly`) and asks for your npm one-time code. Once the package is published, the script tags the commit `plugin-v<version>` and pushes the tag.
 
+3. The script then syncs the public mirror (`scripts/mirror-plugin.sh`, below), so the new `vX.Y.Z` tag appears there.
+
 `plugin/scripts/publish.sh --dry-run` does every check and an `npm publish --dry-run`, and tags nothing.
 
 The package holds only `core/`, `omp/`, `pi/`, this README and the licence. Both harnesses run the TypeScript as it is, so there's no build step. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.
+
+## How this repository works
+
+Pied Pager is built in one private repository that holds the iPhone and Watch app, the push relay, the website and this plugin. The public [pied-pager-plugin](https://github.com/TheCookieLab/pied-pager-plugin) repository is a mirror of its `plugin/` folder, history included, updated on every npm release: each `vX.Y.Z` tag there is the code published to npm as that version.
+
+- **Issues** are welcome there: bugs, rough edges, and ideas for other agents.
+- **Pull requests** are welcome too. They aren't merged in the mirror, since the next sync would overwrite them; a maintainer applies the change in the private repository, with you credited as co-author by your GitHub noreply address, and it arrives in the mirror with the next release.
+- **Security problems:** please email support@piedpager.com instead of opening an issue.
+
+Run `bun run gate` before you send a change; it's the same check every change passes before it ships.
+
+For maintainers: `scripts/mirror-plugin.sh` (in the private repository, next to `plugin/`) rebuilds the mirror from `main` and pushes it. Rebuilding gives the same commits every time, so a sync only ever adds commits and never rewrites what's public. A pull request from the mirror comes back with `git am --directory=plugin` on a branch here.

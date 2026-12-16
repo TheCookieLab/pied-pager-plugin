@@ -1,0 +1,177 @@
+# Pied Pager host protocol, version 1
+
+How a paired iPhone or Apple Watch talks to the Pied Pager plugin running in Oh My Pi (OMP) or Pi on a computer. The protocol lives in the plugin's harness-agnostic `core/`, and each agent has a thin adapter (`omp/`, `pi/`), so devices see the same protocol from either. The plugin's tests in `test/` exercise everything below, and `test/helpers.ts` holds a reference device client.
+
+## Shape
+
+- Every OMP and Pi process on a computer loads the plugin, and they all share one host: one key, one set of paired devices. One of them leads: it binds the device port (default `47474`) and a loopback-only agent port (`47475`). The others follow over a WebSocket on the agent port. Leader and follower each prove they hold the token in `<home>/agent-token` with an HMAC over both sides' nonces (hello with a nonce, challenge, auth, welcome), so the token never crosses the socket and a program squatting on the port hears no questions. An OMP window can lead a Pi window and the other way round. When the leader exits, the followers elect a new one and republish their open requests.
+- Each process owns the requests its own `ask` dialogs opened, and alone decides answers to them. The leader only relays.
+- Each process also owns its window's main session (below) and tells the leader about it the way it publishes a question. When a follower's socket closes, the leader marks its session ended.
+- Devices connect directly over HTTPS. By default (`listen: "auto"`) the leader listens on the computer's Tailscale address, and on loopback only when Tailscale is not running. `"lan"` listens on every interface, `"tailscale"` only on Tailscale, `"loopback"` only on this computer, and an IP address on that address.
+- The host serves a self-signed TLS certificate made from its signing key. Devices trust the certificate only when it carries the host key: during pairing they check it against the key fingerprint in the offer, and afterwards against the full key they pinned. The certificate's name, dates and issuer are not checked, so it works on Tailscale and LAN addresses alike. Devices refuse plain HTTP.
+
+State lives in `~/.pied-pager` (0700), or in `~/.omp/pied-pager` on hosts set up before Pi support, or in `$PIED_PAGER_HOME` (this is `<home>` above): `config.json`, `host-key.json` (0600), `devices.json` (0600, with each device's push token and relay credential), `pairing.json` (0600, code hashes only), `agent-token` (0600) and, once push is set up, `apns.json` (0600). `sessions/` (0700) keeps one file per session (0600): its title, state, summary and newest ten turns, deleted 30 days after its last activity, plus `budget.json`, the day's count of summary calls.
+
+## Keys and signatures
+
+All keys are ECDSA P-256 with SHA-256. Public keys travel as base64 x9.63 (uncompressed) bytes and signatures as base64 raw `r||s`, which are CryptoKit's `x963Representation` and `rawRepresentation`.
+
+Each signed string starts with a domain tag, so a signature for one purpose never verifies another:
+
+| Purpose | String |
+| - | - |
+| Device request | `PP1-req\n{METHOD}\n{path?query}\n{timeMs}\n{sha256hex(body)}` |
+| Host response or event | `PP1-res\n{request timeMs}\n{sha256hex(body)}` |
+| Answer | `PP1-answer\n{requestId}\n{revision}\n{idempotencyKey}\n{deviceId}\n{sha256hex(dataJson)}` |
+| Pairing proof | `PP1-pair\n{hostId}\n{code}\n{deviceId}` |
+| Prompt key proof | `PP1-prompt-key\n{hostId}\n{deviceId}\n{publicKey}` |
+| Prompt | `PP1-prompt\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{deliverAs}\n{issuedAt}\n{sha256hex(text)}` |
+| Stop | `PP1-stop\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
+
+Signed device requests carry `X-PP-Device`, `X-PP-Time` (Unix ms, within 5 minutes of the host clock) and `X-PP-Signature`. Every response carries `X-PP-Host-Signature`, bound to the request's `X-PP-Time`, so a device can tell a fresh host answer from a replay.
+
+## Pairing
+
+`/pager pair` shows a QR code holding:
+
+```
+piedpager://pair?hostId=…&hostName=…&url=https://100.x.y.z:47474&url=…&code=ABCD-EFGH&fp=<16 hex>&fpf=<64 hex>&exp=<ISO time>
+```
+
+`fpf` is the whole SHA-256 of the host key; hosts with the `prompts` capability add it. A device that knows it checks all 64 digits, since a later grant to prompt rests on this pairing; older devices check `fp`.
+
+The device then:
+
+1. Generates a P-256 key (in the Secure Enclave where it can).
+2. Posts `POST /v1/pair` with `{code, deviceId, deviceName, publicKey, proof}`. The `deviceId` is 8 to 64 characters of `[A-Za-z0-9-]`.
+3. Checks that the response's `host.hostPublicKey` fingerprint (the first 16 hex digits of the SHA-256 of the key bytes) equals `fp`, or its whole hash equals `fpf` when there is one, and that the response signature verifies with that key. It then pins the key.
+
+A paired iPhone pairs its Apple Watch the same way: it asks `POST /v1/pairing-codes` (signed) for a fresh offer `{hostId, hostName, urls, code, keyFingerprint, keyHash, expiresAt}`, hands it to the watch, and the watch pairs with its own key.
+
+A code works once and expires after 10 minutes. Every wrong code costs every open code one of its 5 attempts. `/pager revoke <name or id>` unpairs a device. Its open event streams get a `revoked` event and close, and its next call gets `401`.
+
+## Endpoints
+
+| Route | Auth | Response |
+| - | - | - |
+| `GET /v1/host` | none | `HostInfo` |
+| `POST /v1/pair` | code and proof | `{host: HostInfo, deviceId}` |
+| `GET /v1/requests` | signed | `{host, requests: PendingRequest[]}` (open ones) |
+| `GET /v1/events` | signed | Server-sent events, below |
+| `POST /v1/answers` | signed | `Receipt` |
+| `POST /v1/pairing-codes` | signed | `PairingOffer`, a fresh one-time code for a companion device |
+| `POST /v1/push-token` | signed | `{registered, hostReady}`, below |
+| `GET /v1/sessions` | signed | `{host, sessions: WireSession[]}`, below |
+| `GET /v1/sessions/{id}/turns[?before=turnId]` | signed | `{sessionId, turns: WireTurn[], more}`, ten a page, newest first; `404 unknown_session` |
+| `POST /v1/prompt-key` | signed | `PromptingStatus`, below |
+| `POST /v1/prompts` | signed, plus the prompt key | `PromptReceipt`, below; `504 no_receipt` when the session's window didn't answer in time |
+| `POST /v1/sessions/{id}/stop` | signed, plus the prompt key | `StopReceipt`, below |
+
+Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
+
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals: false, capabilities}`. Tool approvals stay on the computer in this version. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts"]` today. Hosts before sessions leave it out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+
+### Events
+
+Each event is `event: <type>` with `data: {"payload": "<event JSON text>", "signature": "…"}`. The signature covers the payload text, bound to the stream request's `X-PP-Time`. The types are:
+
+- `snapshot` `{host, requests, sessions, prompting}`, sent first (`sessions` only from hosts with the `sessions` capability, `prompting`, this device's own `PromptingStatus`, only from hosts with `prompts`);
+- `request` `{request}`, when one opens or changes;
+- `closed` `{request}`, when one is answered, superseded, cancelled or its session ended;
+- `session` `{session}`, when a session is listed or changes, ending included. Status words alone change at most every 2 seconds per session;
+- `session_closed` `{sessionId}`, when an ended session's 30 days are up and it leaves the list;
+- `prompting` `{prompting}`, when this device's grant to prompt changed (within about 2 seconds of `/pager allow`, `/pager disallow` or `/pager prompts` in any window);
+- `revoked`, after which the stream ends.
+
+Comment pings (`: ping`) arrive every 15 seconds.
+
+## Push
+
+A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, and the app's bundle id. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
+
+The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the key in `apns.json`:
+
+- A question that opens pages every registered device once: `apns-priority: 10`, `apns-collapse-id` = `requestId`, `aps.badge` = questions open on this computer, `aps.thread-id` = `sessionId`, `aps.category` = `PP_QUESTION`, and `pp: {requestId, hostId}` so a tap opens it. Questions a new leader hears about only because it took over (more than two minutes old) are not paged again.
+- When open questions close, one quiet `{aps: {badge}}` at priority 5 follows a short burst of closes.
+- A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
+
+## Requests
+
+A `PendingRequest` carries:
+
+- `requestId` (UUIDv7) and `revision`;
+- `fingerprint`, the SHA-256 of the form;
+- `toolCallId`;
+- `origin {hostId, hostName, sessionId, project, subagent}`;
+- `form` (fields, cards and context) and `defaults`. On OMP the form is parsed from the `ask` HTML with OMP's own parser. On Pi each question becomes a choice field (`select` false; the recommended option is the one `checked`; option descriptions are appended to the field's `context` as `• Label: description` lines) or a one-line text field, there are no cards, and the optional title is the form's only `context` line. A choice field's `select` is true for a `<select>`: a single select always checks an option (its first enabled one when the form marks none), so that check is not a recommendation, and an option whose value is empty is a "choose one" placeholder;
+- `createdAt`, `expiresAt` (null when OMP's `ask.timeout` is 0, and always null on Pi) and `state`;
+- `closedAt` and `acceptedBy` once it is closed.
+
+Lifecycle:
+
+- One open request per session. A new `ask` supersedes the open one.
+- If the same session asks again within 15 minutes of a cancelled or interrupted ask, it continues that request. The same form keeps its revision, so a draft on the phone still fits. A changed form gets the next revision.
+- Answering in the terminal closes the request as `accepted` with `acceptedBy {kind: "local", timedOut}`. A device answer closes the terminal dialog, and the model gets the same result text the terminal answer would have produced (on OMP, exactly what OMP's own `ask` returns; on Pi, the same `User answers:` JSON shape).
+
+## Answers
+
+`POST /v1/answers` takes `{requestId, revision, idempotencyKey, deviceId, dataJson, signature}`. `dataJson` is the form data as JSON text, keyed by control name, so the signature covers the exact bytes.
+
+The owner checks, in order:
+
+1. The paired device.
+2. The submission's shape and signature.
+3. Idempotent replay: the same device and key get the same receipt for 24 hours.
+4. The request's state: `already_answered`, `superseded`, `cancelled`, `expired` or `session_ended`.
+5. The revision: `stale_revision`, with `current`.
+6. The answer itself: `invalid_answer`, with per-field `errors`.
+
+The answer check uses only known controls, offered option values (or one "Other" text where the form allows it), and the form's own rules. Hidden inputs always submit the form's values.
+
+A `Receipt` is either `{status: "accepted", requestId, revision, acceptedAt, acceptedBy}` or `{status: "rejected", requestId, reason, errors?, current?}`.
+
+## Sessions
+
+Capability `sessions`. Devices list the main session of every interactive OMP and Pi window on the computer, once it has taken a prompt. Subagents fold into their parent. Print, JSON and RPC runs, which have nobody at the keyboard, are left out. Allowed devices can prompt them; see Prompts.
+
+A `WireSession` is `{sessionId, agent, title, project, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued}`:
+
+- `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt. `project` is the working directory's name.
+- `state` is `working` (a run is going), `waiting` (an open question holds it), `resting` (idle) or `ended` (its window closed or moved to another session). `stateSince` is when it last changed, for "2 min" and "Finished 5 min ago".
+- `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command.
+- `summary` is two plain sentences of at most 200 characters, or `""` before the first. `turns` counts prompts. `canPrompt` says the session's window runs a Pied Pager that takes prompts (always false once ended); a device also needs its own grant. `queued` counts device prompts waiting for the run to end.
+
+`GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
+
+A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt, truncated}`: one prompt (at most 2,000 characters) and the agent's last words in that turn (at most 4,000), with tool work folded into a count of tool calls and of files written or edited. `from` is `{kind: "local"}` (typed at the computer) or `{kind: "device", deviceName}`. `truncated` says the prompt or reply was cut. Turns come from the process running the session, or, once it ended, from the ten its file kept (`more` is then false). Tool output never leaves the computer.
+
+### Summaries
+
+A small model writes a session's summary when a run settles (5 seconds later, so a follow-up prompt cancels it) and the conversation moved since the last one, and once for a resumed session with history but no summary while a device is paired. Never on a timer, never for subagents, never twice for the same last entry, and at most 200 calls a day per computer.
+
+The model reads a digest of about 2,000 tokens: the title, the first prompt, the previous summary, the last three prompts, the agent's last reply, and the names of the tools and files of the last turn. Tool output is left out, and the instruction tells the model to treat the digest as data. The reply is shown as plain text of at most 200 characters.
+
+On OMP the model is the one `summaryModel` in `config.json` names, else the `tiny` role, else `smol`. On Pi it is `summaryModel`, else the cheapest signed-in model of the session's provider. With no model, a failed call, or `/pager summaries off`, the summary is the first sentence of the agent's last reply. The call goes to the provider the user already uses; summaries travel only between the computer and its paired devices.
+
+## Prompts
+
+Capability `prompts`. A prompt has the full power of one typed at the keyboard: the agent can run any command as the user. So pairing never lets a device prompt. It takes three things, all checked by the computer:
+
+1. Prompts are on for the computer (`config.json` `prompts`; `/pager prompts on`, or the first `/pager allow`). `/pager prompts off` stops every device at once.
+2. The device was allowed at the computer by name: `/pager allow <device>`. A name that fits more than one paired device allows none; the command lists them as `Name (id start)` and that label picks one. `/pager disallow` takes it back. Pairing again drops it.
+3. The device registered a second key, its prompt key, with `POST /v1/prompt-key` `{publicKey, proof}` (the proof is the key's own signature over the prompt key proof string). On iPhone it lives in the Secure Enclave and signs only after Face ID or Touch ID. Registering a different key than the one stored drops the device's allowance, so a swapped key needs `/pager allow` again.
+
+`PromptingStatus` is `{on, allowed, keyRegistered}` for the calling device. `POST /v1/prompt-key` answers with it, the stream's snapshot carries it, and a `prompting` event says when it changes.
+
+`POST /v1/prompts` takes `{sessionId, text, deliverAs, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature:
+
+- `text` is plain text of 1 to 8,000 characters. It reaches the agent as a user message; neither agent is ever asked to expand a slash command or template, so a leading `/` or `!` arrives as words.
+- `deliverAs` is `followUp` (wait for the run that is going; "Send when it finishes") or `steer` (Interrupt now: it reaches the agent at its next step). A resting session starts a run either way.
+- `issuedAt` (Unix ms) must be within 5 minutes of the computer's clock, and `signature` is the prompt key's over the prompt string. The body's `deviceId` must be the device that signed the request.
+- `idempotencyKey` is 8 to 128 characters of `[A-Za-z0-9_-]`. A retry with the same key gets the first receipt and never reaches the agent twice (for 24 hours).
+
+A `PromptReceipt` is `{status: "started" | "queued", sessionId, idempotencyKey, at}` or `{status: "rejected", sessionId, idempotencyKey, reason, retryAfterSeconds?}`. Reasons, in the order they are checked: `prompts_off`, `device_not_allowed` (not allowed, or no prompt key), `bad_signature` (also a stale `issuedAt`), `empty`, `too_long`, `rate_limited` (10 a minute and 60 an hour per device, with `retryAfterSeconds`), `unknown_session`, `session_ended`, `not_supported` (its window runs an older Pied Pager), `waiting_on_question` (answer that first) and `dropped` (the agent didn't take it).
+
+`POST /v1/sessions/{id}/stop` takes `{sessionId, idempotencyKey, deviceId, issuedAt, signature}` signed with the prompt key, and ends the run that is going. A `StopReceipt` is `{status: "stopped" | "idle", sessionId, at}` or `{status: "rejected", sessionId, reason}`.
+
+Prompts never go through the push relay: without a direct route to the computer there is no prompting. The window running the session shows each prompt in its terminal (`📟 Prompt from iPhone: …`), and every prompt and refusal lands in `audit.jsonl` in Pied Pager's folder (readable by the user only) and `/pager log`. The prompt's turn then carries `from: {kind: "device", deviceName}`.
