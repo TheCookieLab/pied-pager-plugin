@@ -9,7 +9,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { sha256Hex } from "./crypto";
-import type { AgentKind, SessionState, TurnsResponse, WireSession, WireTurn } from "./protocol";
+import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
+import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireSession, WireTurn } from "./protocol";
 import { withLock } from "./state";
 import { activityOf, buildDigest, cleanSummary, fallbackSummary, SUMMARY_INSTRUCTIONS, type TranscriptEntry, type Turn, turnsOf, turnsPage } from "./transcript";
 
@@ -21,12 +22,41 @@ const SUMMARY_TIMEOUT_MS = 30_000;
 const TITLE_MAX = 80;
 /** Turns kept on disk, for showing a session after it ended. */
 const STORED_TURNS = 10;
+/** Device prompts remembered per session, for marking their turns. */
+const REMOTE_KEPT = 30;
+/** How long the agent has to refuse a prompt before the receipt says it took it. */
+const ADMIT_WAIT_MS = 400;
+const PROMPT_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Asks a small model for a summary. Resolves to its reply, or undefined when no model is available.
  * Each harness supplies one (OMP: the tiny role, then smol; Pi: the configured or cheapest model).
  */
 export type Summarize = (instructions: string, digest: string, signal: AbortSignal) => Promise<string | undefined>;
+
+/** How a harness hands a device's prompt to its agent. */
+export interface PromptPort {
+	/**
+	 * Give the agent `text` as a plain user message, never expanding slash commands or templates. Rejects
+	 * when the agent didn't take it; may stay pending until the run it starts ends.
+	 */
+	send(text: string, deliverAs: PromptDelivery): Promise<void>;
+	/** No run is going. */
+	isIdle(): boolean;
+	/** End the run that is going. */
+	abort(): void;
+	/** Tell whoever sits at the terminal. */
+	notify(text: string): void;
+}
+
+/** A device's prompt, as the process running the session gets it (the leader checked its signature). */
+export interface DevicePrompt {
+	text: string;
+	deliverAs: PromptDelivery;
+	idempotencyKey: string;
+	deviceId: string;
+	deviceName: string;
+}
 
 /** What a harness tells the tracker about its session. */
 export interface SessionSource {
@@ -44,6 +74,20 @@ export interface SessionSource {
 	 * Switch and clear events arrive after the move, so ending uses what was read before it.
 	 */
 	isCurrent?(): boolean;
+	/** Taking prompts from devices; harnesses without it list the session as one that can't be prompted. */
+	prompts?: PromptPort;
+}
+
+/** A prompt a device sent, so its turn can say where it came from. */
+interface RemotePrompt {
+	/** sha256 of the text. */
+	hash: string;
+	deviceName: string;
+	at: number;
+	/** The last turn before it was sent: only a turn after this one can be it. */
+	after?: string;
+	/** The turn it became, once seen. */
+	turnId?: string;
 }
 
 /** A session as kept on disk. */
@@ -53,6 +97,8 @@ export interface StoredSession {
 	summaryKey?: string;
 	/** The newest turns, newest first, for an ended session's Session screen. */
 	turns?: WireTurn[];
+	/** Prompts devices sent, newest last. */
+	remote?: RemotePrompt[];
 }
 
 function safeName(sessionId: string): string {
@@ -110,7 +156,7 @@ export class SessionStore {
 	markEnded(session: WireSession): WireSession {
 		const stored = this.load(session.sessionId);
 		const at = new Date(this.now()).toISOString();
-		const ended: WireSession = { ...(stored?.session ?? session), state: "ended", status: "", stateSince: at, lastActivityAt: stored?.session.lastActivityAt ?? session.lastActivityAt };
+		const ended: WireSession = { ...(stored?.session ?? session), state: "ended", status: "", canPrompt: false, queued: 0, stateSince: at, lastActivityAt: stored?.session.lastActivityAt ?? session.lastActivityAt };
 		this.save({ ...(stored ?? {}), session: ended });
 		return ended;
 	}
@@ -175,6 +221,8 @@ export interface TrackerOptions {
 	store: SessionStore;
 	/** The model call, when this harness has one right now. */
 	summarize?: () => Summarize | undefined;
+	/** Where `audit.jsonl` lives; no audit without it (tests). */
+	auditHome?: string;
 	/** `/pager summaries off` turns model calls off; summaries then fall back to the agent's own words. */
 	summariesOn?: () => boolean;
 	/** Whether a resumed session with history but no summary is worth a call (a device is paired). */
@@ -192,6 +240,7 @@ interface Live {
 	questions: Set<string>;
 	/** The turns as last read, for ending a session its agent has already moved away from. */
 	lastTurns: Turn[];
+	remote: RemotePrompt[];
 	summaryTimer?: ReturnType<typeof setTimeout>;
 	summaryRun?: AbortController;
 	statusTimer?: ReturnType<typeof setTimeout>;
@@ -212,6 +261,10 @@ function clipTitle(text: string): string {
 /** This process's main session: its state, status line and summary. */
 export class SessionTracker {
 	private live?: Live;
+	/** Receipts by device and idempotency key, so a retry through a new leader still never sends twice. */
+	private readonly receipts = new Map<string, { receipt: PromptReceipt; at: number }>();
+	/** Prompts being handed to the agent right now, by device and idempotency key. */
+	private readonly admitting = new Map<string, Promise<PromptReceipt>>();
 	private readonly listeners = new Set<(session: WireSession) => void>();
 	private readonly now: () => number;
 	private readonly summaryDelayMs: number;
@@ -242,6 +295,7 @@ export class SessionTracker {
 			// A summary under way was for the branch it left.
 			this.cancelSummary(live);
 			live.source = source;
+			live.session.canPrompt = source.prompts !== undefined;
 			const turns = this.readTurns(source);
 			live.session.turns = turns.length;
 			live.session.lastActivityAt = turns.at(-1)?.endedAt ?? live.session.lastActivityAt;
@@ -268,10 +322,10 @@ export class SessionTracker {
 			summary: stored?.session.summary ?? "",
 			lastActivityAt: last?.endedAt ?? iso(now),
 			turns: turns.length,
-			canPrompt: false,
+			canPrompt: source.prompts !== undefined,
 			queued: 0,
 		};
-		this.live = { source, session, summaryKey: stored?.summaryKey, questions: new Set(), lastTurns: turns, lastEmit: 0, held: false };
+		this.live = { source, session, summaryKey: stored?.summaryKey, questions: new Set(), lastTurns: turns, remote: stored?.remote ?? [], lastEmit: 0, held: false };
 		session.title = this.titleOf(this.live, turns);
 		this.save(turns);
 		this.emit();
@@ -317,6 +371,8 @@ export class SessionTracker {
 		live.session.turns = Math.max(turns.length, live.session.turns);
 		live.session.lastActivityAt = turns.at(-1)?.endedAt ?? iso(this.now());
 		live.session.title = this.titleOf(live, turns);
+		// A settled run has taken every follow-up that was waiting.
+		live.session.queued = 0;
 		this.setState(live, live.questions.size > 0 ? "waiting" : "resting", "");
 		this.save(turns);
 		const key = turns.at(-1)?.lastId;
@@ -360,6 +416,8 @@ export class SessionTracker {
 		if (current) live.session.title = this.titleOf(live, turns);
 		live.session.state = "ended";
 		live.session.status = "";
+		live.session.canPrompt = false;
+		live.session.queued = 0;
 		live.session.stateSince = iso(now);
 		// No model call can finish now; the agent's own last words stand in for a missing summary.
 		if (!live.session.summary) live.session.summary = fallbackSummary(turns);
@@ -371,7 +429,77 @@ export class SessionTracker {
 	turns(sessionId: string, before?: string): TurnsResponse | undefined {
 		const live = this.live;
 		if (!live || live.source.sessionId !== sessionId) return undefined;
-		return { sessionId, ...turnsPage(this.readTurns(live.source), before) };
+		const turns = this.readTurns(live.source);
+		return { sessionId, ...turnsPage(turns, before, this.senderOf(live, turns)) };
+	}
+
+	/**
+	 * Hand a device's prompt to the agent. The leader already checked the device may prompt and the
+	 * signature; this checks the session can take it, and never sends the same prompt twice.
+	 */
+	async prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt> {
+		const id = `${prompt.deviceId}\n${prompt.idempotencyKey}`;
+		const known = this.receipts.get(id);
+		if (known && this.now() - known.at <= PROMPT_RECEIPT_TTL_MS) return known.receipt;
+		// A retry that arrives while the first is still being admitted shares its delivery, so it can't run twice.
+		const pending = this.admitting.get(id);
+		if (pending) return pending;
+		const admitted = this.admit(id, sessionId, prompt).finally(() => this.admitting.delete(id));
+		this.admitting.set(id, admitted);
+		return admitted;
+	}
+
+	private async admit(id: string, sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt> {
+		const live = this.live;
+		const base = { sessionId, idempotencyKey: prompt.idempotencyKey };
+		const reject = (reason: "session_ended" | "not_supported" | "waiting_on_question" | "dropped"): PromptReceipt => ({ status: "rejected", ...base, reason });
+		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return reject("session_ended");
+		const port = live.source.prompts;
+		if (!port) return reject("not_supported");
+		if (live.questions.size > 0) return reject("waiting_on_question");
+
+		const idle = port.isIdle();
+		const before = this.readTurns(live.source).at(-1)?.id;
+		let refused = false;
+		const sent = port.send(prompt.text, prompt.deliverAs).catch(() => {
+			refused = true;
+		});
+		// The agent refuses at once or not at all; a prompt that starts a run may resolve only when it ends.
+		await Promise.race([sent, new Promise(resolve => setTimeout(resolve, ADMIT_WAIT_MS).unref?.())]);
+		const receipt: PromptReceipt = refused ? reject("dropped") : { status: idle ? "started" : "queued", ...base, at: iso(this.now()) };
+		this.audit(live, { kind: "prompt", deviceId: prompt.deviceId, device: prompt.deviceName, deliverAs: prompt.deliverAs, outcome: refused ? "dropped" : receipt.status, text: prompt.text, chars: prompt.text.length });
+		if (refused) {
+			port.notify(`📟 ${prompt.deviceName} sent a prompt, but the agent didn't take it.`);
+		} else {
+			const when = idle ? "" : prompt.deliverAs === "steer" ? " (interrupting)" : " (after this run)";
+			port.notify(`📟 Prompt from ${prompt.deviceName}${when}: ${promptPreview(prompt.text)}`);
+			live.remote = [...live.remote, { hash: sha256Hex(prompt.text), deviceName: prompt.deviceName, at: this.now(), ...(before ? { after: before } : {}) }].slice(-REMOTE_KEPT);
+			if (!idle && prompt.deliverAs === "followUp" && this.live === live) {
+				live.session.queued += 1;
+				this.emit();
+			}
+		}
+		this.receipts.set(id, { receipt, at: this.now() });
+		for (const [key, entry] of this.receipts) {
+			if (this.receipts.size <= 500 && this.now() - entry.at <= PROMPT_RECEIPT_TTL_MS) break;
+			this.receipts.delete(key);
+		}
+		return receipt;
+	}
+
+	/** End the run that is going, for a device. */
+	stop(sessionId: string, device: { deviceId: string; deviceName: string }): StopReceipt {
+		const live = this.live;
+		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return { status: "rejected", sessionId, reason: "session_ended" };
+		const port = live.source.prompts;
+		if (!port) return { status: "rejected", sessionId, reason: "not_supported" };
+		const idle = port.isIdle();
+		if (!idle) {
+			port.abort();
+			port.notify(`📟 ${device.deviceName} stopped this run.`);
+		}
+		this.audit(live, { kind: "stop", deviceId: device.deviceId, device: device.deviceName, outcome: idle ? "idle" : "stopped" });
+		return { status: idle ? "idle" : "stopped", sessionId, at: iso(this.now()) };
 	}
 
 	/** Stop timers and in-flight calls without ending the session (tests, shutdown after `end`). */
@@ -382,6 +510,38 @@ export class SessionTracker {
 	}
 
 	// --- inside
+
+	private audit(live: Live, entry: Omit<AuditEntry, "at" | "sessionId" | "project">): void {
+		if (!this.options.auditHome) return;
+		appendAudit(this.options.auditHome, { at: iso(this.now()), sessionId: live.source.sessionId, project: live.source.project, ...entry });
+	}
+
+	/** Who sent each turn's prompt: a device for prompts that came from one, else the keyboard. */
+	private senderOf(live: Live, turns: readonly Turn[]): (turn: Turn) => TurnFrom {
+		if (live.remote.length === 0) return () => ({ kind: "local" });
+		const claimed = new Map<string, string>();
+		for (const remote of live.remote) if (remote.turnId) claimed.set(remote.turnId, remote.deviceName);
+		for (const remote of live.remote) {
+			if (remote.turnId) continue;
+			// The first turn added after it was sent with the same words, not already another prompt's. A turn typed
+			// at the keyboard just before, with the same words, sits at or before the boundary and can't claim it.
+			const boundary = remote.after ? turns.findIndex(candidate => candidate.id === remote.after) : -1;
+			const turn = turns.find(
+				(candidate, index) =>
+					index > boundary &&
+					!claimed.has(candidate.id) &&
+					Date.parse(candidate.startedAt) >= remote.at - 60_000 &&
+					sha256Hex(candidate.prompt) === remote.hash,
+			);
+			if (!turn) continue;
+			remote.turnId = turn.id;
+			claimed.set(turn.id, remote.deviceName);
+		}
+		return turn => {
+			const deviceName = claimed.get(turn.id);
+			return deviceName ? { kind: "device", deviceName } : { kind: "local" };
+		};
+	}
 
 	private readTurns(source: SessionSource): Turn[] {
 		if (source.isCurrent?.() === false) return this.live?.source === source ? this.live.lastTurns : [];
@@ -450,7 +610,8 @@ export class SessionTracker {
 		this.options.store.save({
 			session: live.session,
 			summaryKey: live.summaryKey,
-			turns: turnsPage(turns.slice(-STORED_TURNS)).turns,
+			turns: turnsPage(turns.slice(-STORED_TURNS), undefined, this.senderOf(live, turns)).turns,
+			...(live.remote.length > 0 ? { remote: live.remote } : {}),
 		});
 	}
 

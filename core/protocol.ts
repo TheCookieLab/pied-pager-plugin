@@ -158,14 +158,19 @@ export type Receipt =
 
 /** Server-sent events on `GET /v1/events`. */
 export type HostEvent =
-	/** `sessions` is there when the host has the `sessions` capability. */
-	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[]; sessions?: WireSession[] }
+	/**
+	 * `sessions` is there when the host has the `sessions` capability, `prompting` (this device's own grant)
+	 * when it has `prompts`.
+	 */
+	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[]; sessions?: WireSession[]; prompting?: PromptingStatus }
 	| { type: "request"; request: PendingRequest }
 	| { type: "closed"; request: PendingRequest }
 	/** A session was listed or changed (including ending). Status changes come at most every 2 seconds. */
 	| { type: "session"; session: WireSession }
 	/** A session left the list: its 30 days are up. */
 	| { type: "session_closed"; sessionId: string }
+	/** This device's grant to prompt changed (`/pager allow`, `/pager prompts off`, a new prompt key). */
+	| { type: "prompting"; prompting: PromptingStatus }
 	| { type: "revoked" };
 
 // ---------------------------------------------------------------------------------------------
@@ -197,9 +202,12 @@ export interface WireSession {
 	lastActivityAt: string;
 	/** Prompts this session took. */
 	turns: number;
-	/** Always false until the prompting capability. */
+	/**
+	 * The session's own process can take a prompt from a device: it is running a version that can. A device
+	 * also needs its own grant ({@link PromptingStatus}). Always false for an ended session.
+	 */
 	canPrompt: boolean;
-	/** Prompts from devices waiting for the run to end. Always 0 until the prompting capability. */
+	/** Prompts from devices waiting for the run to end. */
 	queued: number;
 }
 
@@ -246,8 +254,8 @@ export interface HostInfo {
 	/** Always false in this version: tool approvals stay on the computer. */
 	remoteApprovals: boolean;
 	/**
-	 * What this host can do beyond questions: `sessions` (the session list and turns). Older hosts leave it
-	 * out, so a device hides what they lack.
+	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
+	 * allowed at the computer can send prompts). Older hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
 }
@@ -272,6 +280,11 @@ export interface PairingOffer {
 	code: string;
 	/** First 16 hex digits of sha256(host public key): the device checks it against `/v1/pair`'s answer. */
 	keyFingerprint: string;
+	/**
+	 * All 64 hex digits of the same hash (QR parameter `fpf`). Newer devices check this one; older ones only
+	 * know `fp`. Pairing is what a later grant to prompt rests on, so it deserves the full hash.
+	 */
+	keyHash?: string;
 	expiresAt: string;
 }
 
@@ -294,6 +307,91 @@ export interface PushTokenResponse {
 	via?: "key" | "relay" | null;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Prompts (capability "prompts")
+//
+// A prompt has the full power of one typed at the keyboard, so it needs more than pairing: the computer
+// allows each device by name (`/pager allow`), and each prompt carries a second signature from a key the
+// device keeps behind Face ID. Pairing alone never lets a device prompt.
+
+/** Whether this device may prompt this computer, and what is missing when it may not. */
+export interface PromptingStatus {
+	/** Prompts are on for this computer (`/pager prompts on`, or the first `/pager allow`). */
+	on: boolean;
+	/** This device was allowed at the computer (`/pager allow <device>`). */
+	allowed: boolean;
+	/** The computer holds this device's prompt key. */
+	keyRegistered: boolean;
+}
+
+/** `POST /v1/prompt-key` body: the key that signs this device's prompts, kept behind Face ID. */
+export interface PromptKeyRequest {
+	/** base64 x9.63 P-256 public key. */
+	publicKey: string;
+	/** Signature with that key over {@link promptKeySigningString}: proves the device holds it. */
+	proof: string;
+}
+
+/** `followUp` waits for the run to end; `steer` (Interrupt now) reaches the agent at its next step. */
+export type PromptDelivery = "followUp" | "steer";
+
+/** `POST /v1/prompts` body. */
+export interface PromptSubmission {
+	sessionId: string;
+	/** Plain text, 1 to {@link PROMPT_MAX} characters. Never expanded as a slash command or template. */
+	text: string;
+	deliverAs: PromptDelivery;
+	/** Client-generated, unique per prompt. Retrying with the same key never sends it twice. */
+	idempotencyKey: string;
+	deviceId: string;
+	/** When the device signed it, ms since 1970. Refused more than 5 minutes from the computer's clock. */
+	issuedAt: number;
+	/** base64 ECDSA P-256 SHA-256 (raw r||s) with the prompt key over {@link promptSigningString}. */
+	signature: string;
+}
+
+/** `POST /v1/sessions/{id}/stop` body: end the run that is going, signed like a prompt. */
+export interface StopSubmission {
+	sessionId: string;
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	/** With the prompt key over {@link stopSigningString}. */
+	signature: string;
+}
+
+export type PromptRejectReason =
+	/** Prompts are off for this computer. */
+	| "prompts_off"
+	/** This device wasn't allowed at the computer, or its prompt key isn't registered. */
+	| "device_not_allowed"
+	/** The prompt key's signature didn't check out, or it was signed too long ago. */
+	| "bad_signature"
+	| "unknown_session"
+	| "session_ended"
+	/** The session's window runs a Pied Pager too old to take prompts. */
+	| "not_supported"
+	/** It asked a question: answer that first. */
+	| "waiting_on_question"
+	| "too_long"
+	| "empty"
+	| "rate_limited"
+	/** The agent didn't take it (it was stopping, or hit a limit). */
+	| "dropped";
+
+export type PromptReceipt =
+	/** `started` began a run; `queued` waits for the run that is going (or reaches it at its next step, for `steer`). */
+	| { status: "started" | "queued"; sessionId: string; idempotencyKey: string; at: string }
+	| { status: "rejected"; sessionId: string; idempotencyKey: string; reason: PromptRejectReason; retryAfterSeconds?: number };
+
+export type StopReceipt =
+	/** `stopped` ended a run; `idle` found nothing running. */
+	| { status: "stopped" | "idle"; sessionId: string; at: string }
+	| { status: "rejected"; sessionId: string; reason: PromptRejectReason };
+
+/** Longest prompt a device may send, in characters (UTF-16 code units, as both sides count them). */
+export const PROMPT_MAX = 8000;
+
 // Signing strings. Each starts with a domain tag so a signature for one purpose never verifies another.
 
 /** Every device HTTP request is signed over this (headers `X-PP-Device`, `X-PP-Time`, `X-PP-Signature`). */
@@ -311,6 +409,23 @@ export function answerSigningString(
 	dataJsonSha256Hex: string,
 ): string {
 	return `PP1-answer\n${submission.requestId}\n${submission.revision}\n${submission.idempotencyKey}\n${submission.deviceId}\n${dataJsonSha256Hex}`;
+}
+
+/** Proof that a device holds the prompt key it registers. */
+export function promptKeySigningString(hostId: string, deviceId: string, publicKey: string): string {
+	return `PP1-prompt-key\n${hostId}\n${deviceId}\n${publicKey}`;
+}
+
+/** What the prompt key signs: every field that matters, and the text by its hash. */
+export function promptSigningString(
+	submission: Pick<PromptSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "deliverAs" | "issuedAt">,
+	textSha256Hex: string,
+): string {
+	return `PP1-prompt\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.deliverAs}\n${submission.issuedAt}\n${textSha256Hex}`;
+}
+
+export function stopSigningString(submission: Pick<StopSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt">): string {
+	return `PP1-stop\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}`;
 }
 
 export function pairSigningString(hostId: string, code: string, deviceId: string): string {

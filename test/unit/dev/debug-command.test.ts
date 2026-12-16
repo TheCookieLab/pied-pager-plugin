@@ -17,6 +17,7 @@ const bridge: PagerBridge = {
 	urls: () => ["https://127.0.0.1:47474"],
 	status: () => ({ role: "leader", urls: ["https://127.0.0.1:47474"] }),
 	keyFingerprint: "ab12",
+	keyHash: "ab12",
 	pushError: undefined,
 	testPush: async () => [],
 	releaseBadges: async () => {},

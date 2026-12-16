@@ -10,7 +10,8 @@
  */
 import * as os from "node:os";
 import { MissingDependencyError } from "./deps";
-import { agentProof, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
+import { agentProof, fromBase64, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
+import { appendAudit, checkPromptKey, type GateResult, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
 import {
 	type AnswerSubmission,
 	type HostEvent,
@@ -22,16 +23,22 @@ import {
 	type PushTokenRequest,
 	type PushTokenResponse,
 	pairSigningString,
+	type PromptingStatus,
+	type PromptReceipt,
+	type PromptRejectReason,
+	type PromptSubmission,
 	type Receipt,
 	requestSigningString,
 	responseSigningString,
 	type SessionsResponse,
+	type StopReceipt,
+	type StopSubmission,
 	type TurnsResponse,
 	type WireSession,
 } from "./protocol";
 import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
-import { SessionStore, type SessionTracker } from "./sessions";
+import { type DevicePrompt, SessionStore, type SessionTracker } from "./sessions";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
 import { DEFAULT_TIMING, type Timing, timing } from "./timing";
@@ -46,9 +53,14 @@ const PRUNE_MS = 60 * 60 * 1000;
 /** How long a new leader waits for running processes to claim their saved sessions before calling the rest ended. */
 export const ORPHAN_GRACE_MS = 20_000;
 const TURNS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns$/;
+const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
+/** A stop's answer is kept past the 5 minutes its signature stays fresh, so any retry finds it. */
+const STOP_KEPT_MS = 10 * 60 * 1000;
+/** How often the leader checks whether a connected device's grant to prompt changed (`/pager allow` in any window). */
+const GRANT_CHECK_MS = 2000;
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions"];
+export const CAPABILITIES = ["sessions", "prompts"];
 
 // ---------------------------------------------------------------------------------------------
 // Where devices can reach this computer
@@ -121,11 +133,16 @@ interface Owner {
 	submit(submission: AnswerSubmission, device: PairedDevice): Promise<Receipt>;
 	/** A page of one of its sessions' turns; undefined when it can't say (an older follower, or gone). */
 	turns(sessionId: string, before?: string): Promise<TurnsResponse | undefined>;
+	/** Hand a checked prompt to one of its sessions; undefined when it didn't answer in time. */
+	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined>;
+	stop(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<StopReceipt | undefined>;
 }
 
 interface StreamClient {
 	deviceId: string;
 	requestTime: number;
+	/** The grant this device last heard about, as JSON. */
+	prompting?: string;
 	send(chunk: string): void;
 	close(): void;
 }
@@ -151,7 +168,12 @@ type AgentMessage =
 	| { type: "session"; session: WireSession }
 	/** The leader asks a follower for a page of turns; followers before sessions never answer, so it times out. */
 	| { type: "turns"; id: number; sessionId: string; before?: string }
-	| { type: "turns_page"; id: number; page: TurnsResponse | null };
+	| { type: "turns_page"; id: number; page: TurnsResponse | null }
+	/** The leader hands a checked prompt to the follower that runs the session. Followers before prompts never answer. */
+	| { type: "prompt"; id: number; sessionId: string; prompt: DevicePrompt }
+	| { type: "prompt_receipt"; id: number; receipt: PromptReceipt }
+	| { type: "stop"; id: number; sessionId: string; deviceId: string }
+	| { type: "stop_receipt"; id: number; receipt: StopReceipt };
 
 interface AgentSocketData {
 	authed: boolean;
@@ -192,6 +214,14 @@ class RemoteOwner implements Owner {
 		return this.ask<TurnsResponse>(id => ({ type: "turns", id, sessionId, ...(before ? { before } : {}) }), 4000);
 	}
 
+	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined> {
+		return this.ask<PromptReceipt>(id => ({ type: "prompt", id, sessionId, prompt }), 5000);
+	}
+
+	stop(sessionId: string, device: { deviceId: string }): Promise<StopReceipt | undefined> {
+		return this.ask<StopReceipt>(id => ({ type: "stop", id, sessionId, deviceId: device.deviceId }), 5000);
+	}
+
 	settle(id: number, reply: unknown): void {
 		this.pending.get(id)?.(reply);
 		this.pending.delete(id);
@@ -222,6 +252,10 @@ export class Hub {
 	private pinger?: ReturnType<typeof setInterval>;
 	private pruner?: ReturnType<typeof setInterval>;
 	private orphanTimer?: ReturnType<typeof setTimeout>;
+	private grantChecker?: ReturnType<typeof setInterval>;
+	private readonly gate: PromptGate;
+	/** Stops by device and idempotency key, with the answer each got. */
+	private readonly stops = new Map<string, { at: number; receipt: Promise<StopReceipt | undefined> }>();
 	readonly plan: ListenPlan;
 	readonly push: PushNotifier;
 	deviceError?: string;
@@ -235,6 +269,7 @@ export class Hub {
 		this.plan = listenPlan(state.config);
 		this.push = new PushNotifier(state, pushSender, Date.now, timing.badgeDebounceMs);
 		this.sessionStore = new SessionStore(state.home);
+		this.gate = new PromptGate(state);
 		for (const session of this.sessionStore.ended()) this.sessions.set(session.sessionId, { session });
 	}
 
@@ -278,6 +313,8 @@ export class Hub {
 		hub.pruner.unref?.();
 		hub.orphanTimer = setTimeout(() => hub.endOrphans(), ORPHAN_GRACE_MS);
 		hub.orphanTimer.unref?.();
+		hub.grantChecker = setInterval(() => hub.checkGrants(), GRANT_CHECK_MS);
+		hub.grantChecker.unref?.();
 		return hub;
 	}
 
@@ -290,6 +327,7 @@ export class Hub {
 		clearInterval(this.pinger);
 		clearInterval(this.pruner);
 		clearTimeout(this.orphanTimer);
+		clearInterval(this.grantChecker);
 		this.push.stop();
 		for (const client of this.clients) client.close();
 		this.clients.clear();
@@ -443,6 +481,7 @@ export class Hub {
 		else if (message.type === "route" && typeof message.requestId === "string") this.route(message.requestId, owner);
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
+		else if (message.type === "prompt_receipt" || message.type === "stop_receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 	}
 
@@ -477,9 +516,19 @@ export class Hub {
 		if (route === "GET /v1/host") return this.respond(this.hostInfo(), time);
 		if (route === "POST /v1/pair") return this.pair(body, time);
 
-		const known = ["GET /v1/requests", "GET /v1/events", "POST /v1/answers", "POST /v1/pairing-codes", "POST /v1/push-token", "GET /v1/sessions"];
+		const known = [
+			"GET /v1/requests",
+			"GET /v1/events",
+			"POST /v1/answers",
+			"POST /v1/pairing-codes",
+			"POST /v1/push-token",
+			"GET /v1/sessions",
+			"POST /v1/prompt-key",
+			"POST /v1/prompts",
+		];
 		const turnsOf = req.method === "GET" ? TURNS_ROUTE.exec(url.pathname) : null;
-		if (!known.includes(route) && !turnsOf) return this.respond({ error: "not_found" }, time, 404);
+		const stopOf = req.method === "POST" ? STOP_ROUTE.exec(url.pathname) : null;
+		if (!known.includes(route) && !turnsOf && !stopOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -509,7 +558,126 @@ export class Hub {
 		}
 		if (route === "POST /v1/pairing-codes") return this.respond(this.pairingOffer(), time);
 		if (route === "POST /v1/push-token") return this.pushToken(body, device, time);
+		if (route === "POST /v1/prompt-key") return this.promptKey(body, device, time);
+		if (route === "POST /v1/prompts") return this.prompt(body, device, time);
+		if (stopOf) return this.stopRun(stopOf[1]!, body, device, time);
 		return this.answer(body, device, time);
+	}
+
+	// --- Prompts ---
+
+	/** The device registers the key that signs its prompts. It counts only once the device is allowed here. */
+	private async promptKey(body: string, device: PairedDevice, time: number): Promise<Response> {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			return this.respond({ error: "bad_request" }, time, 400);
+		}
+		const key = await checkPromptKey(this.state.config.hostId, device.deviceId, parsed);
+		if (!key || fromBase64(key)?.length !== 65) return this.respond({ error: "bad_proof" }, time, 400);
+		this.state.setPromptKey(device.deviceId, key);
+		const updated = this.state.device(device.deviceId);
+		if (!updated) return this.respond({ error: "unpaired_device" }, time, 401);
+		const status = promptingStatus(this.state, updated);
+		this.checkGrants();
+		return this.respond(status satisfies PromptingStatus, time);
+	}
+
+	private async prompt(body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: PromptSubmission | undefined;
+		try {
+			submission = parsePrompt(JSON.parse(body));
+		} catch {}
+		if (!submission) return this.respond({ error: "bad_request" }, time, 400);
+		const base = { sessionId: submission.sessionId, idempotencyKey: submission.idempotencyKey };
+		const entry = this.sessions.get(submission.sessionId);
+		const reject = (reason: PromptRejectReason, retryAfterSeconds?: number) => {
+			appendAudit(this.state.home, {
+				at: new Date().toISOString(),
+				kind: "prompt",
+				deviceId: device.deviceId,
+				device: device.name,
+				sessionId: submission.sessionId,
+				...(entry ? { project: entry.session.project } : {}),
+				deliverAs: submission.deliverAs,
+				outcome: reason,
+				chars: submission.text.length,
+			});
+			return this.respond({ status: "rejected", ...base, reason, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) } satisfies PromptReceipt, time);
+		};
+		const checked: GateResult<PromptSubmission> = await this.gate.checkPrompt(submission, device);
+		if ("replay" in checked) return this.respond(checked.replay, time);
+		if ("reason" in checked) return reject(checked.reason, checked.retryAfterSeconds);
+		if (!entry) return reject("unknown_session");
+		if (entry.session.state === "ended" || !entry.owner) return reject("session_ended");
+		if (!entry.session.canPrompt) return reject("not_supported");
+		if (entry.session.state === "waiting") return reject("waiting_on_question");
+		this.gate.spend(device.deviceId);
+		const receipt = await entry.owner.prompt(submission.sessionId, {
+			text: submission.text,
+			deliverAs: submission.deliverAs,
+			idempotencyKey: submission.idempotencyKey,
+			deviceId: device.deviceId,
+			deviceName: device.name,
+		});
+		// No answer in time: it may or may not have gone in. A retry with the same key is safe.
+		if (!receipt) return this.respond({ error: "no_receipt" }, time, 504);
+		this.gate.remember(device.deviceId, receipt);
+		return this.respond(receipt, time);
+	}
+
+	private async stopRun(rawId: string, body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: StopSubmission | undefined;
+		try {
+			submission = parseStop(JSON.parse(body));
+		} catch {}
+		let sessionId: string | undefined;
+		try {
+			sessionId = decodeURIComponent(rawId);
+		} catch {}
+		if (!submission || submission.sessionId !== sessionId) return this.respond({ error: "bad_request" }, time, 400);
+		const checked = await this.gate.checkStop(submission, device);
+		const reject = (reason: PromptRejectReason) => this.respond({ status: "rejected", sessionId: submission.sessionId, reason } satisfies StopReceipt, time);
+		if ("reason" in checked) return reject(checked.reason);
+		if ("replay" in checked) return reject("bad_signature");
+		// A retried stop (same device and key) gets the first one's answer, so it can't end a run started since.
+		const id = `${device.deviceId}\n${submission.idempotencyKey}`;
+		const now = Date.now();
+		for (const [key, kept] of this.stops) if (now - kept.at > STOP_KEPT_MS) this.stops.delete(key);
+		let kept = this.stops.get(id);
+		if (!kept) {
+			kept = { at: now, receipt: this.stopOnce(submission, device) };
+			this.stops.set(id, kept);
+		}
+		const receipt = await kept.receipt;
+		if (!receipt) this.stops.delete(id);
+		return receipt ? this.respond(receipt, time) : this.respond({ error: "no_receipt" }, time, 504);
+	}
+
+	private async stopOnce(submission: StopSubmission, device: PairedDevice): Promise<StopReceipt | undefined> {
+		const rejected = (reason: PromptRejectReason): StopReceipt => ({ status: "rejected", sessionId: submission.sessionId, reason });
+		const entry = this.sessions.get(submission.sessionId);
+		if (!entry) return rejected("unknown_session");
+		if (entry.session.state === "ended" || !entry.owner) return rejected("session_ended");
+		if (!entry.session.canPrompt) return rejected("not_supported");
+		return entry.owner.stop(submission.sessionId, { deviceId: device.deviceId, deviceName: device.name });
+	}
+
+	/** Tell each connected device when its grant to prompt changed, from whichever window changed it. */
+	checkGrants(): void {
+		for (const client of [...this.clients]) {
+			const device = this.state.device(client.deviceId);
+			if (!device) continue;
+			const prompting = promptingStatus(this.state, device);
+			const text = JSON.stringify(prompting);
+			if (client.prompting === undefined || client.prompting === text) {
+				client.prompting = text;
+				continue;
+			}
+			client.prompting = text;
+			void this.sendEvent(client, { type: "prompting", prompting });
+		}
 	}
 
 	/** The device tells this computer where APNs reaches it, or ("" token) that it wants no pushes. */
@@ -548,6 +716,7 @@ export class Hub {
 			urls: this.urls,
 			code,
 			keyFingerprint: keyFingerprint(this.signer.publicKey),
+			keyHash: sha256Hex(fromBase64(this.signer.publicKey) ?? new Uint8Array()),
 			expiresAt,
 		};
 	}
@@ -627,7 +796,9 @@ export class Hub {
 					},
 				};
 				this.clients.add(client);
-				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(), sessions: this.listSessions() });
+				const prompting = promptingStatus(this.state, device);
+				client.prompting = JSON.stringify(prompting);
+				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(), sessions: this.listSessions(), prompting });
 			},
 			cancel: () => client?.close(),
 		});
@@ -718,6 +889,8 @@ export class Bridge {
 		this.localOwner = {
 			submit: (submission, device) => this.book.submit(submission, device),
 			turns: async (sessionId, before) => this.tracker?.turns(sessionId, before),
+			prompt: async (sessionId, prompt) => this.tracker?.prompt(sessionId, prompt),
+			stop: async (sessionId, device) => this.tracker?.stop(sessionId, device),
 		};
 	}
 
@@ -760,6 +933,11 @@ export class Bridge {
 
 	get keyFingerprint(): string {
 		return keyFingerprint(this.signer.publicKey);
+	}
+
+	/** The full sha256 of the host key, for the pairing QR code. */
+	get keyHash(): string {
+		return sha256Hex(fromBase64(this.signer.publicKey) ?? new Uint8Array());
 	}
 
 	status(): BridgeStatus {
@@ -902,6 +1080,28 @@ export class Bridge {
 				if (message?.type === "turns" && typeof message.sessionId === "string") {
 					const page = this.tracker?.turns(message.sessionId, typeof message.before === "string" ? message.before : undefined) ?? null;
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turns_page", id: message.id, page } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "prompt" && typeof message.sessionId === "string" && message.prompt) {
+					// The leader checked the grant; the device's name comes from this computer's records all the same.
+					const device = this.state.device(message.prompt.deviceId);
+					const receipt: PromptReceipt = device
+						? ((await this.tracker?.prompt(message.sessionId, { ...message.prompt, deviceName: device.name })) ?? {
+								status: "rejected",
+								sessionId: message.sessionId,
+								idempotencyKey: message.prompt.idempotencyKey,
+								reason: "session_ended",
+							})
+						: { status: "rejected", sessionId: message.sessionId, idempotencyKey: message.prompt.idempotencyKey, reason: "device_not_allowed" };
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "prompt_receipt", id: message.id, receipt } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "stop" && typeof message.sessionId === "string") {
+					const device = this.state.device(message.deviceId);
+					const receipt: StopReceipt = device
+						? (this.tracker?.stop(message.sessionId, { deviceId: device.deviceId, deviceName: device.name }) ?? { status: "rejected", sessionId: message.sessionId, reason: "session_ended" })
+						: { status: "rejected", sessionId: message.sessionId, reason: "device_not_allowed" };
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "stop_receipt", id: message.id, receipt } satisfies AgentMessage));
 					return;
 				}
 				if (message?.type !== "submit") return;

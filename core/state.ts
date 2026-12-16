@@ -41,6 +41,21 @@ export interface HostConfig {
 	 * or on Pi the cheapest model signed in for the session's provider.
 	 */
 	summaryModel: string;
+	/**
+	 * Devices allowed with `/pager allow` may send prompts. Off by default: a prompt has the full power of
+	 * one typed here. `/pager prompts off` stops every device at once without forgetting who was allowed.
+	 */
+	prompts: boolean;
+}
+
+/** A device's standing to send prompts (beyond pairing, which only reads and answers). */
+export interface PromptGrant {
+	/** The device's prompt key (base64 x9.63), which signs only after Face ID. */
+	key?: string;
+	keyAt?: string;
+	/** Allowed at the computer with `/pager allow`. */
+	allowed?: boolean;
+	allowedAt?: string;
 }
 
 /** Where APNs delivers to one device, as the app registered it. */
@@ -65,6 +80,8 @@ export interface PairedDevice {
 	publicKey: string;
 	pairedAt: string;
 	push?: PushRegistration;
+	/** Pairing again replaces the whole record, so it drops this too. */
+	prompts?: PromptGrant;
 }
 
 /** An APNs auth key (`AuthKey_<keyId>.p8`) and the Apple Developer team it belongs to. */
@@ -167,7 +184,7 @@ function readText(file: string): string | undefined {
 
 export class HostState {
 	readonly config: HostConfig;
-	private devicesCache: { mtimeMs: number; devices: PairedDevice[] } | undefined;
+	private devicesCache: { stamp: string; devices: PairedDevice[] } | undefined;
 
 	private constructor(
 		readonly home: string,
@@ -198,6 +215,7 @@ export class HostState {
 			pushPreview: stored.pushPreview ?? true,
 			summaries: stored.summaries ?? true,
 			summaryModel: stored.summaryModel ?? "",
+			prompts: stored.prompts ?? false,
 		};
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
@@ -231,8 +249,13 @@ export class HostState {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.summaryModel ?? this.config.summaryModel;
 	}
 
+	/** Whether prompts from devices are on right now, re-read like {@link summariesOn}. */
+	promptsOn(): boolean {
+		return readJson<Partial<HostConfig>>(this.file("config.json"))?.prompts ?? this.config.prompts;
+	}
+
 	/** Change config settings for every window on this computer. */
-	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel">>): void {
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts">>): void {
 		withLock(this.home, () => {
 			const file = this.file("config.json");
 			const stored = readJson<Partial<HostConfig>>(file) ?? {};
@@ -244,13 +267,15 @@ export class HostState {
 	/** Paired devices, re-read whenever another process changed the file (pairing, revoking). */
 	devices(): PairedDevice[] {
 		const file = this.file("devices.json");
-		let mtimeMs = -1;
+		// Every write renames a new file into place, so its inode changes even within one clock tick.
+		let stamp = "none";
 		try {
-			mtimeMs = fs.statSync(file).mtimeMs;
+			const stat = fs.statSync(file);
+			stamp = `${stat.mtimeMs}:${stat.ino}:${stat.size}`;
 		} catch {}
-		if (this.devicesCache?.mtimeMs !== mtimeMs) {
+		if (this.devicesCache?.stamp !== stamp) {
 			const devices = readJson<{ devices?: PairedDevice[] }>(file)?.devices ?? [];
-			this.devicesCache = { mtimeMs, devices };
+			this.devicesCache = { stamp, devices };
 		}
 		return this.devicesCache.devices;
 	}
@@ -293,6 +318,52 @@ export class HostState {
 		});
 	}
 
+	/**
+	 * Store the key a device signs its prompts with. A different key than the one stored drops the device's
+	 * allowance, so whoever swaps the key has to be allowed at the computer again. Returns the device's grant,
+	 * or undefined when the device isn't paired.
+	 */
+	setPromptKey(deviceId: string, key: string): PromptGrant | undefined {
+		return this.updateDevices(devices => {
+			const device = devices.find(existing => existing.deviceId === deviceId);
+			if (!device) return { result: undefined };
+			if (device.prompts?.key === key) return { result: device.prompts };
+			const replaced = device.prompts?.key !== undefined;
+			const prompts: PromptGrant = {
+				...(replaced ? {} : device.prompts),
+				key,
+				keyAt: new Date().toISOString(),
+			};
+			if (replaced) delete prompts.allowed;
+			return { devices: devices.map(existing => (existing === device ? { ...device, prompts } : existing)), result: prompts };
+		});
+	}
+
+	/**
+	 * Allow or stop devices matching `query` sending prompts: a device id or its unique start, or a name.
+	 * Allowing changes exactly one device: device names and ids are chosen by whoever pairs, so a query that
+	 * fits several (a second device named like yours, say) changes nothing and returns them as `ambiguous`,
+	 * to be told apart by id. Disallowing changes every match.
+	 */
+	allowPrompts(query: string, allowed: boolean): { changed: PairedDevice[]; ambiguous: PairedDevice[] } {
+		type Result = { changed: PairedDevice[]; ambiguous: PairedDevice[] };
+		return this.updateDevices<Result>(devices => {
+			const matches = matchDevices(devices, query);
+			if (matches.length === 0) return { result: { changed: [], ambiguous: [] } };
+			if (allowed && matches.length > 1) return { result: { changed: [], ambiguous: matches } };
+			const at = new Date().toISOString();
+			const changed = devices.map(device => {
+				if (!matches.includes(device)) return device;
+				const { allowed: _was, allowedAt: _at, ...rest } = device.prompts ?? {};
+				return { ...device, prompts: allowed ? { ...rest, allowed: true, allowedAt: at } : rest };
+			});
+			return {
+				devices: changed,
+				result: { changed: changed.filter(device => matches.some(match => match.deviceId === device.deviceId)), ambiguous: [] },
+			};
+		});
+	}
+
 	/** The APNs key, once `/pager push setup` stored one. Read fresh, so every agent window sees a new key. */
 	apns(): ApnsCredentials | undefined {
 		const stored = readJson<Partial<ApnsCredentials>>(this.file("apns.json"));
@@ -308,12 +379,8 @@ export class HostState {
 	 * Returns what was removed; nothing when the query is ambiguous between different names.
 	 */
 	revoke(query: string): PairedDevice[] {
-		const needle = query.trim().toLowerCase();
-		if (!needle) return [];
 		return this.updateDevices(devices => {
-			const matches = devices.filter(
-				device => device.deviceId.toLowerCase().startsWith(needle) || device.name.toLowerCase() === needle,
-			);
+			const matches = matchDevices(devices, query);
 			if (matches.length === 0) return { result: [] };
 			return { devices: devices.filter(device => !matches.includes(device)), result: matches };
 		});
@@ -352,4 +419,35 @@ export class HostState {
 			return match !== undefined;
 		});
 	}
+}
+
+/**
+ * The paired devices `query` names: an exact device id; a name with an id prefix, as `deviceLabel` writes it
+ * (`iPhone (3f2a91c0)`); or else a name (any case) or an id prefix.
+ */
+export function matchDevices(devices: readonly PairedDevice[], query: string): PairedDevice[] {
+	const needle = query.trim().toLowerCase();
+	if (!needle) return [];
+	const exactId = devices.filter(device => device.deviceId.toLowerCase() === needle);
+	if (exactId.length > 0) return exactId;
+	const labelled = /^(.*\S)\s*\(([0-9a-f-]{4,})\)$/.exec(needle);
+	if (labelled) {
+		const [, name, prefix] = labelled;
+		return devices.filter(device => device.name.toLowerCase() === name && device.deviceId.toLowerCase().startsWith(prefix!));
+	}
+	return devices.filter(device => device.deviceId.toLowerCase().startsWith(needle) || device.name.toLowerCase() === needle);
+}
+
+/**
+ * A device's name, with the start of its id after it when another paired device shares the name: 8 characters,
+ * or as many as it takes to tell them apart.
+ */
+export function deviceLabel(device: PairedDevice, devices: readonly PairedDevice[]): string {
+	const name = device.name.toLowerCase();
+	const twins = devices.filter(other => other.deviceId !== device.deviceId && other.name.toLowerCase() === name);
+	if (twins.length === 0) return device.name;
+	const id = device.deviceId.toLowerCase();
+	let length = 8;
+	while (length < id.length && twins.some(twin => twin.deviceId.toLowerCase().startsWith(id.slice(0, length)))) length++;
+	return `${device.name} (${device.deviceId.slice(0, length)})`;
 }

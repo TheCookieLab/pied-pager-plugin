@@ -36,6 +36,7 @@ function fakeBridge(released: string[][] = []): PagerBridge {
 		urls: () => ["https://127.0.0.1:47474"],
 		status: () => ({ role: "leader", urls: ["https://127.0.0.1:47474"] }),
 		keyFingerprint: "ab12 cd34",
+		keyHash: "ab".repeat(32),
 		pushError: undefined,
 		testPush: async () => [],
 		releaseBadges: async devices => {
@@ -62,7 +63,8 @@ function redeem(state: HostState, code: string, deviceId: string, name: string) 
 describe("/pager", () => {
 	test("the pairing URL carries every address", () => {
 		const url = new URL(
-			pairingUrl({ hostId: "h", hostName: "Mac & Co", urls: ["http://a:1", "http://b:1"], code: "ABCD-EFGH", keyFingerprint: "f", expiresAt: "e" }),
+			pairingUrl({ hostId: "h", hostName: "Mac & Co", urls: ["http://a:1", "http://b:1"], code: "ABCD-EFGH", keyFingerprint: "f",
+	keyHash: "f", expiresAt: "e" }),
 		);
 		expect(url.protocol).toBe("piedpager:");
 		expect(url.searchParams.getAll("url")).toEqual(["http://a:1", "http://b:1"]);
@@ -95,6 +97,70 @@ describe("/pager", () => {
 		await Bun.sleep(5);
 		redeem(state, again, "watch-0001", "David's Watch");
 		await waitFor(() => ui.notes.find(note => note.text.includes("Pied Pager is paired with David's Watch")));
+	});
+
+	test("allow, disallow, prompts and log", async () => {
+		const { state, commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("allow", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("Nothing is paired yet");
+		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		await commands.run("prompts", ui.ctx);
+		expect(ui.notes.pop()!.text).toMatch(/Prompts: off\.[\s\S]*iPhone +answers only/);
+		await commands.run("allow ipad", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain('No paired device goes by "ipad"');
+
+		// The first allow turns prompts on, and says plainly what that means.
+		await commands.run("allow iphone", ui.ctx);
+		const allowed = ui.notes.pop()!.text;
+		expect(allowed).toContain("🎙️ iPhone can now send prompts to your sessions here (prompts are on for this computer now).");
+		expect(allowed).toContain("including running commands");
+		expect(allowed).toContain("The first prompt from iPhone asks for Face ID and hands this computer its prompt key.");
+		expect(state.promptsOn()).toBe(true);
+		await commands.run("devices", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("🎙️ can prompt");
+		await commands.run("status", ui.ctx);
+		expect(ui.notes.pop()!.text).toMatch(/Prompts +on for iPhone/);
+
+		await commands.run("prompts off", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("🔇 Prompts are off.");
+		expect(state.promptsOn()).toBe(false);
+		await commands.run("prompts", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("Prompts: off (iPhone allowed once they're back on).");
+		await commands.run("prompts on", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("iPhone can send them.");
+		await commands.run("prompts maybe", ui.ctx);
+		expect(ui.notes.pop()!.level).toBe("warning");
+
+		// A name two devices share allows neither; the label (name and id start) picks one.
+		state.addDevice({ deviceId: "fedcba654321", name: "iPhone", publicKey: "k2", pairedAt: new Date().toISOString() });
+		state.allowPrompts("abcdef123456", false);
+		await commands.run("allow iPhone", ui.ctx);
+		const ambiguous = ui.notes.pop()!;
+		expect(ambiguous.level).toBe("warning");
+		expect(ambiguous.text).toContain('2 paired devices go by "iPhone": iPhone (abcdef12) and iPhone (fedcba65).');
+		expect(ambiguous.text).toContain("/pager allow iPhone (abcdef12)");
+		expect(ambiguous.text).toContain("Nothing changed yet.");
+		expect(state.device("abcdef123456")?.prompts?.allowed).toBeUndefined();
+		await commands.run("allow iphone (abcdef12)", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("🎙️ iPhone (abcdef12) can now send prompts");
+		expect(state.device("abcdef123456")?.prompts?.allowed).toBe(true);
+		expect(state.device("fedcba654321")?.prompts?.allowed).toBeUndefined();
+		await commands.run("status", ui.ctx);
+		expect(ui.notes.pop()!.text).toMatch(/Prompts +on for iPhone \(abcdef12\)/);
+
+		await commands.run("disallow iPhone", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("🔇 iPhone (abcdef12) and iPhone (fedcba65) can't send prompts anymore.");
+		expect(state.device("abcdef123456")?.prompts?.allowed).toBeUndefined();
+
+		await commands.run("log", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("No prompts from devices yet.");
+		const { appendAudit } = await import("../../../core/prompts");
+		appendAudit(state.home, { at: new Date().toISOString(), kind: "prompt", deviceId: "abcdef123456", device: "iPhone", sessionId: "s", project: "relay", deliverAs: "followUp", outcome: "started", text: "Run the\ntests" });
+		appendAudit(state.home, { at: new Date().toISOString(), kind: "prompt", deviceId: "abcdef123456", device: "iPhone", sessionId: "s", outcome: "device_not_allowed", chars: 4 });
+		await commands.run("log", ui.ctx);
+		const log = ui.notes.pop()!.text;
+		expect(log).toMatch(/iPhone · refused: not allowed\n.*iPhone → relay · sent: Run the tests/);
 	});
 
 	test("devices, revoke and status", async () => {
@@ -144,7 +210,10 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "push ", "summaries ", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "help"]);
+		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
+		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
+		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
 		expect(pagerCompletions("summaries o", devices)!.map(item => item.value)).toEqual(["summaries on", "summaries off"]);
 		expect(pagerCompletions("summaries of", devices)!.map(item => item.value)).toEqual(["summaries off"]);
 		expect(pagerCompletions("push ", devices)!.map(item => item.value)).toEqual(["push setup ", "push test"]);
@@ -173,8 +242,16 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(7);
+		expect(rows.length).toBe(11);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
+	});
+});
+
+describe("prompt previews", () => {
+	test("a prompt can't steer the terminal it is shown in", async () => {
+		const { promptPreview } = await import("../../../core/prompts");
+		expect(promptPreview("Fix it\u001b[2J\u001b[31m now\r\nplease‮")).toBe("Fix it [2J [31m now please");
+		expect(promptPreview("x".repeat(100), 10)).toBe("xxxxxxxxx…");
 	});
 });

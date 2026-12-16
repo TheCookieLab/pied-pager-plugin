@@ -8,9 +8,10 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDependency } from "./deps";
 import type { Bridge } from "./hub";
+import { promptPreview, readAudit } from "./prompts";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RequestBook } from "./requests";
-import type { HostState, PairedDevice } from "./state";
+import { deviceLabel, type HostState, type PairedDevice } from "./state";
 import { type Timing, timing } from "./timing";
 
 const WIDGET = "pied-pager-pair";
@@ -22,6 +23,10 @@ const SUBCOMMANDS = [
 	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
 	{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
 	{ name: "summaries", usage: "summaries [on|off]", description: "The two-line session summaries your devices show" },
+	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
+	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
+	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
+	{ name: "log", usage: "log", description: "The last prompts that came from your devices" },
 	{ name: "help", usage: "help", description: "Show this list" },
 ];
 
@@ -72,7 +77,7 @@ export const PAGER_USAGE = pagerUsage();
 /** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
 export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[]): AutocompleteItem[] | null {
 	const text = argumentPrefix.trimStart().toLowerCase();
-	const revoke = /^(revoke|unpair)\s+(.*)$/.exec(text);
+	const revoke = /^(revoke|unpair|allow|disallow)\s+(.*)$/.exec(text);
 	let items: AutocompleteItem[];
 	if (revoke) {
 		items = devices
@@ -82,6 +87,12 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 				label: device.name,
 				description: `Paired ${sinceDay(device.pairedAt)}`,
 			}));
+	} else if (/^prompts\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^prompts\s+/, "");
+		items = [
+			{ value: "prompts on", label: "prompts on", description: "Allowed devices can send prompts to sessions here" },
+			{ value: "prompts off", label: "prompts off", description: "No prompts from any device, at once" },
+		].filter(item => item.label.slice(8).startsWith(prefix));
 	} else if (/^summaries\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^summaries\s+/, "");
 		items = [
@@ -99,7 +110,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: sub.name === "revoke" || sub.name === "push" || sub.name === "summaries" ? `${sub.name} ` : sub.name,
+			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -114,6 +125,7 @@ export function pairingUrl(offer: {
 	urls: string[];
 	code: string;
 	keyFingerprint: string;
+	keyHash?: string;
 	expiresAt: string;
 }): string {
 	const query = new URLSearchParams();
@@ -122,6 +134,7 @@ export function pairingUrl(offer: {
 	for (const url of offer.urls) query.append("url", url);
 	query.set("code", offer.code);
 	query.set("fp", offer.keyFingerprint);
+	if (offer.keyHash) query.set("fpf", offer.keyHash);
 	query.set("exp", offer.expiresAt);
 	return `piedpager://pair?${query.toString()}`;
 }
@@ -178,7 +191,7 @@ export function snagMessage(error: unknown): string {
 }
 
 /** The part of the {@link Bridge} `/pager` uses, so its copy can be tested without serving anything. */
-export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "pushError" | "testPush" | "releaseBadges">;
+export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "keyHash" | "pushError" | "testPush" | "releaseBadges">;
 
 export class PagerCommands {
 	private stopPairing?: () => void;
@@ -212,6 +225,14 @@ export class PagerCommands {
 			case "summaries":
 			case "summary":
 				return this.summaries(rest[0], ctx);
+			case "allow":
+				return this.allow(rest.join(" "), true, ctx);
+			case "disallow":
+				return this.allow(rest.join(" "), false, ctx);
+			case "prompts":
+				return this.prompts(rest[0], ctx);
+			case "log":
+				return this.log(ctx);
 			case "debug":
 				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
 				break;
@@ -263,6 +284,7 @@ export class PagerCommands {
 			urls,
 			code,
 			keyFingerprint: this.bridge.keyFingerprint,
+			keyHash: this.bridge.keyHash,
 			expiresAt,
 		});
 		let qr: string[];
@@ -374,6 +396,7 @@ export class PagerCommands {
 				["Waiting", open > 0 ? `${count(open, "question")} in this window` : "no questions right now"],
 				["Push banners", this.pushSummary()],
 				["Summaries", this.summariesLine()],
+				["Prompts", this.promptsLine()],
 				["Host key", this.bridge.keyFingerprint],
 			]),
 		];
@@ -418,6 +441,129 @@ export class PagerCommands {
 			].join("\n"),
 			"info",
 		);
+	}
+
+	/** The plain warning before anything lets a device prompt. */
+	private static readonly PROMPT_POWER =
+		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands. Each one needs Face ID on the phone, shows up in this terminal, and lands in /pager log.";
+
+	/** One line on prompts, for `/pager status` and `/pager prompts`. */
+	private promptsLine(): string {
+		const devices = this.state.devices();
+		const allowed = devices.filter(device => device.prompts?.allowed).map(device => deviceLabel(device, devices));
+		if (!this.state.promptsOn()) return allowed.length > 0 ? `off (${listNames(allowed)} allowed once they're back on)` : "off";
+		return allowed.length > 0 ? `on for ${listNames(allowed)}` : "on, but no device is allowed yet";
+	}
+
+	/** `/pager allow <name>` and `/pager disallow <name>`. */
+	private allow(query: string, allowed: boolean, ctx: { ui: PagerUI }): void {
+		const devices = this.state.devices();
+		const label = (device: PairedDevice) => deviceLabel(device, devices);
+		const names = devices.map(label);
+		const paired = names.length > 0 ? ` Paired now: ${listNames(names)}.` : " Nothing is paired yet: /pager pair comes first.";
+		const verb = allowed ? "allow" : "disallow";
+		if (!query) {
+			ctx.ui.notify(`Which device? /pager ${verb} <name or id>.${paired}`, "warning");
+			return;
+		}
+		const { changed, ambiguous } = this.state.allowPrompts(query, allowed);
+		if (ambiguous.length > 0) {
+			const labels = ambiguous.map(label);
+			ctx.ui.notify(
+				`${ambiguous.length} paired devices go by "${query.trim()}": ${listNames(labels)}. Which one? Say /pager allow ${labels[0]}, for example. Nothing changed yet. If one of them isn't yours, /pager revoke it by the same label.`,
+				"warning",
+			);
+			return;
+		}
+		if (changed.length === 0) {
+			ctx.ui.notify(`No paired device goes by "${query}".${paired}`, "warning");
+			return;
+		}
+		const who = listNames(changed.map(label));
+		if (!allowed) {
+			ctx.ui.notify(`🔇 ${who} can't send prompts anymore. Questions and answers work as before. /pager allow ${label(changed[0]!)} undoes it.`, "info");
+			return;
+		}
+		const turnedOn = !this.state.promptsOn();
+		if (turnedOn) this.state.updateConfig({ prompts: true });
+		const waitingForKey = changed.filter(device => !device.prompts?.key).map(label);
+		const lines = [
+			`🎙️ ${who} can now send prompts to your sessions here${turnedOn ? " (prompts are on for this computer now)" : ""}.`,
+			"",
+			`⚠️  ${PagerCommands.PROMPT_POWER}`,
+			"",
+			"Changed your mind? /pager disallow <name> for one device, /pager prompts off for all of them.",
+		];
+		if (waitingForKey.length > 0) {
+			lines.push("", `The first prompt from ${listNames(waitingForKey)} asks for Face ID and hands this computer its prompt key.`);
+		}
+		ctx.ui.notify(lines.join("\n"), "info");
+	}
+
+	/** `/pager prompts [on|off]`. */
+	private prompts(arg: string | undefined, ctx: { ui: PagerUI }): void {
+		const choice = arg?.toLowerCase();
+		if (choice === "off") {
+			this.state.updateConfig({ prompts: false });
+			ctx.ui.notify("🔇 Prompts are off. No device can send one to this computer now; answering questions still works. /pager prompts on brings them back for the devices you allowed.", "info");
+			return;
+		}
+		if (choice === "on") {
+			this.state.updateConfig({ prompts: true });
+			const allowed = this.state.devices().filter(device => device.prompts?.allowed);
+			ctx.ui.notify(
+				[
+					`🎙️ Prompts are on. ${allowed.length > 0 ? `${listNames(allowed.map(device => device.name))} can send them.` : "Next: /pager allow <name> for the iPhone that may send them."}`,
+					"",
+					`⚠️  ${PagerCommands.PROMPT_POWER}`,
+				].join("\n"),
+				"info",
+			);
+			return;
+		}
+		if (arg) {
+			ctx.ui.notify(`🤔 /pager prompts takes on or off, not "${arg}".`, "warning");
+			return;
+		}
+		const devices = this.state.devices();
+		const rows = devices.map(device => [device.name, device.prompts?.allowed ? (device.prompts.key ? "allowed" : "allowed, waiting for the app to send its key") : "answers only"] as const);
+		ctx.ui.notify(
+			[
+				`🎙️ Prompts: ${this.promptsLine()}.`,
+				...(rows.length > 0 ? ["", ...table(rows)] : []),
+				"",
+				"Let an iPhone send prompts by voice: /pager allow <name>. Stop all of them at once: /pager prompts off.",
+				"The last ones that came in: /pager log.",
+			].join("\n"),
+			"info",
+		);
+	}
+
+	/** `/pager log`: the last prompts from devices, newest first. */
+	private log(ctx: { ui: PagerUI }): void {
+		const entries = readAudit(this.state.home, 15);
+		if (entries.length === 0) {
+			ctx.ui.notify("📜 No prompts from devices yet. Once one comes in, it's listed here.", "info");
+			return;
+		}
+		const outcome: Record<string, string> = {
+			started: "sent",
+			queued: "queued",
+			stopped: "stopped the run",
+			idle: "stop (nothing running)",
+			dropped: "the agent didn't take it",
+			prompts_off: "refused: prompts off",
+			device_not_allowed: "refused: not allowed",
+			bad_signature: "refused: bad signature",
+			rate_limited: "refused: too many",
+		};
+		const lines = entries.map(entry => {
+			const when = new Date(entry.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+			const where = entry.project ? ` → ${promptPreview(entry.project, 40)}` : "";
+			const what = entry.kind === "stop" ? "" : entry.text ? `: ${promptPreview(entry.text, 70)}` : "";
+			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
+		});
+		ctx.ui.notify(["📜 Last prompts from your devices, newest first", "", ...lines, "", `Everything is in ${this.state.home}/audit.jsonl.`].join("\n"), "info");
 	}
 
 	/** One line on push banners, for `/pager status` and `/pager push`. */
@@ -578,6 +724,6 @@ export class PagerCommands {
 }
 
 function describe(device: PairedDevice): [string, string] {
-	const push = device.push ? " · 🔔 banners on" : "";
+	const push = (device.push ? " · 🔔 banners on" : "") + (device.prompts?.allowed ? " · 🎙️ can prompt" : "");
 	return [device.name, `${device.deviceId.slice(0, 8)} · paired ${sinceDay(device.pairedAt)}${push}`];
 }

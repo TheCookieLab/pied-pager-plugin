@@ -39,6 +39,7 @@ export function startRuntime(options: RuntimeOptions = {}): RuntimeHandle {
 		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
 		const sessions = new SessionTracker({
 			store: new SessionStore(state.home),
+			auditHome: state.home,
 			summarize: () => options.summarize?.(state),
 			summariesOn: () => state.summariesOn(),
 			backfill: () => state.devices().length > 0,

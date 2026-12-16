@@ -5,13 +5,30 @@
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { RuntimeHandle } from "../core/runtime";
-import type { SessionSource, Summarize } from "../core/sessions";
+import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 
 /** Print, JSON and RPC runs have nobody at the keyboard, and subagents fold into their parent. */
 export function listsSession(ctx: ExtensionContext): boolean {
 	return ctx.hasUI && (ctx.mode === undefined || ctx.mode === "tui") && ctx.agent?.kind !== "sub";
+}
+
+/**
+ * How a device's prompt reaches this window's agent: as a plain user message (slash commands and templates are
+ * never expanded), starting a run when idle and queued behind (or steering) the one that is going otherwise.
+ */
+function promptPort(pi: ExtensionAPI, ctx: ExtensionContext): PromptPort {
+	return {
+		send: async (text, deliverAs) => {
+			await pi.sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs });
+		},
+		isIdle: () => ctx.isIdle(),
+		abort: () => ctx.abort(),
+		notify: text => {
+			if (ctx.hasUI) ctx.ui.notify(text, "info");
+		},
+	};
 }
 
 function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
@@ -30,6 +47,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		},
 		entries: () => manager.getBranch() as unknown as TranscriptEntry[],
 		isCurrent: () => manager.getSessionId() === sessionId,
+		prompts: promptPort(pi, ctx),
 	};
 }
 

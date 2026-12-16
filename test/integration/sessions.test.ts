@@ -55,7 +55,7 @@ describe("sessions on the hub", () => {
 		const device = await pairedDevice(state, base);
 
 		const host = await device.call(base, "GET", "/v1/host");
-		expect(host.body.capabilities).toEqual(["sessions"]);
+		expect(host.body.capabilities).toEqual(["sessions", "prompts"]);
 
 		const stream = await device.stream(base);
 		cleanup.push(() => stream.close());

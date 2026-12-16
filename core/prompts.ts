@@ -1,0 +1,254 @@
+/**
+ * Prompts from devices (capability `prompts`). A prompt has the full power of one typed at the keyboard:
+ * the agent can run any command as the user. So the leader lets one through only when prompts are on for
+ * this computer, the device was allowed at the computer by name, and the prompt carries a fresh signature
+ * from the device's second key, which its Secure Enclave uses only after Face ID. Then it goes to the process
+ * running the session, which hands it to the agent as plain text and says so in the terminal.
+ *
+ * Every prompt that reaches a session, and every one refused here, is written to `audit.jsonl`.
+ */
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { sha256Hex, verify } from "./crypto";
+import {
+	PROMPT_MAX,
+	type PromptDelivery,
+	type PromptingStatus,
+	type PromptReceipt,
+	type PromptRejectReason,
+	type PromptSubmission,
+	promptKeySigningString,
+	promptSigningString,
+	type StopSubmission,
+	stopSigningString,
+} from "./protocol";
+import type { HostState, PairedDevice } from "./state";
+
+/** A prompt or stop signed further than this from the computer's clock is refused. */
+export const PROMPT_FRESH_MS = 5 * 60 * 1000;
+/** How long a prompt's idempotency key is remembered, so a retry never sends it twice. */
+export const PROMPT_KEY_TTL_MS = 24 * 60 * 60 * 1000;
+/** Per device, so a stolen key can't flood a session. */
+export const PROMPTS_PER_MINUTE = 10;
+export const PROMPTS_PER_HOUR = 60;
+const REMEMBERED_MAX = 1000;
+const KEY = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** What a device may do here right now. */
+export function promptingStatus(state: HostState, device: PairedDevice): PromptingStatus {
+	return { on: state.promptsOn(), allowed: device.prompts?.allowed === true, keyRegistered: typeof device.prompts?.key === "string" };
+}
+
+/** A prompt key the device proved it holds, or undefined. */
+export async function checkPromptKey(hostId: string, deviceId: string, body: unknown): Promise<string | undefined> {
+	if (!body || typeof body !== "object") return undefined;
+	const { publicKey, proof } = body as { publicKey?: unknown; proof?: unknown };
+	if (typeof publicKey !== "string" || typeof proof !== "string") return undefined;
+	return (await verify(publicKey, promptKeySigningString(hostId, deviceId, publicKey), proof)) ? publicKey : undefined;
+}
+
+function isDelivery(value: unknown): value is PromptDelivery {
+	return value === "followUp" || value === "steer";
+}
+
+/** The submission's fields have the right types (what they say is checked later). */
+export function parsePrompt(value: unknown): PromptSubmission | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const s = value as Record<string, unknown>;
+	if (
+		typeof s.sessionId !== "string" ||
+		s.sessionId.length === 0 ||
+		s.sessionId.length > 200 ||
+		typeof s.text !== "string" ||
+		!isDelivery(s.deliverAs) ||
+		typeof s.idempotencyKey !== "string" ||
+		!KEY.test(s.idempotencyKey) ||
+		typeof s.deviceId !== "string" ||
+		typeof s.issuedAt !== "number" ||
+		!Number.isFinite(s.issuedAt) ||
+		typeof s.signature !== "string"
+	) {
+		return undefined;
+	}
+	return {
+		sessionId: s.sessionId,
+		text: s.text,
+		deliverAs: s.deliverAs,
+		idempotencyKey: s.idempotencyKey,
+		deviceId: s.deviceId,
+		issuedAt: s.issuedAt,
+		signature: s.signature,
+	};
+}
+
+export function parseStop(value: unknown): StopSubmission | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const s = value as Record<string, unknown>;
+	if (
+		typeof s.sessionId !== "string" ||
+		s.sessionId.length === 0 ||
+		s.sessionId.length > 200 ||
+		typeof s.idempotencyKey !== "string" ||
+		!KEY.test(s.idempotencyKey) ||
+		typeof s.deviceId !== "string" ||
+		typeof s.issuedAt !== "number" ||
+		!Number.isFinite(s.issuedAt) ||
+		typeof s.signature !== "string"
+	) {
+		return undefined;
+	}
+	return { sessionId: s.sessionId, idempotencyKey: s.idempotencyKey, deviceId: s.deviceId, issuedAt: s.issuedAt, signature: s.signature };
+}
+
+export type GateResult<T> = { ok: T } | { reason: PromptRejectReason; retryAfterSeconds?: number } | { replay: PromptReceipt };
+
+/**
+ * The leader's checks, in the order a person would want to hear about them: prompts off, this device not
+ * allowed, a bad or stale signature, then the text itself, then the rate. Receipts of prompts that reached a
+ * session are kept a day, so a retry gets the same receipt and the agent never hears the prompt twice.
+ */
+export class PromptGate {
+	private readonly receipts = new Map<string, { receipt: PromptReceipt; at: number }>();
+	private readonly sent = new Map<string, number[]>();
+
+	constructor(
+		private readonly state: HostState,
+		private readonly now: () => number = Date.now,
+	) {}
+
+	async checkPrompt(submission: PromptSubmission, device: PairedDevice): Promise<GateResult<PromptSubmission>> {
+		const grant = await this.checkGrant(device, submission.deviceId, promptSigningString(submission, sha256Hex(submission.text)), submission.signature);
+		if (grant) return grant;
+		const replay = this.replay(device.deviceId, submission.idempotencyKey);
+		if (replay) return { replay };
+		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
+		if (submission.text.trim().length === 0) return { reason: "empty" };
+		if (submission.text.length > PROMPT_MAX) return { reason: "too_long" };
+		const wait = this.retryAfter(device.deviceId);
+		if (wait > 0) return { reason: "rate_limited", retryAfterSeconds: wait };
+		return { ok: submission };
+	}
+
+	async checkStop(submission: StopSubmission, device: PairedDevice): Promise<GateResult<StopSubmission>> {
+		const grant = await this.checkGrant(device, submission.deviceId, stopSigningString(submission), submission.signature);
+		if (grant) return grant;
+		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
+		return { ok: submission };
+	}
+
+	/** Count a prompt against the device's rate, once it is on its way to a session. */
+	spend(deviceId: string): void {
+		const times = this.recent(deviceId);
+		times.push(this.now());
+		this.sent.set(deviceId, times);
+	}
+
+	/** Keep a receipt for retries: only for prompts that reached a session. */
+	remember(deviceId: string, receipt: PromptReceipt): void {
+		if (receipt.status === "rejected" && receipt.reason !== "dropped") return;
+		const now = this.now();
+		const id = `${deviceId}\n${receipt.idempotencyKey}`;
+		this.receipts.delete(id);
+		this.receipts.set(id, { receipt, at: now });
+		for (const [key, entry] of this.receipts) {
+			if (this.receipts.size <= REMEMBERED_MAX && now - entry.at <= PROMPT_KEY_TTL_MS) break;
+			this.receipts.delete(key);
+		}
+	}
+
+	private replay(deviceId: string, idempotencyKey: string): PromptReceipt | undefined {
+		const entry = this.receipts.get(`${deviceId}\n${idempotencyKey}`);
+		return entry && this.now() - entry.at <= PROMPT_KEY_TTL_MS ? entry.receipt : undefined;
+	}
+
+	private async checkGrant(device: PairedDevice, claimed: string, message: string, signature: string): Promise<GateResult<never> | undefined> {
+		if (!this.state.promptsOn()) return { reason: "prompts_off" };
+		const key = device.prompts?.key;
+		if (device.prompts?.allowed !== true || !key) return { reason: "device_not_allowed" };
+		// The body names the device too; it must be the one that signed the request.
+		if (claimed !== device.deviceId || !(await verify(key, message, signature))) return { reason: "bad_signature" };
+		return undefined;
+	}
+
+	private recent(deviceId: string): number[] {
+		const now = this.now();
+		return (this.sent.get(deviceId) ?? []).filter(at => now - at < 60 * 60 * 1000);
+	}
+
+	/** Seconds until the device may prompt again, 0 when it may now. */
+	private retryAfter(deviceId: string): number {
+		const now = this.now();
+		const hour = this.recent(deviceId);
+		const minute = hour.filter(at => now - at < 60 * 1000);
+		let until = 0;
+		if (minute.length >= PROMPTS_PER_MINUTE) until = Math.max(until, minute[minute.length - PROMPTS_PER_MINUTE]! + 60 * 1000);
+		if (hour.length >= PROMPTS_PER_HOUR) until = Math.max(until, hour[hour.length - PROMPTS_PER_HOUR]! + 60 * 60 * 1000);
+		return until > now ? Math.ceil((until - now) / 1000) : 0;
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// The audit file
+
+export interface AuditEntry {
+	at: string;
+	kind: "prompt" | "stop";
+	deviceId: string;
+	device: string;
+	sessionId: string;
+	/** The session's project folder, when the session was found. */
+	project?: string;
+	deliverAs?: PromptDelivery;
+	/** `started`, `queued`, `stopped`, `idle`, or why it was refused. */
+	outcome: string;
+	/** The prompt's text, for prompts that reached a session. */
+	text?: string;
+	chars?: number;
+}
+
+const AUDIT_FILE = "audit.jsonl";
+/** Past this size the oldest half goes. */
+const AUDIT_MAX_BYTES = 1024 * 1024;
+
+/** Add a line to `audit.jsonl`. Best effort: a full disk never stops a prompt. */
+export function appendAudit(home: string, entry: AuditEntry): void {
+	const file = path.join(home, AUDIT_FILE);
+	try {
+		// Prompts are the user's own words: for this user only.
+		fs.appendFileSync(file, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+		if (fs.statSync(file).size > AUDIT_MAX_BYTES) {
+			const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+			const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+			fs.writeFileSync(temp, `${lines.slice(Math.floor(lines.length / 2)).join("\n")}\n`, { mode: 0o600 });
+			fs.renameSync(temp, file);
+		}
+	} catch {}
+}
+
+/** The newest `count` entries, newest first. */
+export function readAudit(home: string, count: number): AuditEntry[] {
+	let text: string;
+	try {
+		text = fs.readFileSync(path.join(home, AUDIT_FILE), "utf8");
+	} catch {
+		return [];
+	}
+	const entries: AuditEntry[] = [];
+	const lines = text.split("\n").filter(Boolean);
+	for (let index = lines.length - 1; index >= 0 && entries.length < count; index--) {
+		try {
+			entries.push(JSON.parse(lines[index]!) as AuditEntry);
+		} catch {}
+	}
+	return entries;
+}
+
+/**
+ * A prompt on one terminal line, short enough to read at a glance. Control characters go, so a prompt can't
+ * move the cursor or recolour the terminal it is shown in.
+ */
+export function promptPreview(text: string, max = 80): string {
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: removing them is the point.
+	const flat = text.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim();
+	return flat.length <= max ? flat : `${flat.slice(0, max - 1).trimEnd()}…`;
+}

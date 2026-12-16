@@ -6,7 +6,7 @@
  * Nothing here sends tool output anywhere: turns and digests carry prompts, the agent's own replies and
  * the names of tools and files, never what a tool returned.
  */
-import type { WireTurn } from "./protocol";
+import type { TurnFrom, WireTurn } from "./protocol";
 
 /** The part of a session entry this file reads; both harnesses' entries fit it. */
 export interface TranscriptEntry {
@@ -120,13 +120,13 @@ function cut(text: string, max: number): { text: string; truncated: boolean } {
 }
 
 /** A turn as a device sees it: trimmed, with tool work folded into counts. */
-export function wireTurn(turn: Turn): WireTurn {
+export function wireTurn(turn: Turn, from: TurnFrom = { kind: "local" }): WireTurn {
 	const prompt = cut(turn.prompt, PROMPT_SHOWN);
 	const reply = cut(turn.reply, REPLY_SHOWN);
 	return {
 		turnId: turn.id,
 		prompt: prompt.text,
-		from: { kind: "local" },
+		from,
 		reply: reply.text,
 		tools: turn.tools.length,
 		files: turn.files.length,
@@ -137,14 +137,14 @@ export function wireTurn(turn: Turn): WireTurn {
 }
 
 /** Ten turns, newest first, older than `before` when given. */
-export function turnsPage(turns: readonly Turn[], before?: string): { turns: WireTurn[]; more: boolean } {
+export function turnsPage(turns: readonly Turn[], before?: string, fromOf?: (turn: Turn) => TurnFrom): { turns: WireTurn[]; more: boolean } {
 	let end = turns.length;
 	if (before) {
 		const index = turns.findIndex(turn => turn.id === before);
 		end = index >= 0 ? index : 0;
 	}
 	const start = Math.max(0, end - TURNS_PAGE);
-	return { turns: turns.slice(start, end).reverse().map(wireTurn), more: start > 0 };
+	return { turns: turns.slice(start, end).reverse().map(turn => wireTurn(turn, fromOf?.(turn))), more: start > 0 };
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -77,9 +77,12 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
 | `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
+| `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
+| `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
+| `/pager log` | The last prompts that came from your devices, and any that were refused. |
 | `/pager help` | Lists all of the above. |
 
-Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
+Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
 
 ```
 📟 Pied Pager on Studio Mac
@@ -101,6 +104,16 @@ One window serves devices for every OMP and Pi window on the computer, and anoth
 ### Sessions on your phone
 
 Your devices also list every OMP and Pi window's session, with what it's doing ("running tests, 2 min") and a two-sentence summary of where it stands. When a run settles, a small model writes the summary from a short digest: the prompts, the agent's last reply and the names of tools and files, never tool output. On OMP that's your `tiny` role (or `smol`); on Pi, the cheapest model you're signed in to for that session's provider. Set `"summaryModel": "provider/id"` in `config.json` to pick one, or `/pager summaries off` to make no calls at all (rows then show the first sentence of the agent's last reply). A summary costs a fraction of a cent, and there are at most 200 a day.
+
+### Prompts from your iPhone
+
+You can also talk to a running session from the iPhone: open it, tap the mic, say what's next, and send. A prompt from your phone can do whatever one typed here can, including running commands, so it takes more than pairing:
+
+- `/pager allow <name>` at the computer, once per iPhone. Pairing again, or a new prompt key on the phone, needs it again.
+- Face ID on the phone. Each prompt carries a second signature from a key the iPhone's Secure Enclave uses only after Face ID; one look covers a few minutes of prompts to that computer.
+- A direct route. Prompts go straight to this computer over Tailscale or your network, never through Pied Pager's relay.
+
+Every prompt shows up in the session's terminal (`📟 Prompt from iPhone: …`) and in `/pager log`, and lands in `audit.jsonl` in Pied Pager's folder. It arrives as plain words: a leading `/` or `!` is never run as a command. At most 10 a minute and 60 an hour per device. `/pager prompts off` stops all of them at once.
 
 Sessions that end stay listed, greyed out, for 30 days, in `sessions/` under Pied Pager's folder.
 
