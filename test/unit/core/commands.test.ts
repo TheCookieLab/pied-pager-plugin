@@ -11,8 +11,11 @@ afterEach(() => {
 	for (const fn of cleanup.splice(0)) fn();
 });
 
-function fakeUi() {
+function fakeUi(idle = true) {
 	const notes: { text: string; level: string }[] = [];
+	const inputs = new Set<(data: string) => { consume?: boolean } | undefined>();
+	/** Type `data` into the terminal; true when a listener consumed it. */
+	const press = (data: string) => [...inputs].some(handler => handler(data)?.consume === true);
 	const widgets = new Map<string, readonly string[]>();
 	type Factory = () => { render(width: number): readonly string[] };
 	const ctx = {
@@ -24,9 +27,14 @@ function fakeUi() {
 				expect(typeof content).toBe("function");
 				widgets.set(key, content().render(80));
 			},
+			onTerminalInput: (handler: (data: string) => { consume?: boolean } | undefined) => {
+				inputs.add(handler);
+				return () => inputs.delete(handler);
+			},
 		},
+		isIdle: () => idle,
 	};
-	return { ctx: { ui: ompPagerUI(ctx as never) }, notes, widgets };
+	return { ctx: { ui: ompPagerUI(ctx as never) }, notes, widgets, press, inputs };
 }
 
 /** A bridge that leads on loopback without serving anything: `/pager` only reads what it reports. */
@@ -97,6 +105,55 @@ describe("/pager", () => {
 		await Bun.sleep(5);
 		redeem(state, again, "watch-0001", "David's Watch");
 		await waitFor(() => ui.notes.find(note => note.text.includes("Pied Pager is paired with David's Watch")));
+	});
+
+	test("pair cancel puts the QR code away, and its code stops working", async () => {
+		const { state, commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("pair cancel", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("No pairing code is open");
+
+		await commands.run("pair", ui.ctx);
+		const lines = ui.widgets.get("pied-pager-pair")!;
+		expect(lines.find(line => line.startsWith("Not now?"))).toBe("Not now? Press Esc or run /pager pair cancel to put this away.");
+		const code = lines.find(line => line.startsWith("Or enter code"))!.split(" ")[3]!;
+		await commands.run("pair cancel", ui.ctx);
+		expect(ui.widgets.size).toBe(0);
+		expect(ui.inputs.size).toBe(0);
+		expect(ui.notes.pop()!.text).toContain("👋 Pairing put away, and that code no longer works.");
+		expect(state.consumePairingCode(code)).toBe(false);
+	});
+
+	test("Esc puts the QR code away, and still reaches a working agent", async () => {
+		const { state, commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("pair", ui.ctx);
+		const first = ui.widgets.get("pied-pager-pair")!.find(line => line.startsWith("Or enter code"))!.split(" ")[3]!;
+		expect(ui.press("a")).toBe(false);
+		// Esc's key release (kitty protocol) is not a press.
+		expect(ui.press("\x1b[27;1:3u")).toBe(false);
+		expect(ui.widgets.size).toBe(1);
+		expect(ui.press("\x1b")).toBe(true);
+		expect(ui.widgets.size).toBe(0);
+		expect(ui.notes.pop()!.text).toContain("👋 Pairing put away");
+		expect(state.consumePairingCode(first)).toBe(false);
+		// Once it's away, Esc is the editor's again.
+		expect(ui.press("\x1b")).toBe(false);
+
+		const busy = fakeUi(false);
+		await commands.run("pair", busy.ctx);
+		expect(busy.press("\x1b[27u")).toBe(false);
+		expect(busy.widgets.size).toBe(0);
+	});
+
+	test("a new pair replaces the last code", async () => {
+		const { state, commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("pair", ui.ctx);
+		const first = ui.widgets.get("pied-pager-pair")!.find(line => line.startsWith("Or enter code"))!.split(" ")[3]!;
+		await commands.run("pair", ui.ctx);
+		expect(ui.inputs.size).toBe(1);
+		expect(state.consumePairingCode(first)).toBe(false);
 	});
 
 	test("allow, disallow, prompts and log", async () => {
@@ -218,6 +275,7 @@ describe("/pager", () => {
 		expect(pagerCompletions("summaries of", devices)!.map(item => item.value)).toEqual(["summaries off"]);
 		expect(pagerCompletions("push ", devices)!.map(item => item.value)).toEqual(["push setup ", "push test"]);
 		expect(pagerCompletions("push t", devices)!.map(item => item.value)).toEqual(["push test"]);
+		expect(pagerCompletions("pair c", devices)!.map(item => item.value)).toEqual(["pair cancel"]);
 		expect(pagerCompletions("re", devices)!.map(item => item.label)).toEqual(["revoke <name>"]);
 		expect(pagerCompletions("x", devices)).toBeNull();
 		expect(pagerCompletions("revoke ", devices)!.map(item => item.value)).toEqual(["revoke David's iPhone", "revoke Watch"]);

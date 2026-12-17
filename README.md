@@ -73,7 +73,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 
 | Command | What it does |
 | - | - |
-| `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. |
+| `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. Not pairing after all? Press Esc or run `/pager pair cancel`: the QR code goes away and its code stops working. |
 | `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |

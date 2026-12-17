@@ -15,9 +15,10 @@ import { deviceLabel, type HostState, type PairedDevice } from "./state";
 import { type Timing, timing } from "./timing";
 
 const WIDGET = "pied-pager-pair";
+const PAIRING_CANCELLED = "👋 Pairing put away, and that code no longer works. Run /pager pair whenever you're ready for a fresh one.";
 
 const SUBCOMMANDS = [
-	{ name: "pair", usage: "pair", description: "Show a QR code to pair your iPhone (and its Watch)" },
+	{ name: "pair", usage: "pair [cancel]", description: "Show a QR code to pair your iPhone (and its Watch)" },
 	{ name: "devices", usage: "devices", description: "See what's paired" },
 	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
 	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
@@ -60,6 +61,16 @@ export interface PagerUI {
 	 * both harnesses cut plain line widgets at ten lines, which would cut the QR code.
 	 */
 	setPanel(key: string, lines: readonly string[] | undefined): void;
+	/**
+	 * Call `handler` when Esc is pressed, until the returned function is called. Optional: only a
+	 * terminal has keys. Adapters let Esc through while the agent works, so it still stops the agent.
+	 */
+	onEscape?(handler: () => void): () => void;
+}
+
+/** Whether raw terminal input is a press of Esc: plain, or in the kitty keyboard protocol (not its release). */
+export function isEscapePress(data: string): boolean {
+	return data === "\x1b" || /^\x1b\[27(;1(:1)?)?u$/.test(data);
 }
 
 export function pagerUsage(): string {
@@ -99,6 +110,11 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 			{ value: "summaries on", label: "summaries on", description: "A small model sums up each session when it settles" },
 			{ value: "summaries off", label: "summaries off", description: "No model calls: rows show the agent's own last words" },
 		].filter(item => item.label.slice(10).startsWith(prefix));
+	} else if (/^pair\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^pair\s+/, "");
+		items = [{ value: "pair cancel", label: "pair cancel", description: "Put the QR code away; its code stops working" }].filter(item =>
+			item.label.slice(5).startsWith(prefix),
+		);
 	} else if (/^push\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^push\s+/, "");
 		items = [
@@ -211,6 +227,7 @@ export class PagerCommands {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 		switch (sub.toLowerCase()) {
 			case "pair":
+				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPairing(ctx);
 				return this.pair(ctx);
 			case "devices":
 			case "list":
@@ -303,6 +320,7 @@ export class PagerCommands {
 			// The app's typed-code screen quotes this line; keep its shape.
 			`Or enter code ${code} at ${urls[0]}`,
 			`Waiting for your phone… The code works until ${formatTime(expiresAt)}. Your Apple Watch pairs through the phone.`,
+			`Not now? ${ctx.ui.onEscape ? "Press Esc or run" : "Run"} /pager pair cancel to put this away.`,
 		];
 		const note = status.role === "leader" ? status.note : undefined;
 		if (note) lines.push(`⚠️  ${note}`);
@@ -323,12 +341,30 @@ export class PagerCommands {
 			}
 		}, this.timing.pairPollMs);
 		timer.unref?.();
+		const stopEscape = ctx.ui.onEscape?.(() => {
+			stop();
+			ctx.ui.notify(PAIRING_CANCELLED, "info");
+		});
+		// Once the panel is gone, its code is no use to anyone: a paired or expired one is already spent,
+		// and a dismissed one shouldn't keep working where nobody sees it.
 		const stop = () => {
 			clearInterval(timer);
+			stopEscape?.();
 			ctx.ui.setPanel(WIDGET, undefined);
+			this.state.cancelPairingCode(code);
 			if (this.stopPairing === stop) this.stopPairing = undefined;
 		};
 		this.stopPairing = stop;
+	}
+
+	/** `/pager pair cancel`: put the QR code away and make its code stop working. */
+	private cancelPairing(ctx: { ui: PagerUI }): void {
+		if (!this.stopPairing) {
+			ctx.ui.notify("No pairing code is open, so there's nothing to put away. /pager pair shows one.", "info");
+			return;
+		}
+		this.stopPairing();
+		ctx.ui.notify(PAIRING_CANCELLED, "info");
 	}
 
 	private devices(ctx: { ui: PagerUI }): void {

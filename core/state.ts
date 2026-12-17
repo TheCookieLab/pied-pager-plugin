@@ -398,6 +398,16 @@ export class HostState {
 		return { code, expiresAt };
 	}
 
+	/** Make a pairing code stop working at once. A code that was used or ran out is already gone. */
+	cancelPairingCode(code: string, now = Date.now()): void {
+		const codeHash = sha256Hex(`${this.config.hostId}:${normalizeCode(code)}`);
+		withLock(this.home, () => {
+			const offers = this.liveOffers(now);
+			const remaining = offers.filter(offer => offer.codeHash !== codeHash);
+			if (remaining.length !== offers.length) writeJson(this.file("pairing.json"), { offers: remaining }, true);
+		});
+	}
+
 	private liveOffers(now: number): PairingOfferRecord[] {
 		const offers = readJson<{ offers?: PairingOfferRecord[] }>(this.file("pairing.json"))?.offers ?? [];
 		return offers.filter(offer => Date.parse(offer.expiresAt) > now && offer.attemptsLeft > 0);
