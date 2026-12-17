@@ -58,6 +58,13 @@ const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
 const STOP_KEPT_MS = 10 * 60 * 1000;
 /** How often the leader checks whether a connected device's grant to prompt changed (`/pager allow` in any window). */
 const GRANT_CHECK_MS = 2000;
+/** Binding a port another server here just let go of can take a moment: tries this many times, this far apart. */
+const REBIND_TRIES = 10;
+const REBIND_GAP_MS = 100;
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((item, index) => item === b[index]);
+}
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
 export const CAPABILITIES = ["sessions", "prompts"];
@@ -71,7 +78,8 @@ export function isTailscaleAddress(address: string): boolean {
 	return parts.length === 4 && parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127;
 }
 
-function ipv4Addresses(): string[] {
+/** This computer's own IPv4 addresses, loopback left out. */
+export function ipv4Addresses(): string[] {
 	return Object.values(os.networkInterfaces())
 		.flat()
 		.filter(entry => entry && entry.family === "IPv4" && !entry.internal)
@@ -95,7 +103,7 @@ function listenFailure(hostname: string, port: number, error: unknown): string {
 		return `Port ${port} on ${hostname} is already taken by another program. Close it, or pick another "port" in Pied Pager's config.json and restart your agent windows.`;
 	}
 	if (code === "EADDRNOTAVAIL") {
-		return `This computer has no address ${hostname} right now. Check "listen" in Pied Pager's config.json, or set it back to "auto".`;
+		return `This computer has no address ${hostname} right now. Pick another with /pager listen, or go back to the default with /pager listen auto.`;
 	}
 	return `Couldn't listen on ${hostname}:${port}: ${detail}`;
 }
@@ -109,11 +117,11 @@ export function listenPlan(config: Pick<HostConfig, "listen" | "port">, addresse
 			return {
 				hosts: ["127.0.0.1"],
 				urls: [url("127.0.0.1")],
-				note: "Tailscale isn't running, so only this computer can connect. Start Tailscale to reach your phone from anywhere, or set \"listen\": \"lan\" in Pied Pager's config.json to use your home network. Then restart your agent windows.",
+				note: "Tailscale isn't running, so only this computer can connect. Start Tailscale to reach your phone from anywhere (Pied Pager notices within seconds), or run /pager listen lan to use your home network.",
 			};
 		case "tailscale":
 			if (tailscale.length > 0) return { hosts: [tailscale[0]!], urls: [url(tailscale[0]!)] };
-			return { hosts: [], urls: [], note: "Tailscale isn't running, so devices can't connect. Start Tailscale, then restart your agent windows." };
+			return { hosts: [], urls: [], note: "Tailscale isn't running, so devices can't connect. Start Tailscale (Pied Pager notices within seconds), or run /pager listen lan to use your home network." };
 		case "lan": {
 			const ordered = [...tailscale, ...addresses.filter(address => !isTailscaleAddress(address))];
 			return { hosts: ["0.0.0.0"], urls: ordered.map(url) };
@@ -160,6 +168,8 @@ type AgentMessage =
 	| { type: "auth"; proof: string }
 	/** The leader's answer to a good hello: where devices reach it. Leaders before HTTPS never send it. */
 	| { type: "welcome"; urls: string[] }
+	/** Where devices reach the leader changed (`/pager listen`, or the network). Followers before it ignore it. */
+	| { type: "urls"; urls: string[] }
 	| { type: "update"; request: PendingRequest }
 	| { type: "route"; requestId: string }
 	| { type: "receipt"; id: number; receipt: Receipt }
@@ -256,7 +266,19 @@ export class Hub {
 	private readonly gate: PromptGate;
 	/** Stops by device and idempotency key, with the answer each got. */
 	private readonly stops = new Map<string, { at: number; receipt: Promise<StopReceipt | undefined> }>();
-	readonly plan: ListenPlan;
+	private currentPlan: ListenPlan;
+	/** The `listen` setting {@link currentPlan} follows. */
+	private listenSetting: string;
+	/** Rebinds run one at a time, in order. */
+	private relistening: Promise<void> = Promise.resolve();
+	private listenChecker?: ReturnType<typeof setInterval>;
+	private tls?: { cert: string; key: string };
+	/** Followers that proved the token, to hear where devices reach this computer. */
+	private readonly agents = new Set<AgentPeer<AgentSocketData>>();
+	private stopped = false;
+	/** A device server that couldn't open (the port busy, the address gone) is tried again this often. */
+	private listenRetryMs = 10_000;
+	private lastBindAt = 0;
 	readonly push: PushNotifier;
 	deviceError?: string;
 
@@ -266,7 +288,9 @@ export class Hub {
 		pushSender: SenderFactory | undefined,
 		timing: Timing,
 	) {
-		this.plan = listenPlan(state.config);
+		// Read afresh: `/pager listen` in another window may have changed it since this one started.
+		this.listenSetting = state.listenSetting();
+		this.currentPlan = listenPlan({ listen: this.listenSetting, port: state.config.port });
 		this.push = new PushNotifier(state, pushSender, Date.now, timing.badgeDebounceMs);
 		this.sessionStore = new SessionStore(state.home);
 		this.gate = new PromptGate(state);
@@ -289,24 +313,7 @@ export class Hub {
 			if (error instanceof MissingDependencyError) throw error;
 			return undefined;
 		}
-		const tls = hub.plan.hosts.length > 0 ? hostCertificate(state.hostKey) : undefined;
-		for (const hostname of hub.plan.hosts) {
-			try {
-				hub.deviceServers.push(
-					await serveHttp({
-						hostname,
-						port: state.config.port,
-						tls,
-						idleTimeoutSeconds: 30,
-						maxBodyBytes: MAX_BODY,
-						fetch: (req, keepOpen) => hub.handle(req, keepOpen),
-					}),
-				);
-			} catch (error) {
-				hub.deviceError = listenFailure(hostname, state.config.port, error);
-			}
-		}
-		if (hub.plan.hosts.length > 0 && hub.deviceServers.length === 0 && !hub.deviceError) hub.deviceError = "Devices can't connect: Pied Pager isn't listening for them. Restart this window to try again.";
+		await hub.bindDevices(1);
 		hub.pinger = setInterval(() => hub.ping(), PING_MS);
 		hub.pinger.unref?.();
 		hub.pruner = setInterval(() => hub.pruneSessions(), PRUNE_MS);
@@ -315,15 +322,101 @@ export class Hub {
 		hub.orphanTimer.unref?.();
 		hub.grantChecker = setInterval(() => hub.checkGrants(), GRANT_CHECK_MS);
 		hub.grantChecker.unref?.();
+		hub.listenChecker = setInterval(() => void hub.checkListen(), timing.listenCheckMs);
+		hub.listenRetryMs = timing.listenCheckMs * 5;
+		hub.listenChecker.unref?.();
 		return hub;
+	}
+
+	/** Where devices can reach this computer, as last worked out. */
+	get plan(): ListenPlan {
+		return this.currentPlan;
+	}
+
+	/**
+	 * Open the device servers for the current plan, closing any open ones first. Devices that were connected
+	 * reconnect on their own, at the address they paired with.
+	 */
+	private async bindDevices(tries: number): Promise<void> {
+		this.lastBindAt = Date.now();
+		for (const client of this.clients) client.close();
+		this.clients.clear();
+		for (const server of this.deviceServers) server.stop();
+		this.deviceServers = [];
+		this.deviceError = undefined;
+		const { hosts } = this.currentPlan;
+		if (hosts.length > 0) this.tls ??= hostCertificate(this.state.hostKey);
+		const port = this.state.config.port;
+		for (const hostname of hosts) {
+			for (let attempt = 1; ; attempt++) {
+				try {
+					this.deviceServers.push(
+						await serveHttp({
+							hostname,
+							port,
+							tls: this.tls,
+							idleTimeoutSeconds: 30,
+							maxBodyBytes: MAX_BODY,
+							fetch: (req, keepOpen) => this.handle(req, keepOpen),
+						}),
+					);
+					break;
+				} catch (error) {
+					const inUse = (error as NodeJS.ErrnoException | undefined)?.code === "EADDRINUSE" || /in use/i.test(String(error));
+					if (inUse && attempt < tries) {
+						await new Promise(resolve => setTimeout(resolve, REBIND_GAP_MS));
+						continue;
+					}
+					this.deviceError = listenFailure(hostname, port, error);
+					break;
+				}
+			}
+		}
+		if (this.stopped) {
+			for (const server of this.deviceServers) server.stop();
+			this.deviceServers = [];
+			return;
+		}
+		if (hosts.length > 0 && this.deviceServers.length === 0 && !this.deviceError) this.deviceError = "Devices can't connect: Pied Pager isn't listening for them. Restart this window to try again.";
+	}
+
+	/**
+	 * Follow the `listen` setting, which `/pager listen` may change from any window, and the network itself
+	 * (Tailscale coming up, a new Wi-Fi address). Servers are reopened when the addresses to bind changed,
+	 * and when they aren't all open: at once with `retry`, otherwise every so often. Followers hear new URLs.
+	 */
+	checkListen(retry = false): Promise<void> {
+		this.relistening = this.relistening.then(() => this.followListen(retry)).catch(() => {});
+		return this.relistening;
+	}
+
+	private async followListen(retry: boolean): Promise<void> {
+		if (this.stopped) return;
+		const listen = this.state.listenSetting();
+		const plan = listenPlan({ listen, port: this.state.config.port });
+		const before = this.currentPlan;
+		const missing = this.deviceServers.length < plan.hosts.length && (retry || Date.now() - this.lastBindAt >= this.listenRetryMs);
+		const rebind = !sameList(plan.hosts, before.hosts) || missing;
+		const changed = listen !== this.listenSetting || !sameList(plan.urls, before.urls) || plan.note !== before.note;
+		if (!rebind && !changed) return;
+		this.listenSetting = listen;
+		this.state.config.listen = listen;
+		this.currentPlan = plan;
+		const urls = this.urls;
+		if (rebind) await this.bindDevices(REBIND_TRIES);
+		if (this.stopped || (!changed && sameList(urls, this.urls))) return;
+		const message = JSON.stringify({ type: "urls", urls: this.urls } satisfies AgentMessage);
+		for (const agent of this.agents) agent.send(message);
 	}
 
 	/** Base URLs devices can use right now. */
 	get urls(): string[] {
-		return this.deviceServers.length > 0 ? this.plan.urls : [];
+		return this.deviceServers.length > 0 ? this.currentPlan.urls : [];
 	}
 
 	stop(): void {
+		this.stopped = true;
+		clearInterval(this.listenChecker);
 		clearInterval(this.pinger);
 		clearInterval(this.pruner);
 		clearTimeout(this.orphanTimer);
@@ -473,6 +566,7 @@ export class Hub {
 			socket.data.authed = true;
 			socket.data.challenge = undefined;
 			socket.data.owner = new RemoteOwner(socket);
+			this.agents.add(socket);
 			socket.send(JSON.stringify({ type: "welcome", urls: this.urls } satisfies AgentMessage));
 			return;
 		}
@@ -486,6 +580,7 @@ export class Hub {
 	}
 
 	private onAgentClose(socket: AgentPeer<AgentSocketData>): void {
+		this.agents.delete(socket);
 		const owner = socket.data.owner;
 		if (!owner) return;
 		owner.dropAll();
@@ -877,6 +972,8 @@ export class Bridge {
 	private connecting?: Promise<void>;
 	/** Why this process can neither lead nor follow until the user fixes something (a missing install). */
 	private startError?: string;
+	/** `/pager listen` calls waiting for the leader's new URLs. */
+	private readonly urlWaiters = new Set<() => void>();
 
 	constructor(
 		private readonly state: HostState,
@@ -961,6 +1058,26 @@ export class Bridge {
 		if (status.role === "follower" && !this.leaderUrls) return "unknown";
 		if (status.urls.length === 0 || (status.role === "leader" && status.note)) return "unreachable";
 		return "reachable";
+	}
+
+	/**
+	 * Save where devices should reach this computer, for every window here, and settle once the window that
+	 * serves devices follows: at once when it is this one, otherwise when the leader announces its new URLs.
+	 */
+	async listen(setting: string): Promise<void> {
+		this.state.updateConfig({ listen: setting });
+		if (this.hub) return this.hub.checkListen(true);
+		if (!this.leader) return;
+		await new Promise<void>(resolve => {
+			const done = () => {
+				clearTimeout(timer);
+				this.urlWaiters.delete(done);
+				resolve();
+			};
+			// A leader older than `urls` never says; the follower then reports what it last heard.
+			const timer = setTimeout(done, this.timing.listenCheckMs * 2 + 500);
+			this.urlWaiters.add(done);
+		});
 	}
 
 	/** Base URLs a device can use, from whichever process leads. */
@@ -1077,6 +1194,11 @@ export class Bridge {
 					return;
 				}
 				if (!welcomed) return;
+				if (message?.type === "urls" && Array.isArray(message.urls)) {
+					this.leaderUrls = message.urls.filter(url => typeof url === "string");
+					for (const done of [...this.urlWaiters]) done();
+					return;
+				}
 				if (message?.type === "turns" && typeof message.sessionId === "string") {
 					const page = this.tracker?.turns(message.sessionId, typeof message.before === "string" ? message.before : undefined) ?? null;
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turns_page", id: message.id, page } satisfies AgentMessage));

@@ -21,7 +21,7 @@ export interface HostConfig {
 	/**
 	 * Where devices can reach this computer. `auto` (default) listens on the Tailscale address when
 	 * there is one and on loopback only otherwise; `lan` listens on every interface; an IP address
-	 * listens on that address.
+	 * listens on that address. `/pager listen` sets it, and the window serving devices follows within seconds.
 	 */
 	listen: ListenMode | string;
 	/**
@@ -254,8 +254,13 @@ export class HostState {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.prompts ?? this.config.prompts;
 	}
 
+	/** Where devices should reach this computer right now, re-read like {@link summariesOn}: `/pager listen` may run in any window. */
+	listenSetting(): string {
+		return readJson<Partial<HostConfig>>(this.file("config.json"))?.listen ?? this.config.listen;
+	}
+
 	/** Change config settings for every window on this computer. */
-	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts">>): void {
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen">>): void {
 		withLock(this.home, () => {
 			const file = this.file("config.json");
 			const stored = readJson<Partial<HostConfig>>(file) ?? {};

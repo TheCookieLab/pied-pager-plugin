@@ -43,6 +43,7 @@ function fakeBridge(released: string[][] = []): PagerBridge {
 		start: async () => {},
 		urls: () => ["https://127.0.0.1:47474"],
 		status: () => ({ role: "leader", urls: ["https://127.0.0.1:47474"] }),
+		listen: async () => {},
 		keyFingerprint: "ab12 cd34",
 		keyHash: "ab".repeat(32),
 		pushError: undefined,
@@ -267,7 +268,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "help"]);
 		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
 		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
 		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
@@ -282,6 +283,80 @@ describe("/pager", () => {
 		expect(pagerCompletions("unpair wa", devices)!.map(item => item.value)).toEqual(["unpair Watch"]);
 		expect(pagerCompletions("revoke ", [])).toBeNull();
 		expect(pagerCompletions("pair now", devices)).toBeNull();
+		const addresses = ["192.168.1.5", "100.70.0.1"];
+		expect(pagerCompletions("listen ", devices, addresses)!.map(item => item.value)).toEqual([
+			"listen auto",
+			"listen tailscale",
+			"listen lan",
+			"listen loopback",
+			"listen 192.168.1.5",
+			"listen 100.70.0.1",
+		]);
+		expect(pagerCompletions("listen l", devices, addresses)!.map(item => item.value)).toEqual(["listen lan", "listen loopback"]);
+		expect(pagerCompletions("listen 100", devices, addresses)!.map(item => item.description)).toEqual(["This Tailscale address only"]);
+	});
+
+	test("listen shows the choices, saves a new one, and refuses what this computer can't do", async () => {
+		const state = await testState();
+		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
+		// A bridge that follows the setting the way the serving window does.
+		let urls = ["https://127.0.0.1:47474"];
+		const set: string[] = [];
+		const bridge: PagerBridge = {
+			...fakeBridge(),
+			urls: () => urls,
+			status: () => ({ role: "leader", urls }),
+			listen: async setting => {
+				state.updateConfig({ listen: setting });
+				set.push(setting);
+				urls = setting === "lan" ? ["https://100.70.0.1:47474", "https://192.168.1.5:47474"] : ["https://192.168.1.5:47474"];
+			},
+		};
+		const commands = new PagerCommands(state, book, bridge, FAST_TIMING);
+		commands.addresses = () => ["192.168.1.5", "100.70.0.1"];
+		cleanup.push(() => commands.dispose());
+		const ui = fakeUi();
+
+		await commands.run("listen", ui.ctx);
+		const shown = ui.notes.pop()!.text;
+		expect(shown).toStartWith("📡 Listening: loopback · reachable at https://127.0.0.1:47474");
+		expect(shown).toMatch(/ {2}loopback ✓ +This computer only/);
+		expect(shown).toMatch(/ {2}lan +Every network here/);
+		expect(shown).toMatch(/ {2}100\.70\.0\.1 +This Tailscale address only/);
+		expect(shown).toContain("no restart needed");
+
+		await commands.run("listen LAN", ui.ctx);
+		const changed = ui.notes.pop()!;
+		expect(changed.level).toBe("info");
+		expect(changed.text).toStartWith("📡 Now listening on lan: every network here");
+		expect(changed.text).toContain("at https://100.70.0.1:47474, https://192.168.1.5:47474.");
+		expect(set).toEqual(["lan"]);
+		expect(state.listenSetting()).toBe("lan");
+
+		await commands.run("listen lan", ui.ctx);
+		expect(ui.notes.pop()!.text).toStartWith("📡 Already listening on lan");
+		expect(set).toEqual(["lan"]);
+
+		// Moving away from an address a paired device knows says how to recover.
+		state.addDevice({ deviceId: "d-1", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		await commands.run("listen 192.168.1.5", ui.ctx);
+		const narrowed = ui.notes.pop()!.text;
+		expect(narrowed).toStartWith("📡 Now listening on 192.168.1.5: this address only.");
+		expect(narrowed).toContain("Devices paired at https://100.70.0.1:47474 can't use it now. If one can't connect, run /pager pair");
+
+		await commands.run("listen 10.9.9.9", ui.ctx);
+		const stranger = ui.notes.pop()!;
+		expect(stranger.level).toBe("warning");
+		expect(stranger.text).toContain("This computer has no address 10.9.9.9. Its addresses: 192.168.1.5 and 100.70.0.1. Nothing changed.");
+		await commands.run("listen wifi", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain('/pager listen takes auto, tailscale, lan, loopback, or one of this computer\'s addresses, not "wifi"');
+		expect(set).toEqual(["lan", "192.168.1.5"]);
+		expect(state.listenSetting()).toBe("192.168.1.5");
+
+		// The same setting again retries a device port that couldn't open.
+		urls = [];
+		await commands.run("listen 192.168.1.5", ui.ctx);
+		expect(set).toEqual(["lan", "192.168.1.5", "192.168.1.5"]);
 	});
 });
 
@@ -300,7 +375,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(11);
+		expect(rows.length).toBe(12);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});

@@ -9,12 +9,15 @@ export interface Timing {
 	welcomeWaitMs: number;
 	/** Quiet time after the last closed question before the badge is settled, so a burst sends one push. */
 	badgeDebounceMs: number;
+	/** How often the window serving devices checks the `listen` setting and this computer's addresses. */
+	listenCheckMs: number;
 }
 
 export const DEFAULT_TIMING: Timing = {
 	pairPollMs: 250,
 	welcomeWaitMs: 1000,
 	badgeDebounceMs: 750,
+	listenCheckMs: 2000,
 };
 
 export function timing(overrides: Partial<Timing> = {}): Timing {

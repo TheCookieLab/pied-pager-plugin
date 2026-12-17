@@ -7,7 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDependency } from "./deps";
-import type { Bridge } from "./hub";
+import { type Bridge, ipv4Addresses, isTailscaleAddress } from "./hub";
 import { promptPreview, readAudit } from "./prompts";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RequestBook } from "./requests";
@@ -22,6 +22,7 @@ const SUBCOMMANDS = [
 	{ name: "devices", usage: "devices", description: "See what's paired" },
 	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
 	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
+	{ name: "listen", usage: "listen [where]", description: "Choose the network your devices reach this computer on" },
 	{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
 	{ name: "summaries", usage: "summaries [on|off]", description: "The two-line session summaries your devices show" },
 	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
@@ -85,8 +86,20 @@ export function pagerUsage(): string {
 
 export const PAGER_USAGE = pagerUsage();
 
+/** The settings `/pager listen` takes besides one of this computer's addresses, with what each does. */
+export const LISTEN_MODES = [
+	{ mode: "auto", meaning: "Tailscale when it runs, otherwise this computer only (the default)" },
+	{ mode: "tailscale", meaning: "Tailscale only: your phone reaches this computer from anywhere" },
+	{ mode: "lan", meaning: "Every network here: your home Wi-Fi, and Tailscale too" },
+	{ mode: "loopback", meaning: "This computer only, for the Simulator" },
+] as const;
+
+function addressMeaning(address: string): string {
+	return isTailscaleAddress(address) ? "This Tailscale address only" : "This address only";
+}
+
 /** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
-export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[]): AutocompleteItem[] | null {
+export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[], addresses: readonly string[] = ipv4Addresses()): AutocompleteItem[] | null {
 	const text = argumentPrefix.trimStart().toLowerCase();
 	const revoke = /^(revoke|unpair|allow|disallow)\s+(.*)$/.exec(text);
 	let items: AutocompleteItem[];
@@ -110,6 +123,12 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 			{ value: "summaries on", label: "summaries on", description: "A small model sums up each session when it settles" },
 			{ value: "summaries off", label: "summaries off", description: "No model calls: rows show the agent's own last words" },
 		].filter(item => item.label.slice(10).startsWith(prefix));
+	} else if (/^listen\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^listen\s+/, "");
+		items = [
+			...LISTEN_MODES.map(({ mode, meaning }) => ({ value: `listen ${mode}`, label: `listen ${mode}`, description: meaning })),
+			...addresses.map(address => ({ value: `listen ${address}`, label: `listen ${address}`, description: addressMeaning(address) })),
+		].filter(item => item.label.slice(7).startsWith(prefix));
 	} else if (/^pair\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^pair\s+/, "");
 		items = [{ value: "pair cancel", label: "pair cancel", description: "Put the QR code away; its code stops working" }].filter(item =>
@@ -126,7 +145,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts"].includes(sub.name) ? `${sub.name} ` : sub.name,
+			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "listen"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -207,7 +226,7 @@ export function snagMessage(error: unknown): string {
 }
 
 /** The part of the {@link Bridge} `/pager` uses, so its copy can be tested without serving anything. */
-export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "keyFingerprint" | "keyHash" | "pushError" | "testPush" | "releaseBadges">;
+export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "listen" | "keyFingerprint" | "keyHash" | "pushError" | "testPush" | "releaseBadges">;
 
 export class PagerCommands {
 	private stopPairing?: () => void;
@@ -223,6 +242,9 @@ export class PagerCommands {
 		this.timing = timing(overrides);
 	}
 
+	/** This computer's own addresses; tests stand in for them. */
+	addresses: () => string[] = ipv4Addresses;
+
 	async run(args: string, ctx: { ui: PagerUI }): Promise<void> {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 		switch (sub.toLowerCase()) {
@@ -237,6 +259,8 @@ export class PagerCommands {
 				return this.revoke(rest.join(" "), ctx);
 			case "status":
 				return this.status(ctx);
+			case "listen":
+				return this.listen(rest[0], ctx);
 			case "push":
 				return this.push(rest, ctx);
 			case "summaries":
@@ -440,6 +464,73 @@ export class PagerCommands {
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
 		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
 		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
+	}
+
+	/** Where devices reach this computer right now, and what's in the way, from whichever window serves them. */
+	private reach(): { urls: string[]; warnings: string[] } {
+		const status = this.bridge.status();
+		const warnings: string[] = [];
+		if (status.role === "leader") {
+			if (status.error) warnings.push(status.error);
+			if (status.note) warnings.push(status.note);
+		} else if (status.role === "follower") {
+			if (status.note) warnings.push(status.note);
+		} else {
+			warnings.push(status.error ?? "Lost touch with the agent window that serves devices. Retrying on its own.");
+		}
+		return { urls: status.role === "offline" ? [] : status.urls, warnings };
+	}
+
+	/** `/pager listen [setting]`: which network devices reach this computer on. */
+	private async listen(arg: string | undefined, ctx: { ui: PagerUI }): Promise<void> {
+		await this.bridge.start();
+		const current = this.state.listenSetting();
+		const addresses = this.addresses();
+		if (!arg) {
+			const { urls, warnings } = this.reach();
+			const rows: [string, string][] = [
+				...LISTEN_MODES.map(({ mode, meaning }) => [mode, meaning] as [string, string]),
+				...addresses.map(address => [address, addressMeaning(address)] as [string, string]),
+			];
+			ctx.ui.notify(
+				[
+					`📡 Listening: ${current} · ${urls.length > 0 ? `reachable at ${urls.join(", ")}` : "devices can't reach this computer right now"}`,
+					...warnings.map(warning => `⚠️  ${warning}`),
+					"",
+					...table(rows.map(([setting, meaning]) => [setting === current ? `${setting} ✓` : setting, meaning])),
+					"",
+					"Change it with /pager listen <setting>. Every agent window here follows, no restart needed.",
+				].join("\n"),
+				warnings.length > 0 ? "warning" : "info",
+			);
+			return;
+		}
+		const lower = arg.toLowerCase();
+		const mode = LISTEN_MODES.find(choice => choice.mode === lower);
+		const setting = mode?.mode ?? arg;
+		if (!mode && !addresses.includes(arg) && arg !== "127.0.0.1") {
+			const own = addresses.length > 0 ? ` Its addresses: ${listNames(addresses)}.` : "";
+			const why = /^\d{1,3}(\.\d{1,3}){3}$/.test(arg) ? `This computer has no address ${arg}.${own}` : `/pager listen takes ${new Intl.ListFormat("en", { type: "disjunction" }).format([...LISTEN_MODES.map(choice => choice.mode), "one of this computer's addresses"])}, not "${arg}".${own}`;
+			ctx.ui.notify(`🤔 ${why} Nothing changed.`, "warning");
+			return;
+		}
+		const before = this.bridge.urls();
+		// The same setting again still tries to open a device port that couldn't open before.
+		if (setting !== current || before.length === 0) await this.bridge.listen(setting);
+		const { urls, warnings } = this.reach();
+		const meaning = mode?.meaning ?? addressMeaning(setting);
+		const lines = [
+			setting === current ? `📡 Already listening on ${setting}: ${meaning.charAt(0).toLowerCase()}${meaning.slice(1)}.` : `📡 Now listening on ${setting}: ${meaning.charAt(0).toLowerCase()}${meaning.slice(1)}.`,
+			urls.length > 0 ? `Your devices reach this computer at ${urls.join(", ")}.` : "Your devices can't reach this computer right now.",
+		];
+		if (setting !== current) lines.push("Every agent window here follows; no restart needed.");
+		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
+		// A device keeps the addresses it paired with; one that lost them all needs to pair again.
+		const lost = before.filter(url => !urls.includes(url));
+		if (this.state.devices().length > 0 && lost.length > 0 && urls.length > 0) {
+			lines.push("", `Devices paired at ${listNames(lost)} can't use ${lost.length === 1 ? "it" : "those"} now. If one can't connect, run /pager pair and scan again.`);
+		}
+		ctx.ui.notify(lines.join("\n"), warnings.length > 0 || urls.length === 0 ? "warning" : "info");
 	}
 
 	/** One line on session summaries, for `/pager status` and `/pager summaries`. */

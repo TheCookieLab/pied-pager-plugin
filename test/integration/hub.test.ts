@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import * as net from "node:net";
 import * as tls from "node:tls";
 import { parseAsk } from "../../omp/form";
 import { Bridge, isTailscaleAddress, listenPlan } from "../../core/hub";
@@ -344,6 +345,54 @@ describe("hub", () => {
 		await stream.next("revoked");
 		await waitFor(() => stream.ended);
 		expect((await device.call(base, "GET", "/v1/requests")).status).toBe(401);
+	});
+});
+
+describe("/pager listen", () => {
+	test("the serving window follows a new setting from any window, without a restart", async () => {
+		// 192.0.2.1 is reserved for documentation, so no computer has it: a setting that can't be served.
+		const state = await testState({ listen: "192.0.2.1" });
+		const leader = await omp(state);
+		const follower = await omp(state);
+		expect(leader.bridge.urls()).toEqual([]);
+		expect(leader.bridge.status()).toMatchObject({ role: "leader", error: expect.stringContaining("/pager listen") });
+
+		// Changed in the follower's window: the leader rebinds and tells it where devices reach it now.
+		await follower.bridge.listen("loopback");
+		const base = `https://127.0.0.1:${state.config.port}`;
+		expect(follower.bridge.urls()).toEqual([base]);
+		expect(leader.bridge.urls()).toEqual([base]);
+		expect(leader.bridge.status()).toEqual({ role: "leader", urls: [base], note: undefined, error: undefined });
+		const device = await pairedDevice(state, base);
+		const stream = await device.stream(base);
+		cleanup.push(() => stream.close());
+
+		// Changed in the leader's own window: it applies at once, and back again on the same port.
+		await leader.bridge.listen("192.0.2.1");
+		expect(leader.bridge.urls()).toEqual([]);
+		await waitFor(() => (follower.bridge.urls().length === 0 ? true : undefined));
+		await leader.bridge.listen("loopback");
+		expect(leader.bridge.urls()).toEqual([base]);
+		await pairedDevice(state, base);
+		await waitFor(() => (follower.bridge.urls().length === 1 ? true : undefined));
+
+		// A window that takes over later serves the setting on disk, not the one it started with.
+		leader.bridge.stop();
+		await waitFor(() => (follower.bridge.status().role === "leader" ? true : undefined));
+		expect(follower.bridge.urls()).toEqual([base]);
+	});
+
+	test("a device port that was busy is tried again until it opens", async () => {
+		const state = await testState();
+		const squatter = net.createServer();
+		await new Promise<void>(resolve => squatter.listen(state.config.port, "127.0.0.1", resolve));
+		const leader = await omp(state);
+		expect(leader.bridge.urls()).toEqual([]);
+		expect(leader.bridge.status()).toMatchObject({ error: expect.stringContaining("already taken") });
+		await new Promise(resolve => squatter.close(resolve));
+		await waitFor(() => (leader.bridge.urls().length === 1 ? true : undefined));
+		expect(leader.bridge.status()).toMatchObject({ error: undefined });
+		await pairedDevice(state, leader.bridge.urls()[0]!);
 	});
 });
 

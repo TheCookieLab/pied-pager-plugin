@@ -77,6 +77,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
+| `/pager listen` | Shows which network your devices reach this computer on, and the choices. `/pager listen lan` uses your home network, `auto` goes back to Tailscale (see [Reaching this computer](#reaching-this-computer)). Every window follows within seconds, no restart. |
 | `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
@@ -84,7 +85,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager log` | The last prompts that came from your devices, and any that were refused. |
 | `/pager help` | Lists all of the above. |
 
-Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices. `/pager` on its own runs `status`, which looks like this:
+Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
 
 ```
 📟 Pied Pager on Studio Mac
@@ -121,11 +122,22 @@ Sessions that end stay listed, greyed out, for 30 days, in `sessions/` under Pie
 
 ## Reaching this computer
 
-Devices connect straight to the computer; there is no relay yet. Settings live in `config.json` in Pied Pager's home: `~/.pied-pager`, or `~/.omp/pied-pager` on computers set up before Pi support, or `$PIED_PAGER_HOME`.
+Devices connect straight to the computer, never through a relay. `/pager listen` picks the network:
+
+| `/pager listen …` | Devices reach this computer |
+| - | - |
+| `auto` (default) | Over Tailscale when it runs, from anywhere. Without Tailscale, only this computer can connect. |
+| `tailscale` | Over Tailscale only. |
+| `lan` | On every network here: your home Wi-Fi, and Tailscale too. |
+| `loopback` | Only from this computer (the iOS Simulator). |
+| an IP address | On that one address of this computer. |
+
+The window that serves devices follows a change within seconds, and so does every other window, with no restart. It also notices on its own when Tailscale starts or the computer's address changes. A device keeps the addresses it paired with, so after moving to a network it never paired on, pair it again with `/pager pair`.
+
+The rest of the settings live in `config.json` in Pied Pager's home: `~/.pied-pager`, or `~/.omp/pied-pager` on computers set up before Pi support, or `$PIED_PAGER_HOME`. `/pager listen` saves its choice there too, as `listen`.
 
 | Key | Default | Meaning |
 | - | - | - |
-| `listen` | `"auto"` | `auto` uses Tailscale when it runs and stays on this computer otherwise. `tailscale` and `loopback` do what they say. `lan` uses every network. An IP address uses that one. |
 | `port` | `47474` | The device port. Windows coordinate on the next port, on loopback only. |
 | `hostName` | computer name | The name devices show. |
 | `answerWindowSeconds` | `0` | OMP only: used when OMP's `ask.timeout` cannot be read. Pi's `ask` waits for as long as it takes. |
@@ -137,7 +149,7 @@ Tailscale is the recommended way, because it also works away from home. Either w
 
 | You see | Try |
 | - | - |
-| ⚠️ Tailscale isn't running | Start Tailscale on this computer and on your iPhone, then restart your agent windows. Or set `"listen": "lan"` to use your home network only. |
+| ⚠️ Tailscale isn't running | Start Tailscale on this computer and on your iPhone; Pied Pager notices within seconds. Or run `/pager listen lan` to use your home network. |
 | ⚠️ Port 47474 is already taken | Another program holds the port. Close it, or set another `port` in `config.json`. |
 | 📵 Your phone can't reach this computer yet | Run `/pager status`: the ⚠️ lines under it say why. |
 | ⌛ The pairing code ran out | Codes last 10 minutes. `/pager pair` makes a fresh one. |

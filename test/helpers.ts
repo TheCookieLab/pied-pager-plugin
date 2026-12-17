@@ -29,7 +29,7 @@ export function hostFetch(url: string, init: RequestInit = {}): Promise<Response
 }
 
 /** Waits short enough that no test sits through a real second. */
-export const FAST_TIMING: Timing = { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10 };
+export const FAST_TIMING: Timing = { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10, listenCheckMs: 50 };
 
 export function tempHome(): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), "pied-pager-test-"));
