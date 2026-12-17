@@ -25,7 +25,7 @@ function fakeUi(idle = true) {
 				if (!content) return widgets.delete(key);
 				// A plain line array would be cut at ten lines by OMP.
 				expect(typeof content).toBe("function");
-				widgets.set(key, content().render(80));
+				widgets.set(key, content().render(200));
 			},
 			onTerminalInput: (handler: (data: string) => { consume?: boolean } | undefined) => {
 				inputs.add(handler);
@@ -33,8 +33,11 @@ function fakeUi(idle = true) {
 			},
 		},
 		isIdle: () => idle,
+		mode: "tui",
 	};
-	return { ctx: { ui: ompPagerUI(ctx as never) }, notes, widgets, press, inputs };
+	/** What /pager status or help shows right now, without its closing hint. */
+	const sheet = () => widgets.get("pied-pager-sheet")?.slice(0, -2).join("\n");
+	return { ctx: { ui: ompPagerUI(ctx as never) }, notes, widgets, press, inputs, sheet };
 }
 
 /** A bridge that leads on loopback without serving anything: `/pager` only reads what it reports. */
@@ -178,7 +181,7 @@ describe("/pager", () => {
 		await commands.run("devices", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🎙️ can prompt");
 		await commands.run("status", ui.ctx);
-		expect(ui.notes.pop()!.text).toMatch(/Prompts +on for iPhone/);
+		expect(ui.sheet()).toMatch(/Prompts +on for iPhone/);
 
 		await commands.run("prompts off", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🔇 Prompts are off.");
@@ -205,7 +208,7 @@ describe("/pager", () => {
 		expect(state.device("abcdef123456")?.prompts?.allowed).toBe(true);
 		expect(state.device("fedcba654321")?.prompts?.allowed).toBeUndefined();
 		await commands.run("status", ui.ctx);
-		expect(ui.notes.pop()!.text).toMatch(/Prompts +on for iPhone \(abcdef12\)/);
+		expect(ui.sheet()).toMatch(/Prompts +on for iPhone \(abcdef12\)/);
 
 		await commands.run("disallow iPhone", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🔇 iPhone (abcdef12) and iPhone (fedcba65) can't send prompts anymore.");
@@ -242,17 +245,75 @@ describe("/pager", () => {
 		// Its badge stops counting this computer's questions.
 		expect(released).toEqual([["iPhone"]]);
 		await commands.run("", ui.ctx);
-		const status = ui.notes.pop()!.text;
+		const status = ui.sheet()!;
 		expect(status).toMatch(/Reachable at +https:\/\/127\.0\.0\.1:/);
 		expect(status).toMatch(/Paired +nothing yet/);
 		expect(status).toContain("Next: /pager pair");
 		await commands.run("bogus", ui.ctx);
-		const unknown = ui.notes.pop()!;
-		expect(unknown.level).toBe("warning");
-		expect(unknown.text).toContain(`/pager doesn't know "bogus"`);
-		expect(unknown.text).toContain("/pager pair");
+		const unknown = ui.sheet()!;
+		expect(unknown).toContain(`/pager doesn't know "bogus"`);
+		expect(unknown).toContain("/pager pair");
 		await commands.run("help", ui.ctx);
-		expect(ui.notes.pop()!.text).toStartWith("📟 Pied Pager:");
+		expect(ui.sheet()).toStartWith("📟 Pied Pager:");
+	});
+
+	test("status and help sit above the editor until Esc, /pager close or the next /pager", async () => {
+		const { commands } = await setup();
+		const ui = fakeUi();
+		const notes = ui.notes.length;
+		await commands.run("status", ui.ctx);
+		expect(ui.notes.length).toBe(notes);
+		expect(ui.widgets.get("pied-pager-sheet")!.at(-1)).toBe("Press Esc or run /pager close to put this away.");
+		expect(ui.press("a")).toBe(false);
+		expect(ui.press("\x1b")).toBe(true);
+		expect(ui.widgets.has("pied-pager-sheet")).toBe(false);
+		expect(ui.inputs.size).toBe(0);
+		// Once it's away, Esc is the editor's again.
+		expect(ui.press("\x1b")).toBe(false);
+
+		// A second sheet replaces the first, with one Esc listener between them.
+		await commands.run("status", ui.ctx);
+		await commands.run("help", ui.ctx);
+		expect(ui.sheet()).toStartWith("📟 Pied Pager:");
+		expect(ui.inputs.size).toBe(1);
+		await commands.run("close", ui.ctx);
+		expect(ui.widgets.has("pied-pager-sheet")).toBe(false);
+		expect(ui.inputs.size).toBe(0);
+		await commands.run("close", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("nothing to put away");
+
+		// Any other /pager puts it away too; close also puts away a pairing code.
+		await commands.run("help", ui.ctx);
+		await commands.run("devices", ui.ctx);
+		expect(ui.widgets.has("pied-pager-sheet")).toBe(false);
+		await commands.run("pair", ui.ctx);
+		await commands.run("close", ui.ctx);
+		expect(ui.widgets.size).toBe(0);
+		expect(ui.notes.pop()!.text).toContain("👋 Pairing put away");
+
+		// While the agent works, Esc puts it away and still stops the agent.
+		const busy = fakeUi(false);
+		await commands.run("help", busy.ctx);
+		expect(busy.press("\x1b")).toBe(false);
+		expect(busy.widgets.size).toBe(0);
+	});
+
+	test("outside the terminal, OMP gets panels as lines and no Esc", () => {
+		const set: unknown[] = [];
+		const ui = ompPagerUI({ mode: "rpc", ui: { setWidget: (_key: string, content: unknown) => set.push(content) } } as never);
+		expect(ui.onEscape).toBeUndefined();
+		ui.setPanel("k", ["a", "b"]);
+		expect(set).toEqual([["a", "b"]]);
+	});
+
+	test("without keys, status and help are plain notices", async () => {
+		const { commands } = await setup();
+		const notes: string[] = [];
+		const ui = { notify: (text: string) => notes.push(text), setPanel: () => expect.unreachable() };
+		await commands.run("help", { ui });
+		expect(notes.pop()).toStartWith("📟 Pied Pager:");
+		await commands.run("status", { ui });
+		expect(notes.pop()).toContain("Reachable at");
 	});
 
 	test("celebrates every new device by name, with the app's name", () => {

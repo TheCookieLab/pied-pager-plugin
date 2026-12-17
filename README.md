@@ -85,7 +85,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. Not pairing after all? Press Esc or run `/pager pair cancel`: the QR code goes away and its code stops working. |
 | `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
-| `/pager status` | Shows where devices can reach this computer, and whether push banners are on. |
+| `/pager status` | Shows where devices can reach this computer, and whether push banners are on. It sits above the editor until you press Esc, run `/pager close` or run another `/pager`, so it doesn't stay in your transcript. |
 | `/pager listen` | Shows which network your devices reach this computer on, and the choices. `/pager listen lan` uses your home network, `auto` goes back to Tailscale (see [Reaching this computer](#reaching-this-computer)). Every window follows within seconds, no restart. |
 | `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
@@ -93,7 +93,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
 | `/pager log` | The last prompts that came from your devices, and any that were refused. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
-| `/pager help` | Lists all of the above. |
+| `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
 Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
 

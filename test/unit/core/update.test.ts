@@ -219,6 +219,14 @@ describe("/pager update", () => {
 		return { state, run: (args: string) => commands.run(args, { ui }), notes, dispose: () => commands.dispose() };
 	}
 
+	test("help heads its list with the running version", async () => {
+		const { updater: u } = updater({ root: fakeInstall("0.5.0"), latest: "0.5.0" });
+		const { run, notes, dispose } = await setup(u);
+		await run("help");
+		expect(notes.pop()!.text).toStartWith("📟 Pied Pager 0.5.0: answer");
+		dispose();
+	});
+
 	test("installs now and celebrates", async () => {
 		const root = fakeInstall("0.5.0");
 		const { updater: u } = updater({

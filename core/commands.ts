@@ -16,6 +16,8 @@ import { type Timing, timing } from "./timing";
 import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type UpdateMode } from "./update";
 
 const WIDGET = "pied-pager-pair";
+/** The panel `/pager status` and `/pager help` show in, so Esc can put them away. */
+const SHEET = "pied-pager-sheet";
 const PAIRING_CANCELLED = "👋 Pairing put away, and that code no longer works. Run /pager pair whenever you're ready for a fresh one.";
 
 const SUBCOMMANDS = [
@@ -82,9 +84,10 @@ export function isEscapePress(data: string): boolean {
 	return data === "\x1b" || /^\x1b\[27(;1(:1)?)?u$/.test(data);
 }
 
-export function pagerUsage(): string {
+/** The `/pager help` list, headed with the running version when there is one. */
+export function pagerUsage(version?: string): string {
 	return [
-		"📟 Pied Pager: answer your agent's questions from your iPhone and Apple Watch.",
+		`📟 Pied Pager${version ? ` ${version}` : ""}: answer your agent's questions from your iPhone and Apple Watch.`,
 		"",
 		...subcommands().map(sub => `  /pager ${sub.usage.padEnd(20)}${sub.description}`),
 		"",
@@ -243,6 +246,7 @@ export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "listen" | 
 
 export class PagerCommands {
 	private stopPairing?: () => void;
+	private closeSheet?: () => void;
 	private stopDebug?: () => void;
 	private readonly timing: Timing;
 
@@ -261,6 +265,9 @@ export class PagerCommands {
 
 	async run(args: string, ctx: { ui: PagerUI }): Promise<void> {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+		// Whatever /pager does next, the last status or help it showed is old news.
+		const sheetWasOpen = this.closeSheet !== undefined;
+		this.closeSheet?.();
 		switch (sub.toLowerCase()) {
 			case "pair":
 				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPairing(ctx);
@@ -294,13 +301,37 @@ export class PagerCommands {
 			case "debug":
 				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
 				break;
+			case "close":
+			case "hide":
+				// The sheet closed above; an open pairing code goes too.
+				if (this.stopPairing) return this.cancelPairing(ctx);
+				if (!sheetWasOpen) ctx.ui.notify("Nothing from /pager is open, so there's nothing to put away.", "info");
+				return;
 			case "help":
 			case "-h":
 			case "--help":
-				ctx.ui.notify(pagerUsage(), "info");
-				return;
+				return this.showSheet(pagerUsage(this.updater?.running), "info", ctx);
 		}
-		ctx.ui.notify(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${pagerUsage()}`, "warning");
+		this.showSheet(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${pagerUsage(this.updater?.running)}`, "warning", ctx);
+	}
+
+	/**
+	 * Show a long read (status, help) above the editor until Esc or the next /pager, so it doesn't
+	 * stay in the transcript. Without keys to put it away, it's a plain notice instead.
+	 */
+	private showSheet(text: string, level: "info" | "warning", ctx: { ui: PagerUI }): void {
+		if (!ctx.ui.onEscape) {
+			ctx.ui.notify(text, level);
+			return;
+		}
+		ctx.ui.setPanel(SHEET, [...text.split("\n"), "", "Press Esc or run /pager close to put this away."]);
+		const stopEscape = ctx.ui.onEscape(() => close());
+		const close = () => {
+			stopEscape();
+			ctx.ui.setPanel(SHEET, undefined);
+			if (this.closeSheet === close) this.closeSheet = undefined;
+		};
+		this.closeSheet = close;
 	}
 
 	/** The end-to-end tests, loaded only when asked for: they aren't in the npm package. */
@@ -481,7 +512,7 @@ export class PagerCommands {
 		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
 		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
-		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
+		this.showSheet(lines.join("\n"), warnings.length > 0 ? "warning" : "info", ctx);
 	}
 
 	/** One line on the version and how it updates, for `/pager status`. */
@@ -943,6 +974,7 @@ export class PagerCommands {
 
 	dispose(): void {
 		this.stopPairing?.();
+		this.closeSheet?.();
 		// A debug run must not outlive the window's session: it would keep asking into a closed book.
 		this.stopDebug?.();
 	}

@@ -16,7 +16,16 @@ test("the Pi extension registers ask and /pager, starts lazily, and shuts down c
 		{ type: "message", id: "u1", timestamp: "2026-12-15T10:00:00.000Z", message: { role: "user", content: "Tidy the README" } },
 		{ type: "message", id: "a1", timestamp: "2026-12-15T10:01:00.000Z", message: { role: "assistant", content: [{ type: "text", text: "Trimmed it. Old notes moved." }] } },
 	];
-	const ctx = { hasUI: true, mode: "tui", cwd: "/work/docs", sessionManager: { getSessionId: () => "s1", getBranch: () => entries }, modelRegistry: { getAvailable: () => [] }, ui: { notify: (text: string) => notes.push(text), setStatus() {}, setWidget() {} } };
+	const ctx = { hasUI: true, mode: "tui", cwd: "/work/docs", sessionManager: { getSessionId: () => "s1", getBranch: () => entries }, modelRegistry: { getAvailable: () => [] }, ui: {
+			notify: (text: string) => notes.push(text),
+			setStatus() {},
+			// In the terminal, /pager status shows above the editor until Esc.
+			setWidget: (_key: string, content?: () => { render(): string[] }) => {
+				if (content) notes.push(content().render().join("\n"));
+			},
+			onTerminalInput: () => () => {},
+		},
+	};
 	const pi = {
 		registerTool: (tool: { name: string }) => tools.push(tool),
 		registerCommand: (name: string, command: never) => commands.set(name, command),
