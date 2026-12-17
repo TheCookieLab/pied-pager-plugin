@@ -95,15 +95,21 @@ export interface ListenPlan {
 	note?: string;
 }
 
+/** Whether this computer can listen on `hostname`. Bun reports a missing address as a port in use, so ask the interfaces. */
+function hasAddress(hostname: string): boolean {
+	if (hostname === "0.0.0.0" || hostname === "::" || hostname === "localhost") return true;
+	return Object.values(os.networkInterfaces()).some(entries => entries?.some(entry => entry.address === hostname));
+}
+
 /** Why the device server couldn't open its port, and what to do about it. */
 function listenFailure(hostname: string, port: number, error: unknown): string {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code;
 	const detail = error instanceof Error ? error.message : String(error);
+	if (code === "EADDRNOTAVAIL" || !hasAddress(hostname)) {
+		return `This computer has no address ${hostname} right now. Pick another with /pager listen, or go back to the default with /pager listen auto.`;
+	}
 	if (code === "EADDRINUSE" || /in use/i.test(detail)) {
 		return `Port ${port} on ${hostname} is already taken by another program. Close it, or pick another "port" in Pied Pager's config.json and restart your agent windows.`;
-	}
-	if (code === "EADDRNOTAVAIL") {
-		return `This computer has no address ${hostname} right now. Pick another with /pager listen, or go back to the default with /pager listen auto.`;
 	}
 	return `Couldn't listen on ${hostname}:${port}: ${detail}`;
 }
@@ -363,7 +369,7 @@ export class Hub {
 					break;
 				} catch (error) {
 					const inUse = (error as NodeJS.ErrnoException | undefined)?.code === "EADDRINUSE" || /in use/i.test(String(error));
-					if (inUse && attempt < tries) {
+					if (inUse && attempt < tries && hasAddress(hostname)) {
 						await new Promise(resolve => setTimeout(resolve, REBIND_GAP_MS));
 						continue;
 					}
