@@ -340,7 +340,7 @@ export class SessionTracker {
 		this.cancelSummary(live);
 		const turns = this.readTurns(live.source);
 		live.session.turns = Math.max(live.session.turns, turns.length, 1);
-		if (live.session.title === "" || live.session.title === live.source.project) live.session.title = this.titleOf(live, turns);
+		this.fillTitle(live, turns);
 		this.setState(live, live.questions.size > 0 ? "waiting" : "working", "thinking");
 		// Keep a record while the run is going, so a crash mid-run leaves something to end.
 		this.save(turns);
@@ -353,6 +353,7 @@ export class SessionTracker {
 		if (live.session.state === "resting") {
 			this.runStart();
 		}
+		this.fillTitle(live);
 		this.setStatus(live, activityOf(toolName, args));
 	}
 
@@ -386,6 +387,8 @@ export class SessionTracker {
 		if (open === live.questions.has(requestId)) return;
 		if (open) live.questions.add(requestId);
 		else live.questions.delete(requestId);
+		// A question is what brings someone to look, so it shouldn't arrive under a bare project name.
+		if (open) this.fillTitle(live);
 		if (live.questions.size > 0) this.setState(live, "waiting", "");
 		else if (live.session.state === "waiting") this.setState(live, "working", "thinking");
 	}
@@ -553,6 +556,16 @@ export class SessionTracker {
 		}
 		if (this.live?.source === source) this.live.lastTurns = turns;
 		return turns;
+	}
+
+	/**
+	 * A fresh session's run starts before its prompt is saved, so its title begins as the project name.
+	 * Look again until the first prompt has been read; after that only a rename (`retitle`) changes it.
+	 */
+	private fillTitle(live: Live, turns?: readonly Turn[]): void {
+		if (live.session.title !== "" && live.session.title !== live.source.project) return;
+		if (!turns && live.lastTurns.length > 0) return;
+		live.session.title = this.titleOf(live, turns ?? this.readTurns(live.source));
 	}
 
 	private titleOf(live: Live, turns: readonly Turn[]): string {

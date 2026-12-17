@@ -84,6 +84,34 @@ describe("session tracker", () => {
 		expect(tracker.sessions()[0]).toMatchObject({ state: "working", status: "thinking" });
 	});
 
+	test("a fresh session's first run picks up its title before it settles", () => {
+		// OMP and Pi start the run before saving its prompt, so the first look finds only the project.
+		const entries: TranscriptEntry[] = [];
+		const { tracker, seen } = setup();
+		tracker.start(source(entries));
+		tracker.runStart();
+		expect(tracker.sessions()[0]!.title).toBe("pied-pager");
+
+		entries.push({ type: "message", id: "u-1", timestamp: new Date().toISOString(), message: { role: "user", content: "Plan the CI promotion" } });
+		tracker.question("s-1", "r-1", true);
+		expect(seen.at(-1)).toMatchObject({ state: "waiting", title: "Plan the CI promotion" });
+
+		// Once the prompt has been read, tools don't keep re-reading the transcript for a title.
+		entries[0] = { ...entries[0]!, message: { role: "user", content: "Something else" } };
+		tracker.tool("bash", { command: "ls" });
+		expect(tracker.sessions()[0]!.title).toBe("Plan the CI promotion");
+	});
+
+	test("a tool in a fresh session's first run fills in its title", () => {
+		const entries: TranscriptEntry[] = [];
+		const { tracker } = setup();
+		tracker.start(source(entries));
+		tracker.runStart();
+		entries.push({ type: "message", id: "u-1", timestamp: new Date().toISOString(), message: { role: "user", content: "Fix the login bug" } });
+		tracker.tool("read", { path: "a.ts" });
+		expect(tracker.sessions()[0]!.title).toBe("Fix the login bug");
+	});
+
 	test("a follow-up prompt cancels the pending summary, and one key is never summarised twice", async () => {
 		const entries: TranscriptEntry[] = [];
 		prompt(entries, "1", "One", "First reply.");
