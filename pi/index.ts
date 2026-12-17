@@ -8,11 +8,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
+import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
 import { piSummarizer, trackSessions } from "./sessions";
 import { piPagerUI } from "./ui";
 
 const STATUS_KEY = "pied-pager";
+/** How long after a window starts it asks npm for a new version, so startup itself stays quick. */
+const UPDATE_CHECK_DELAY_MS = 5_000;
+
+function checkForUpdate(updater: Updater, ctx: ExtensionContext): void {
+	const timer = setTimeout(() => void updater.onStart((text, level) => ctx.ui.notify(text, level)), UPDATE_CHECK_DELAY_MS);
+	timer.unref?.();
+}
 
 export default function piedPager(pi: ExtensionAPI): void {
 	// Pi may load extensions without starting a session (`pi --list-models`, …), so nothing starts
@@ -20,7 +28,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 	let handle: RuntimeHandle | undefined;
 	// The latest session context, for summary calls made after its event handler returned.
 	let latest: ExtensionContext | undefined;
-	const runtime = () => (handle ??= startRuntime({ summarize: piSummarizer(() => latest) }));
+	const runtime = () => (handle ??= startRuntime({ harness: "pi", summarize: piSummarizer(() => latest) }));
 
 	pi.registerTool(
 		createAskTool({
@@ -54,7 +62,8 @@ export default function piedPager(pi: ExtensionAPI): void {
 		if (!ctx.hasUI) return;
 		const current = runtime();
 		try {
-			const { bridge, state } = await current.ready;
+			const { bridge, state, updater } = await current.ready;
+			checkForUpdate(updater, ctx);
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.
 			if (state.devices().length > 0) await bridge.start();
 			const status = bridge.status();

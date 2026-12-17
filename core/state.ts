@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { generateKeyPair, normalizeCode, pairingCode, randomToken, sha256Hex, type StoredKeyPair, uuidv7 } from "./crypto";
+import { UPDATE_MODES, type UpdateMode } from "./update";
 
 export type ListenMode = "auto" | "tailscale" | "lan" | "loopback";
 
@@ -46,6 +47,11 @@ export interface HostConfig {
 	 * one typed here. `/pager prompts off` stops every device at once without forgetting who was allowed.
 	 */
 	prompts: boolean;
+	/**
+	 * Keeping the npm install current (`/pager update`): `auto` (default) installs new versions, `notify`
+	 * only says they exist, `off` never asks npm. A source checkout never updates itself.
+	 */
+	updates: UpdateMode;
 }
 
 /** A device's standing to send prompts (beyond pairing, which only reads and answers). */
@@ -216,6 +222,7 @@ export class HostState {
 			summaries: stored.summaries ?? true,
 			summaryModel: stored.summaryModel ?? "",
 			prompts: stored.prompts ?? false,
+			updates: UPDATE_MODES.includes(stored.updates as UpdateMode) ? (stored.updates as UpdateMode) : "auto",
 		};
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
@@ -254,13 +261,20 @@ export class HostState {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.prompts ?? this.config.prompts;
 	}
 
+	/** The update mode, re-read like {@link summariesOn}. */
+	updatesMode(): UpdateMode {
+		const stored = readJson<Partial<HostConfig>>(this.file("config.json"))?.updates;
+		return stored && UPDATE_MODES.includes(stored) ? stored : this.config.updates;
+	}
+
+
 	/** Where devices should reach this computer right now, re-read like {@link summariesOn}: `/pager listen` may run in any window. */
 	listenSetting(): string {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.listen ?? this.config.listen;
 	}
 
 	/** Change config settings for every window on this computer. */
-	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen">>): void {
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen" | "updates">>): void {
 		withLock(this.home, () => {
 			const file = this.file("config.json");
 			const stored = readJson<Partial<HostConfig>>(file) ?? {};

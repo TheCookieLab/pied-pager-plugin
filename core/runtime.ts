@@ -7,6 +7,7 @@ import { Bridge } from "./hub";
 import { RequestBook } from "./requests";
 import { SessionStore, type Summarize, SessionTracker } from "./sessions";
 import { HostState } from "./state";
+import { type Harness, Updater } from "./update";
 
 export interface PagerRuntime {
 	state: HostState;
@@ -15,9 +16,13 @@ export interface PagerRuntime {
 	commands: PagerCommands;
 	/** This process's main session, as devices list it. */
 	sessions: SessionTracker;
+	/** Keeps the npm install current. */
+	updater: Updater;
 }
 
 export interface RuntimeOptions {
+	/** Which agent runs this, for updating through its own CLI. */
+	harness: Harness;
 	/** The small model call for summaries, when the harness has one right now. */
 	summarize?: (state: HostState) => Summarize | undefined;
 }
@@ -33,7 +38,7 @@ export interface RuntimeHandle {
 	shutdown(): void;
 }
 
-export function startRuntime(options: RuntimeOptions = {}): RuntimeHandle {
+export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 	const ready = (async () => {
 		const state = await HostState.open();
 		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
@@ -47,7 +52,8 @@ export function startRuntime(options: RuntimeOptions = {}): RuntimeHandle {
 		// A session waits while one of its questions is open.
 		book.subscribe(request => sessions.question(request.origin.sessionId, request.requestId, request.state === "open"));
 		const bridge = await Bridge.create(state, book, { sessions });
-		return { state, book, bridge, commands: new PagerCommands(state, book, bridge), sessions };
+		const updater = new Updater({ harness: options.harness, home: state.home, mode: () => state.updatesMode() });
+		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater), sessions, updater };
 	})();
 	let loaded: PagerRuntime | undefined;
 	let failure: unknown;

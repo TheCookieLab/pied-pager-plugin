@@ -8,17 +8,25 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/e
 import { askTimeoutMs } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
 import { startRuntime } from "../core/runtime";
+import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
 import { ompSummarizer, trackSessions } from "./sessions";
 import { ompPagerUI } from "./ui";
 
 const STATUS_KEY = "pied-pager";
+/** How long after a window starts it asks npm for a new version, so startup itself stays quick. */
+const UPDATE_CHECK_DELAY_MS = 5_000;
+
+function checkForUpdate(updater: Updater, ctx: ExtensionContext): void {
+	const timer = setTimeout(() => void updater.onStart((text, level) => ctx.ui.notify(text, level)), UPDATE_CHECK_DELAY_MS);
+	timer.unref?.();
+}
 
 export default function piedPager(pi: ExtensionAPI): void {
 	// State and the bridge are async to create; tools and commands register synchronously and wait.
 	// The latest main-session context, for summary calls made after its event handler returned.
 	let latest: ExtensionContext | undefined;
-	const runtime = startRuntime({ summarize: ompSummarizer(() => latest) });
+	const runtime = startRuntime({ harness: "omp", summarize: ompSummarizer(() => latest) });
 
 	let currentSession: string | undefined;
 	/** End the previous session's requests when the session changed (switch, branch, tree move, clear). */
@@ -64,7 +72,9 @@ export default function piedPager(pi: ExtensionAPI): void {
 	pi.on("session_start", async (_event, ctx) => {
 		syncSession(ctx);
 		try {
-			const { bridge, state } = await runtime.ready;
+			const { bridge, state, updater } = await runtime.ready;
+			// Look for a new version once the window has settled; never in print or JSON runs.
+			if (ctx.hasUI) checkForUpdate(updater, ctx);
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.
 			if (state.devices().length > 0) await bridge.start();
 			const status = bridge.status();

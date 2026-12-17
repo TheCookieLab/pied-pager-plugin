@@ -36,12 +36,21 @@ Pied Pager is on npm as [`pied-pager`](https://www.npmjs.com/package/pied-pager)
 | | Oh My Pi | Pi |
 | - | - | - |
 | Install | `omp plugin install pied-pager` | `pi install npm:pied-pager` |
-| Update | `omp plugin upgrade pied-pager` | `pi update --extensions` |
+| Update now | `/pager update`, or `omp plugin upgrade pied-pager` | `/pager update`, or `pi update npm:pied-pager` |
 | Remove | `omp plugin uninstall pied-pager` | `pi remove npm:pied-pager` |
 
 Using both? Install it in each. They share one set of paired devices, so you pair your phone once.
 
-Name the package when you update in Oh My Pi: a bare `omp plugin upgrade` skips plugins installed from npm.
+### Staying up to date
+
+Pied Pager updates itself. Neither agent updates npm plugins on its own (Oh My Pi's auto-update covers marketplace plugins only, and Pi only mentions that updates exist), so a few seconds after a window starts, Pied Pager asks npm for its latest version. When there's a new one, it installs it through the agent's own command (`omp plugin upgrade pied-pager` or `pi update npm:pied-pager`) and says so; restart the window (in Pi, `/reload`) to load it. One check serves every window on the computer for six hours, and only one window installs at a time.
+
+- `/pager update` checks and installs right away, and shows the installer's words if it fails.
+- `/pager update notify` only says when a new version is out. `/pager update off` never asks npm. `/pager update auto` goes back to the default. The choice holds for every window on this computer.
+- The check is one request to `registry.npmjs.org` for the package's version; it sends nothing about you or your sessions. `PI_OFFLINE` turns it off too.
+- A copy run from a checkout never updates itself: `git pull`, then `setup.sh`.
+
+Updating by hand in Oh My Pi? Name the package: a bare `omp plugin upgrade` skips plugins installed from npm. What changed in each version is in [CHANGELOG.md](CHANGELOG.md); Pi shows the new entries after an update.
 
 ### From a checkout
 
@@ -83,6 +92,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
 | `/pager log` | The last prompts that came from your devices, and any that were refused. |
+| `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above. |
 
 Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
@@ -95,6 +105,7 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
   Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
+  Version        0.6.0 · updates install on their own
   Host key       853ab585b318981b
 ```
 
@@ -212,14 +223,14 @@ Debug questions go out like any `ask`, so push banners go through whichever rela
 
 Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI. The steps below run in the private repository the plugin is developed in (see [How this repository works](#how-this-repository-works)), where it lives in `plugin/`.
 
-1. In a PR, bump `version` in `package.json` (semver, independent of the app's version) and merge it.
-2. On an up-to-date, clean `main`, signed in to npm (`npm login`), run `plugin/scripts/publish.sh`. It checks the branch, the tree and that the version is new. Then `npm publish` runs the gate (`prepublishOnly`) and asks for your npm one-time code. Once the package is published, the script tags the commit `plugin-v<version>` and pushes the tag.
+1. In a PR, bump `version` in `package.json` (semver, independent of the app's version), rename `## Unreleased` in `CHANGELOG.md` to `## <version> - <date>`, and merge it. Installed copies pick up the release on their own within hours (see [Staying up to date](#staying-up-to-date)), so a release reaches everyone quickly: keep each one working with the app versions people have.
+2. On an up-to-date, clean `main`, signed in to npm (`npm login`), run `plugin/scripts/publish.sh`. It checks the branch, the tree, that the version is new and that `CHANGELOG.md` has a section for it. Then `npm publish` runs the gate (`prepublishOnly`) and asks for your npm one-time code. Once the package is published, the script tags the commit `plugin-v<version>` and pushes the tag.
 
 3. The script then syncs the public mirror (`scripts/mirror-plugin.sh`, below), so the new `vX.Y.Z` tag appears there.
 
 `plugin/scripts/publish.sh --dry-run` does every check and an `npm publish --dry-run`, and tags nothing.
 
-The package holds only `core/`, `omp/`, `pi/`, this README and the licence. Both harnesses run the TypeScript as it is, so there's no build step. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.
+The package holds only `core/`, `docs/`, `omp/`, `pi/`, this README, the changelog and the licence. Both harnesses run the TypeScript as it is, so there's no build step. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.
 
 ## How this repository works
 

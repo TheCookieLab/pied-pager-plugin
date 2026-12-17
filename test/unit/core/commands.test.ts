@@ -268,10 +268,11 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "update ", "help"]);
 		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
 		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
 		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
+		expect(pagerCompletions("update ", devices)!.map(item => item.value)).toEqual(["update auto", "update notify", "update off"]);
 		expect(pagerCompletions("summaries o", devices)!.map(item => item.value)).toEqual(["summaries on", "summaries off"]);
 		expect(pagerCompletions("summaries of", devices)!.map(item => item.value)).toEqual(["summaries off"]);
 		expect(pagerCompletions("push ", devices)!.map(item => item.value)).toEqual(["push setup ", "push test"]);
@@ -375,7 +376,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(12);
+		expect(rows.length).toBe(13);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});

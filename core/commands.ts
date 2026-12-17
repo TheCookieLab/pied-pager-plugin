@@ -13,6 +13,7 @@ import { checkApnsKey, describeFailure } from "./push";
 import type { RequestBook } from "./requests";
 import { deviceLabel, type HostState, type PairedDevice } from "./state";
 import { type Timing, timing } from "./timing";
+import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type UpdateMode } from "./update";
 
 const WIDGET = "pied-pager-pair";
 const PAIRING_CANCELLED = "👋 Pairing put away, and that code no longer works. Run /pager pair whenever you're ready for a fresh one.";
@@ -29,6 +30,7 @@ const SUBCOMMANDS = [
 	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
 	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
 	{ name: "log", usage: "log", description: "The last prompts that came from your devices" },
+	{ name: "update", usage: "update [mode]", description: "Get the latest Pied Pager now; auto, notify or off sets how it updates" },
 	{ name: "help", usage: "help", description: "Show this list" },
 ];
 
@@ -46,6 +48,12 @@ function subcommands() {
 
 const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID]";
 const PUSH_GUIDE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../docs/push-setup.md");
+
+const UPDATE_MODE_TEXT: Record<UpdateMode, string> = {
+	auto: "Install new versions on their own (the default)",
+	notify: "Only say when a new version is out",
+	off: "Never ask npm; update by hand",
+};
 
 /** One `/pager` completion; both harnesses' autocomplete items have this shape. */
 export interface AutocompleteItem {
@@ -123,6 +131,11 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 			{ value: "summaries on", label: "summaries on", description: "A small model sums up each session when it settles" },
 			{ value: "summaries off", label: "summaries off", description: "No model calls: rows show the agent's own last words" },
 		].filter(item => item.label.slice(10).startsWith(prefix));
+	} else if (/^update\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^update\s+/, "");
+		items = UPDATE_MODES.map(mode => ({ value: `update ${mode}`, label: `update ${mode}`, description: UPDATE_MODE_TEXT[mode] })).filter(item =>
+			item.label.slice(7).startsWith(prefix),
+		);
 	} else if (/^listen\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^listen\s+/, "");
 		items = [
@@ -145,7 +158,7 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "listen"].includes(sub.name) ? `${sub.name} ` : sub.name,
+			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "listen", "update"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -238,6 +251,7 @@ export class PagerCommands {
 		private readonly book: RequestBook,
 		private readonly bridge: PagerBridge,
 		overrides: Partial<Timing> = {},
+		private readonly updater?: Updater,
 	) {
 		this.timing = timing(overrides);
 	}
@@ -274,6 +288,9 @@ export class PagerCommands {
 				return this.prompts(rest[0], ctx);
 			case "log":
 				return this.log(ctx);
+			case "update":
+			case "upgrade":
+				return this.update(rest[0], ctx);
 			case "debug":
 				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
 				break;
@@ -457,6 +474,7 @@ export class PagerCommands {
 				["Push banners", this.pushSummary()],
 				["Summaries", this.summariesLine()],
 				["Prompts", this.promptsLine()],
+				...(this.updater ? [["Version", this.versionLine()] as [string, string]] : []),
 				["Host key", this.bridge.keyFingerprint],
 			]),
 		];
@@ -464,6 +482,86 @@ export class PagerCommands {
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
 		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
 		ctx.ui.notify(lines.join("\n"), warnings.length > 0 ? "warning" : "info");
+	}
+
+	/** One line on the version and how it updates, for `/pager status`. */
+	private versionLine(): string {
+		const updater = this.updater!;
+		if (!updater.managed) return `${updater.running}, from a source checkout (git pull, then setup.sh)`;
+		const latest = updater.cachedLatest();
+		const mode = updater.mode();
+		const news = latest && isNewer(latest, updater.running) ? `; ${latest} is out` : "";
+		return `${updater.running}${news} · updates ${mode === "auto" ? "install on their own" : mode === "notify" ? "are announced" : "are off"}`;
+	}
+
+	/** `/pager update [auto|notify|off]`: get the latest version now, or choose how updates happen. */
+	private async update(arg: string | undefined, ctx: { ui: PagerUI }): Promise<void> {
+		const updater = this.updater;
+		if (!updater) {
+			ctx.ui.notify("🤷 Updating isn't available in this window.", "warning");
+			return;
+		}
+		const choice = arg?.toLowerCase();
+		if (choice && UPDATE_MODES.includes(choice as UpdateMode)) {
+			this.state.updateConfig({ updates: choice as UpdateMode });
+			const words: Record<UpdateMode, string> = {
+				auto: "🔄 Updates install on their own now. Each agent window checks npm when it starts (at most every few hours) and installs what's new; restart to load it.",
+				notify: "🔔 Pied Pager will say when a new version is out and leave installing to you: /pager update.",
+				off: "🔕 Updates are off. Pied Pager won't ask npm for new versions. /pager update still checks when you ask.",
+			};
+			ctx.ui.notify(words[choice as UpdateMode], "info");
+			return;
+		}
+		if (choice) {
+			ctx.ui.notify(`🤔 /pager update takes auto, notify or off, not "${arg}". On its own it updates now.`, "warning");
+			return;
+		}
+		if (!updater.managed) {
+			ctx.ui.notify(
+				[
+					`🛠️ This is Pied Pager ${updater.running} from a source checkout, so npm doesn't update it. To get the latest:`,
+					"",
+					`  cd ${path.dirname(updater.root)} && git pull && ${path.join(updater.root, "setup.sh")}`,
+					"",
+					restartHint(updater.harness),
+				].join("\n"),
+				"info",
+			);
+			return;
+		}
+		const check = await updater.check(true);
+		if (!check.latest) {
+			ctx.ui.notify(`📡 Couldn't reach npm to look for a new version (${check.error ?? "no answer"}). You have ${check.installed}. Try again in a bit, or run ${manualCommand(updater.harness)} in a terminal.`, "warning");
+			return;
+		}
+		if (!isNewer(check.latest, check.installed)) {
+			ctx.ui.notify(
+				isNewer(check.installed, check.running)
+					? `📟 Pied Pager ${check.installed} is already installed. ${restartHint(updater.harness)}`
+					: `✨ You're up to date: Pied Pager ${check.running} is the latest.`,
+				"info",
+			);
+			return;
+		}
+		ctx.ui.notify(`⏳ Installing Pied Pager ${check.latest} (you have ${check.installed})…`, "info");
+		const outcome = await updater.install();
+		if (outcome === "busy") {
+			ctx.ui.notify("⏳ Another agent window is installing the update right now. Give it a minute, then restart this one.", "info");
+			return;
+		}
+		if (outcome.ok && outcome.version && !isNewer(check.latest, outcome.version)) {
+			ctx.ui.notify(`🎉 Updated Pied Pager to ${outcome.version}. ${restartHint(updater.harness)}`, "info");
+			return;
+		}
+		ctx.ui.notify(
+			[
+				`😕 Updating to ${check.latest} didn't work.${outcome.output ? " The installer said:" : ""}`,
+				...(outcome.output ? ["", ...outcome.output.split("\n").slice(-8).map(line => `  ${line}`)] : []),
+				"",
+				`Try it in a terminal: ${manualCommand(updater.harness)}`,
+			].join("\n"),
+			"error",
+		);
 	}
 
 	/** Where devices reach this computer right now, and what's in the way, from whichever window serves them. */

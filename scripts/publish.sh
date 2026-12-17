@@ -23,6 +23,7 @@ git fetch --quiet origin main --tags
 [ -z "$(git status --porcelain)" ] || fail "The working tree has changes. Commit or stash them first."
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || fail "main isn't the same as origin/main. Pull (or push) first."
 ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || fail "Tag $tag already exists. Bump the version in a PR first."
+grep -Eq "^## \[?${version//./\\.}\]?( |$)" CHANGELOG.md || fail "CHANGELOG.md has no \"## $version\" section. Rename Unreleased to $version - <date> in the version bump PR."
 if published="$(npm view "$name@$version" version 2>/dev/null)" && [ -n "$published" ]; then
 	fail "$name $version is already on npm. Bump the version in a PR first."
 fi
