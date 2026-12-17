@@ -2,10 +2,10 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.6.0 - 2026-12-17
 
 - Pied Pager keeps itself up to date. A few seconds after an agent window starts, it asks npm for the latest version (at most every few hours) and installs it through Oh My Pi or Pi; restart the window to load it. `/pager update` installs the latest right away, and `/pager update notify` or `/pager update off` changes how it works.
-- `/pager status` shows the version you're running.
+- `/pager status` shows the version you're running, and `/pager help` heads its list with it. Both sit above the editor until you press Esc, run `/pager close` or run another `/pager`, so they don't fill your transcript.
 - `/pager listen` chooses where your devices reach this computer (Tailscale, your home network, or one address), for every window at once.
 - `/pager pair cancel` (or Esc) puts the pairing QR code away.
 - Waiting questions show the session's title on your devices.
