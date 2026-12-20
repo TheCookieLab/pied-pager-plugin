@@ -78,12 +78,25 @@ export function isTailscaleAddress(address: string): boolean {
 	return parts.length === 4 && parts[0] === 100 && parts[1]! >= 64 && parts[1]! <= 127;
 }
 
-/** This computer's own IPv4 addresses, loopback left out. */
-export function ipv4Addresses(): string[] {
-	return Object.values(os.networkInterfaces())
-		.flat()
-		.filter(entry => entry && entry.family === "IPv4" && !entry.internal)
-		.map(entry => entry!.address);
+/**
+ * Bridges that containers and virtual machines put on this computer (Docker, Podman, libvirt, LXD,
+ * Kubernetes, VirtualBox, VMware). Their addresses only lead into those, never to a phone, and a pairing
+ * code offering them sends the phone knocking on doors that can't open.
+ */
+const VIRTUAL_INTERFACE = /^(docker\d|br-|veth|virbr|vnet|podman|cni|flannel|cali|kube|lxcbr|lxdbr|vboxnet|vmnet|bridge1\d\d$)/;
+
+/** Whether `name` is a container or virtual machine bridge rather than a real network. */
+export function isVirtualInterface(name: string): boolean {
+	return VIRTUAL_INTERFACE.test(name);
+}
+
+/** This computer's own IPv4 addresses a device could reach: loopback and container bridges left out. */
+export function ipv4Addresses(interfaces: NodeJS.Dict<os.NetworkInterfaceInfo[]> = os.networkInterfaces()): string[] {
+	return Object.entries(interfaces)
+		.filter(([name]) => !isVirtualInterface(name))
+		.flatMap(([, entries]) => entries ?? [])
+		.filter(entry => entry.family === "IPv4" && !entry.internal)
+		.map(entry => entry.address);
 }
 
 export interface ListenPlan {

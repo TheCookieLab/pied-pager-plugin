@@ -139,7 +139,7 @@ Devices connect straight to the computer, never through a relay. `/pager listen`
 | - | - |
 | `auto` (default) | Over Tailscale when it runs, from anywhere. Without Tailscale, only this computer can connect. |
 | `tailscale` | Over Tailscale only. |
-| `lan` | On every network here: your home Wi-Fi, and Tailscale too. |
+| `lan` | On every network here: your home Wi-Fi, and Tailscale too. Docker, VM and other container bridges are left out, since a phone can't reach them. |
 | `loopback` | Only from this computer (the iOS Simulator). |
 | an IP address | On that one address of this computer. |
 
@@ -163,6 +163,7 @@ Tailscale is the recommended way, because it also works away from home. Either w
 | ⚠️ Tailscale isn't running | Start Tailscale on this computer and on your iPhone; Pied Pager notices within seconds. Or run `/pager listen lan` to use your home network. |
 | ⚠️ Port 47474 is already taken | Another program holds the port. Close it, or set another `port` in `config.json`. |
 | 📵 Your phone can't reach this computer yet | Run `/pager status`: the ⚠️ lines under it say why. |
+| The app says it couldn't reach a home-network address | Is the phone on the same Wi-Fi, and is Local Network on for Pied Pager (Settings › Privacy & Security › Local Network)? On Linux, a firewall may hold the port shut: `sudo ufw allow 47474/tcp`. Some guest networks keep devices apart; Tailscale gets around that. |
 | ⌛ The pairing code ran out | Codes last 10 minutes. `/pager pair` makes a fresh one. |
 | The phone pairs but never gets questions | Is the phone on Tailscale (or the same network)? Is the window that served it still open? Another window takes over when it closes. |
 | 📟 pager off, in the status bar | Pied Pager couldn't start. `/pager status` says why. Questions still work in the terminal. |

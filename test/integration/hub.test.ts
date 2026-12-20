@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as net from "node:net";
 import * as tls from "node:tls";
 import { parseAsk } from "../../omp/form";
-import { Bridge, isTailscaleAddress, listenPlan } from "../../core/hub";
+import { Bridge, ipv4Addresses, isTailscaleAddress, isVirtualInterface, listenPlan } from "../../core/hub";
 import { RequestBook } from "../../core/requests";
 import { HostState } from "../../core/state";
 import { FAST_TIMING, FORM, hostFetch, TestDevice, testState, waitFor } from "../helpers";
@@ -52,6 +52,36 @@ describe("listen plan", () => {
 			"https://100.70.0.1:1",
 			"https://192.168.1.5:1",
 		]);
+	});
+});
+
+describe("addresses", () => {
+	const entry = (address: string, internal = false) =>
+		({ address, family: "IPv4", internal, netmask: "255.255.255.0", mac: "00:00:00:00:00:00", cidr: null }) as const;
+
+	test("leaves out loopback and container bridges, so a pairing code offers only reachable addresses", () => {
+		expect(
+			ipv4Addresses({
+				lo: [entry("127.0.0.1", true)],
+				enp2s0: [entry("192.168.1.197")],
+				docker0: [entry("172.17.0.1")],
+				"br-3f2a9c1d0e4b": [entry("172.18.0.1")],
+				veth12ab: [entry("169.254.1.1")],
+				virbr0: [entry("192.168.122.1")],
+				tailscale0: [entry("100.70.0.1")],
+				en0: [entry("10.0.0.4")],
+				bridge100: [entry("192.168.64.1")],
+			}),
+		).toEqual(["192.168.1.197", "100.70.0.1", "10.0.0.4"]);
+	});
+
+	test("knows a bridge from a real network by its name", () => {
+		for (const name of ["docker0", "br-3f2a9c1d0e4b", "veth9c1", "virbr0", "podman1", "cni0", "lxdbr0", "vboxnet0", "vmnet8", "bridge100"]) {
+			expect(isVirtualInterface(name)).toBe(true);
+		}
+		for (const name of ["eth0", "enp2s0", "en0", "wlan0", "wlp3s0", "tailscale0", "utun4", "bridge0"]) {
+			expect(isVirtualInterface(name)).toBe(false);
+		}
 	});
 });
 
