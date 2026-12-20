@@ -44,7 +44,9 @@
   "pi": {
     "extensions": [
       "./pi/index.ts"
-    ]
+    ],
+    "video": "https://piedpager.com/media/pi-video.mp4",
+    "image": "https://piedpager.com/media/pi-image.jpg"
   },
   "scripts": {
     "test": "bun test test/unit",
