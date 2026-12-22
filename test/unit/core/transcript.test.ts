@@ -43,6 +43,30 @@ describe("turns", () => {
 		expect(turns[1]).toMatchObject({ id: "u2", prompt: "Fix the body cap\n[image]", reply: "Fixed: bodies over 64 KB now get a 413.", lastId: "a4" });
 	});
 
+	test("a skill or a collab guest starts a turn, without the skill's own text", () => {
+		const custom = (id: string, customType: string, attribution: string, content: unknown, details?: unknown): TranscriptEntry => ({ type: "custom_message", id, timestamp: "2026-12-22T13:19:03.535Z", customType, attribution, content, details });
+		const turns = turnsOf([
+			custom("n1", "tool-command-mount-notice", "agent", "NOT A PROMPT"),
+			custom("k1", "skill-prompt", "user", "SKILL BODY", { name: "receipts", args: "just gmail", prompt: "/skill:receipts just gmail" }),
+			custom("n2", "another-extension", "user", "NOT A PROMPT"),
+			entry("a1", "assistant", [{ type: "text", text: "Checked them." }]),
+			custom("k2", "skill-prompt", "agent", "NOT A PROMPT", { name: "autoloaded" }),
+			// Older Oh My Pi versions didn't save the prompt as typed.
+			custom("k3", "skill-prompt", "user", [{ type: "text", text: "SKILL BODY" }, { type: "image" }], { name: "receipts", args: "again" }),
+			custom("g1", "collab-prompt", "user", "And the refunds?", { from: "Sam" }),
+			entry("p1", "user", '<skill name="tidy" location="/x/SKILL.md">\nSKILL BODY\n</skill>\n\nthe docs'),
+			entry("p2", "user", '<skill name="tidy" location="/x/SKILL.md">\nSKILL BODY\n</skill>'),
+		]);
+		expect(turns.map(turn => [turn.id, turn.prompt])).toEqual([
+			["k1", "/skill:receipts just gmail"],
+			["k3", "/skill:receipts again\n[image]"],
+			["g1", "And the refunds?"],
+			["p1", "/skill:tidy the docs"],
+			["p2", "/skill:tidy"],
+		]);
+		expect(turns[0]).toMatchObject({ reply: "Checked them.", startedAt: "2026-12-22T13:19:03.535Z", lastId: "a1" });
+	});
+
 	test("pages newest first and trims long text", () => {
 		const many: TranscriptEntry[] = [];
 		for (let index = 0; index < 23; index++) {

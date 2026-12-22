@@ -162,14 +162,14 @@ Capability `sessions`. Devices list the main session of every interactive OMP an
 
 A `WireSession` is `{sessionId, agent, title, project, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued}`:
 
-- `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt. `project` is the working directory's name.
+- `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt, without the private-use characters terminal icon fonts draw. `project` is the working directory's name.
 - `state` is `working` (a run is going), `waiting` (an open question holds it), `resting` (idle) or `ended` (its window closed or moved to another session). `stateSince` is when it last changed, for "2 min" and "Finished 5 min ago".
 - `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command.
 - `summary` is two plain sentences of at most 200 characters, or `""` before the first. `turns` counts prompts. `canPrompt` says the session's window runs a Pied Pager that takes prompts (always false once ended); a device also needs its own grant. `queued` counts device prompts waiting for the run to end.
 
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
 
-A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt, truncated}`: one prompt (at most 2,000 characters) and the agent's last words in that turn (at most 4,000), with tool work folded into a count of tool calls and of files written or edited. `from` is `{kind: "local"}` (typed at the computer) or `{kind: "device", deviceName}`. `truncated` says the prompt or reply was cut. Turns come from the process running the session, or, once it ended, from the ten its file kept (`more` is then false). Tool output never leaves the computer.
+A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt, truncated}`: one prompt (at most 2,000 characters) and the agent's last words in that turn (at most 4,000), with tool work folded into a count of tool calls and of files written or edited. A prompt that ran a skill shows as it was typed (`/skill:name …`), never the skill's own text. `from` is `{kind: "local"}` (typed at the computer) or `{kind: "device", deviceName}`. `truncated` says the prompt or reply was cut. Turns come from the process running the session, or, once it ended, from the ten its file kept (`more` is then false). Tool output never leaves the computer.
 
 ### Summaries
 

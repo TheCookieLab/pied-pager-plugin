@@ -19,6 +19,11 @@ export interface TranscriptEntry {
 		synthetic?: boolean;
 		timestamp?: number;
 	};
+	/** What a `custom_message` entry is, who it speaks for, its words and its extra data. */
+	customType?: string;
+	attribution?: string;
+	content?: unknown;
+	details?: unknown;
 }
 
 /** One prompt and everything the agent did about it, before the next prompt. */
@@ -85,20 +90,46 @@ function filesIn(args: unknown): string[] {
 	return found;
 }
 
+/** A skill as the person ran it. Its instructions stay on the computer. */
+function skillCommand(name: string, args = ""): string {
+	return `/skill:${name} ${args}`.trim();
+}
+
+/** Pi puts a skill's whole text in the user message, with what was typed after it. */
+const PI_SKILL = /^<skill name="([^"]+)" location="[^"]*">\n[\s\S]*?\n<\/skill>(?:\n+([\s\S]+))?$/;
+
+/**
+ * The prompt an entry holds, or undefined when nobody wrote one there. Oh My Pi keeps a `/skill:` command and
+ * a collab guest's prompt as custom messages; extensions add custom messages too, and those aren't prompts.
+ */
+function promptOf(entry: TranscriptEntry): string | undefined {
+	if (entry.type === "message" && entry.message?.role === "user" && !entry.message.synthetic) {
+		const text = messageText(entry.message.content);
+		const skill = PI_SKILL.exec(text);
+		return skill ? skillCommand(skill[1]!, skill[2]) : text;
+	}
+	if (entry.type !== "custom_message" || entry.attribution !== "user") return undefined;
+	if (entry.customType === "collab-prompt") return messageText(entry.content);
+	if (entry.customType !== "skill-prompt") return undefined;
+	const { prompt, name, args } = (entry.details ?? {}) as Record<string, unknown>;
+	const typed = typeof prompt === "string" && prompt.trim() ? prompt.trim() : skillCommand(typeof name === "string" ? name : "", typeof args === "string" ? args : "");
+	return [typed, messageText(blocks(entry.content).filter(block => block.type === "image"))].filter(Boolean).join("\n");
+}
+
 /** The branch's turns, oldest first. Synthetic prompts (auto-continue) stay inside the turn they continue. */
 export function turnsOf(entries: readonly TranscriptEntry[]): Turn[] {
 	const turns: Array<Turn & { fileSet: Set<string> }> = [];
 	let current: (Turn & { fileSet: Set<string> }) | undefined;
 	for (const entry of entries) {
-		if (entry.type !== "message" || !entry.message) continue;
-		const { role, content } = entry.message;
+		const prompt = promptOf(entry);
 		const at = timeOf(entry);
-		if (role === "user" && !entry.message.synthetic) {
-			current = { id: entry.id, prompt: messageText(content), reply: "", tools: [], files: [], startedAt: at, endedAt: at, lastId: entry.id, fileSet: new Set() };
+		if (prompt !== undefined) {
+			current = { id: entry.id, prompt, reply: "", tools: [], files: [], startedAt: at, endedAt: at, lastId: entry.id, fileSet: new Set() };
 			turns.push(current);
 			continue;
 		}
-		if (!current) continue;
+		if (!current || entry.type !== "message" || !entry.message) continue;
+		const { role, content } = entry.message;
 		current.endedAt = at;
 		current.lastId = entry.id;
 		if (role !== "assistant") continue;

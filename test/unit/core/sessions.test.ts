@@ -174,6 +174,30 @@ describe("session tracker", () => {
 		await waitFor(() => seen.at(-1)?.summary === "Added the limiter. Next it runs the gate.");
 	});
 
+	test("a session started with a skill gets its turns, title and summary", async () => {
+		const entries: TranscriptEntry[] = [];
+		const { tracker, store, seen } = setup({ summarize: async () => "Checked the receipts. Next it needs the missing two." });
+		tracker.start(source(entries));
+		tracker.runStart();
+		entries.push({ type: "custom_message", id: "k-1", timestamp: new Date().toISOString(), customType: "skill-prompt", attribution: "user", content: "The skill's text", details: { name: "receipts", prompt: "/skill:receipts just gmail" } });
+		entries.push({ type: "message", id: "a-1", timestamp: new Date().toISOString(), message: { role: "assistant", content: [{ type: "text", text: "Two are missing." }] } });
+		tracker.runEnd();
+		await waitFor(() => seen.at(-1)?.summary === "Checked the receipts. Next it needs the missing two.");
+		expect(seen.at(-1)).toMatchObject({ state: "resting", title: "/skill:receipts just gmail", turns: 1 });
+		expect(tracker.turns("s-1")?.turns[0]).toMatchObject({ prompt: "/skill:receipts just gmail", reply: "Two are missing." });
+		expect(store.load("s-1")?.turns).toHaveLength(1);
+	});
+
+	test("a title leaves out the icons only a terminal font can draw", () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Hi", "Hello");
+		const { tracker } = setup();
+		tracker.start(source(entries, "s-1", "\u{F02AB} GMAIL: Check 📬 receipts"));
+		expect(tracker.sessions()[0]!.title).toBe("GMAIL: Check 📬 receipts");
+		tracker.start(source(entries, "s-2", "\u{F02AB}"));
+		expect(tracker.sessions()[0]!.title).toBe("Hi");
+	});
+
 	test("a question makes it wait; closing it goes back to work", () => {
 		const entries: TranscriptEntry[] = [];
 		prompt(entries, "1", "Hi", "Hello");

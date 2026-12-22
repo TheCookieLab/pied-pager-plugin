@@ -270,7 +270,8 @@ function iso(ms: number): string {
 }
 
 function clipTitle(text: string): string {
-	const flat = text.replace(/\s+/g, " ").trim();
+	// Terminal icon fonts keep their icons in Unicode's private-use areas, which phones draw as an empty box.
+	const flat = text.replace(/\p{Co}/gu, "").replace(/\s+/g, " ").trim();
 	return flat.length <= TITLE_MAX ? flat : `${flat.slice(0, TITLE_MAX - 1).trimEnd()}…`;
 }
 
@@ -603,9 +604,8 @@ export class SessionTracker {
 
 	private titleOf(live: Live, turns: readonly Turn[]): string {
 		const named = live.source.title()?.trim();
-		if (named) return clipTitle(named);
 		const first = turns[0]?.prompt.split("\n").find(line => line.trim())?.trim();
-		return clipTitle(first || live.source.project);
+		return clipTitle(named ?? "") || clipTitle(first ?? "") || clipTitle(live.source.project);
 	}
 
 	private setState(live: Live, state: SessionState, status: string): void {

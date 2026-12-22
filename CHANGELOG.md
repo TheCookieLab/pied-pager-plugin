@@ -2,15 +2,14 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.7.0 - 2026-12-22
 
 - Oh My Pi's own approval prompts reach your iPhone and Apple Watch. When `tools.approvalMode` makes Oh My Pi ask before a tool runs, the same prompt, with the same choices, shows on your devices; answer wherever you are and the terminal's prompt closes. Pied Pager adds no prompts and no rules of its own: in Oh My Pi's default mode nothing asks, so nothing is sent. Needs Oh My Pi 19.4.3 or newer and an app version that shows approvals (answering them there is part of Pied Pager Plus).
 - `/pager log` lists the approvals answered from a device beside the prompts: the tool and the choice, never the command.
-
-## 0.7.0 - 2026-12-22
-
 - Your devices get a banner when a run of 30 seconds or more finishes, and tapping it on iPhone opens that session. Turn it off per device in the app (Computers › Notifications › When a session finishes), or for this computer with `"finishBannerSeconds": 0` in `config.json`. It needs an app version with that switch. `/pager push` shows which devices listen.
 - On your home network, pairing codes leave out addresses that only reach containers on this computer.
+- Sessions you start with a skill (`/skill:name`) show their conversation and get a summary on your devices. The skill shows as you typed it; its instructions stay on this computer.
+- Session titles leave out terminal-font icons, which phones drew as an empty box.
 
 ## 0.6.0 - 2026-12-17
 
