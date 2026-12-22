@@ -19,6 +19,8 @@ import {
 	type PairingOffer,
 	type PairRequest,
 	type PendingRequest,
+	type PlusRequest,
+	type PlusResponse,
 	PROTOCOL_VERSION,
 	type PushTokenRequest,
 	type PushTokenResponse,
@@ -67,7 +69,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts"];
+export const CAPABILITIES = ["sessions", "prompts", "follow"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -688,6 +690,7 @@ export class Hub {
 			"POST /v1/answers",
 			"POST /v1/pairing-codes",
 			"POST /v1/push-token",
+			"POST /v1/plus",
 			"GET /v1/sessions",
 			"POST /v1/prompt-key",
 			"POST /v1/prompts",
@@ -726,6 +729,7 @@ export class Hub {
 		}
 		if (route === "POST /v1/pairing-codes") return this.respond(this.pairingOffer(), time);
 		if (route === "POST /v1/push-token") return this.pushToken(body, device, time);
+		if (route === "POST /v1/plus") return this.plus(body, device, time);
 		if (route === "POST /v1/prompt-key") return this.promptKey(body, device, time);
 		if (route === "POST /v1/prompts") return this.prompt(body, device, time);
 		if (stopOf) return this.stopRun(stopOf[1]!, body, device, time);
@@ -874,6 +878,19 @@ export class Hub {
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
 		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;
 		return this.respond({ registered, hostReady: via !== null, via } satisfies PushTokenResponse, time);
+	}
+
+	/** The device says until when Plus is live on it. */
+	private plus(body: string, device: PairedDevice, time: number): Promise<Response> {
+		let until: unknown;
+		try {
+			until = (JSON.parse(body) as Partial<PlusRequest>).until;
+		} catch {}
+		const at = typeof until === "string" && until.length <= 40 ? Date.parse(until) : Number.NaN;
+		if (until !== null && Number.isNaN(at)) return this.respond({ error: "bad_request" }, time, 400);
+		const kept = until === null ? null : new Date(at).toISOString();
+		this.state.setPlus(device.deviceId, kept);
+		return this.respond({ until: kept } satisfies PlusResponse, time);
 	}
 
 	/** A paired device asks for a fresh one-time code, so it can hand pairing to a companion (its watch). */

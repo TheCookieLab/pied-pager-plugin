@@ -192,7 +192,8 @@ export class PromptGate {
 
 export interface AuditEntry {
 	at: string;
-	kind: "prompt" | "stop" | "approval";
+	/** A `reminder` is Follow through's own, so it names no device. */
+	kind: "prompt" | "stop" | "approval" | "reminder";
 	deviceId: string;
 	device: string;
 	sessionId: string;

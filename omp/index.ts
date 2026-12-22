@@ -13,6 +13,7 @@ import { startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { passApprovals, passesApprovals } from "./approvals";
 import { createAskTool } from "./ask";
+import { ompWindow, trackFollow } from "./follow";
 import { ompSummarizer, trackSessions } from "./sessions";
 import { ompPagerUI } from "./ui";
 
@@ -90,7 +91,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 		handler: async (args, ctx) => {
 			try {
 				const { commands } = await runtime.ready;
-				await commands.run(args, { ui: ompPagerUI(ctx) });
+				await commands.run(args, { ui: ompPagerUI(ctx), window: ompWindow(ctx) });
 			} catch (error) {
 				ctx.ui.notify(runtime.failureText() ?? snagMessage(error), "error");
 			}
@@ -119,5 +120,6 @@ export default function piedPager(pi: ExtensionAPI): void {
 	}
 	pi.on("session_shutdown", () => runtime.shutdown());
 	// After the handlers above, so they run first on each event.
+	trackFollow(pi, runtime);
 	trackSessions(pi, runtime, ctx => (latest = ctx));
 }

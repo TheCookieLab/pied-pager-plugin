@@ -9,8 +9,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { sha256Hex } from "./crypto";
+import { closedFollow, finishFor } from "./follow";
 import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
-import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireSession, WireTurn } from "./protocol";
+import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireFollow, WireSession, WireTurn } from "./protocol";
 import { withLock } from "./state";
 import { activityOf, buildDigest, cleanSummary, fallbackSummary, SUMMARY_INSTRUCTIONS, type TranscriptEntry, type Turn, turnsOf, turnsPage } from "./transcript";
 
@@ -27,6 +28,11 @@ const REMOTE_KEPT = 30;
 /** How long the agent has to refuse a prompt before the receipt says it took it. */
 const ADMIT_WAIT_MS = 400;
 const PROMPT_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** The tests drive real agents over RPC, and list those sessions as if they were windows. */
+export function listsRpc(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.PIED_PAGER_RPC_SESSIONS === "1";
+}
 
 /**
  * Asks a small model for a summary. Resolves to its reply, or undefined when no model is available.
@@ -62,7 +68,7 @@ export interface DevicePrompt {
 export interface SessionFinish {
 	sessionId: string;
 	project: string;
-	/** The first sentence of the agent's last reply. The relay never gets it. */
+	/** The first sentence of the agent's last reply, or "" to leave it out. The relay never gets it. */
 	said: string;
 }
 
@@ -151,12 +157,15 @@ export class SessionStore {
 		return stored?.session?.sessionId === sessionId ? stored : undefined;
 	}
 
-	save(record: StoredSession): void {
+	/** False when it couldn't be written. */
+	save(record: StoredSession): boolean {
 		try {
 			fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 			writeJson(this.file(record.session.sessionId), record);
+			return true;
 		} catch {
-			// A full or read-only disk costs Home › Earlier this session, nothing more.
+			// A full or read-only disk costs Home › Earlier this session, and Follow through its reminder.
+			return false;
 		}
 	}
 
@@ -165,6 +174,8 @@ export class SessionStore {
 		const stored = this.load(session.sessionId);
 		const at = new Date(this.now()).toISOString();
 		const ended: WireSession = { ...(stored?.session ?? session), state: "ended", status: "", canPrompt: false, queued: 0, stateSince: at, lastActivityAt: stored?.session.lastActivityAt ?? session.lastActivityAt };
+		const follow = closedFollow(ended.follow, at);
+		if (follow) ended.follow = follow;
 		this.save({ ...(stored ?? {}), session: ended });
 		return ended;
 	}
@@ -286,6 +297,8 @@ export class SessionTracker {
 	private readonly listeners = new Set<(session: WireSession) => void>();
 	private readonly finishListeners = new Set<(finish: SessionFinish) => void>();
 	private readonly now: () => number;
+	/** Follow through's task in this window: it hears when a device stops the run, and when the session ends. */
+	follower?: { stop(idle: boolean): void; forget(): void };
 	private readonly summaryDelayMs: number;
 	private readonly statusThrottleMs: number;
 
@@ -351,6 +364,9 @@ export class SessionTracker {
 			canPrompt: source.prompts !== undefined,
 			queued: 0,
 		};
+		// A task its window left open never resumes.
+		const follow = closedFollow(stored?.session.follow, iso(now));
+		if (follow) session.follow = follow;
 		this.live = { source, session, summaryKey: stored?.summaryKey, questions: new Set(), lastTurns: turns, remote: stored?.remote ?? [], lastEmit: 0, held: false };
 		session.title = this.titleOf(this.live, turns);
 		this.save(turns);
@@ -425,6 +441,23 @@ export class SessionTracker {
 		else if (live.session.state === "waiting") this.setState(live, "working", "thinking");
 	}
 
+	/** The task `/pager follow` watches here, or how the last one ended. */
+	follow(): WireFollow | undefined {
+		return this.live?.session.follow;
+	}
+
+	/** Change what devices hear about it, and keep it on disk. False when it couldn't be saved. */
+	setFollow(follow: WireFollow | undefined): boolean {
+		const live = this.live;
+		if (!live) return false;
+		if (follow) live.session.follow = follow;
+		else delete live.session.follow;
+		const turns = this.readTurns(live.source);
+		const saved = turns.length > 0 && this.saveRecord(live, turns);
+		this.emit();
+		return saved;
+	}
+
 	/** The session was renamed. */
 	retitle(): void {
 		const live = this.live;
@@ -440,6 +473,7 @@ export class SessionTracker {
 		const live = this.live;
 		if (!live) return;
 		this.live = undefined;
+		this.follower?.forget();
 		this.cancelSummary(live);
 		clearTimeout(live.finishTimer);
 		clearTimeout(live.statusTimer);
@@ -455,6 +489,8 @@ export class SessionTracker {
 		live.session.canPrompt = false;
 		live.session.queued = 0;
 		live.session.stateSince = iso(now);
+		const follow = closedFollow(live.session.follow, iso(now));
+		if (follow) live.session.follow = follow;
 		// No model call can finish now; the agent's own last words stand in for a missing summary.
 		if (!live.session.summary) live.session.summary = fallbackSummary(turns);
 		this.saveRecord(live, turns);
@@ -535,6 +571,7 @@ export class SessionTracker {
 			port.abort();
 			port.notify(`📟 ${device.deviceName} stopped this run.`);
 		}
+		this.follower?.stop(idle);
 		this.audit(live, { kind: "stop", deviceId: device.deviceId, device: device.deviceName, outcome: idle ? "idle" : "stopped" });
 		return { status: idle ? "idle" : "stopped", sessionId, at: iso(this.now()) };
 	}
@@ -653,8 +690,8 @@ export class SessionTracker {
 		if (this.live && turns.length > 0) this.saveRecord(this.live, turns);
 	}
 
-	private saveRecord(live: Live, turns: readonly Turn[]): void {
-		this.options.store.save({
+	private saveRecord(live: Live, turns: readonly Turn[]): boolean {
+		return this.options.store.save({
 			session: live.session,
 			summaryKey: live.summaryKey,
 			turns: turnsPage(turns.slice(-STORED_TURNS), undefined, this.senderOf(live, turns)).turns,
@@ -683,12 +720,15 @@ export class SessionTracker {
 		const { runAt, stopped } = live;
 		// Settling can be reported twice; the first one counts.
 		if (runAt === undefined) return;
+		const how = finishFor(live.session.follow, runAt);
+		// A followed task is one run, from its first start to its outcome.
+		if (how === "hold") return;
 		live.runAt = undefined;
 		live.stopped = undefined;
 		clearTimeout(live.finishTimer);
 		const least = this.options.finishBannerSeconds?.() ?? 0;
-		if (least <= 0 || stopped || this.now() - runAt < least * 1000) return;
-		const finish: SessionFinish = { sessionId: live.source.sessionId, project: live.source.project, said: fallbackSummary(turns) };
+		if (how === "quiet" || least <= 0 || stopped || this.now() - runAt < least * 1000) return;
+		const finish: SessionFinish = { sessionId: live.source.sessionId, project: live.source.project, said: how === "neutral" ? "" : fallbackSummary(turns) };
 		live.finishTimer = setTimeout(() => {
 			// A question since then has its own banner, and work since then isn't finished.
 			if (this.live !== live || live.session.state !== "resting") return;

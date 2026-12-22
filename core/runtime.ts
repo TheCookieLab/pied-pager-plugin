@@ -3,7 +3,9 @@
  * this process's request book, the bridge to the computer's hub, and `/pager`.
  */
 import { PagerCommands } from "./commands";
+import { Follower } from "./follow";
 import { Bridge } from "./hub";
+import { appendAudit } from "./prompts";
 import { RequestBook } from "./requests";
 import { SessionStore, type Summarize, SessionTracker } from "./sessions";
 import { HostState } from "./state";
@@ -16,6 +18,8 @@ export interface PagerRuntime {
 	commands: PagerCommands;
 	/** This process's main session, as devices list it. */
 	sessions: SessionTracker;
+	/** The task `/pager follow` watches in this window. */
+	follower: Follower;
 	/** Keeps the npm install current. */
 	updater: Updater;
 }
@@ -50,11 +54,21 @@ export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 			backfill: () => state.devices().length > 0,
 			finishBannerSeconds: () => state.finishBannerSeconds(),
 		});
+		const follower = new Follower({
+			session: sessions,
+			plus: () => state.plusLive(),
+			onReminder: () => {
+				const session = sessions.sessions()[0];
+				// That it happened and where, never the command.
+				appendAudit(state.home, { at: new Date().toISOString(), kind: "reminder", deviceId: "", device: "", sessionId: session?.sessionId ?? "", ...(session ? { project: session.project } : {}), outcome: "reminded" });
+			},
+		});
+		sessions.follower = follower;
 		// A session waits while one of its questions is open.
 		book.subscribe(request => sessions.question(request.origin.sessionId, request.requestId, request.state === "open"));
 		const bridge = await Bridge.create(state, book, { sessions });
 		const updater = new Updater({ harness: options.harness, home: state.home, mode: () => state.updatesMode() });
-		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater), sessions, updater };
+		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater, follower), sessions, follower, updater };
 	})();
 	let loaded: PagerRuntime | undefined;
 	let failure: unknown;

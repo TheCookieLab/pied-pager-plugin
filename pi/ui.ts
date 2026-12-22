@@ -14,6 +14,7 @@ export function piPagerUI(ctx: Pick<ExtensionContext, "ui" | "mode"> & Partial<P
 			else if (ctx.mode === "tui") ctx.ui.setWidget(key, () => ({ render: width => wrapLines(lines, width), invalidate() {} }), { placement: "aboveEditor" });
 			else ctx.ui.setWidget(key, [...lines], { placement: "aboveEditor" });
 		},
+		confirm: (title, message) => ctx.ui.confirm(title, message),
 		// Only the terminal has keys.
 		onEscape:
 			ctx.mode === "tui"

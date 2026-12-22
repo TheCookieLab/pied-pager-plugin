@@ -6,12 +6,13 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { RuntimeHandle } from "../core/runtime";
 import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { listsRpc } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 
 /** Only the terminal: print, JSON and RPC runs have nobody at the keyboard. */
 export function listsSession(ctx: ExtensionContext): boolean {
-	return ctx.hasUI && ctx.mode === "tui";
+	return ctx.hasUI && (ctx.mode === "tui" || (ctx.mode === "rpc" && listsRpc()));
 }
 
 /**
@@ -106,10 +107,14 @@ export function trackSessions(pi: ExtensionAPI, runtime: () => RuntimeHandle, re
 	pi.on("agent_start", (_event, ctx) => {
 		if (!listsSession(ctx)) return;
 		remember(ctx);
+		runtime().current()?.follower.runStarted();
 		tracker()?.runStart();
 	});
-	pi.on("agent_settled", (_event, ctx) => {
-		if (listsSession(ctx)) tracker()?.runEnd();
+	pi.on("agent_settled", async (event, ctx) => {
+		if (!listsSession(ctx)) return;
+		const follower = runtime().current()?.follower;
+		if (follower?.active && !(await follower.settled({ aborted: event.aborted, continues: ctx.hasPendingMessages() }))) return;
+		tracker()?.runEnd();
 	});
 	pi.on("tool_execution_start", (event, ctx) => {
 		if (listsSession(ctx)) tracker()?.tool(event.toolName, event.args);

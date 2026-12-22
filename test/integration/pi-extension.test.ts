@@ -36,13 +36,18 @@ test("the Pi extension registers ask and /pager, starts lazily, and shuts down c
 		expect(tools.map(tool => tool.name)).toEqual(["ask"]);
 		expect([...commands.keys()]).toEqual(["pager"]);
 		expect([...handlers.keys()].sort()).toEqual([
+			"agent_before_settle",
 			"agent_settled",
 			"agent_start",
+			"before_agent_start",
+			"message_start",
 			"session_info_changed",
 			"session_shutdown",
 			"session_start",
+			"tool_call",
 			"tool_execution_end",
 			"tool_execution_start",
+			"tool_result",
 		]);
 		// Loading alone touches nothing on disk.
 		expect(fs.readdirSync(home)).toEqual(["config.json"]);

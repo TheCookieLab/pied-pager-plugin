@@ -302,7 +302,7 @@ describe("what leaves the computer", () => {
 		await window.handlers.get("session_start")![0]!({} as never, window.ctx as never);
 		const base = `https://127.0.0.1:${port}`;
 		const host = (await hostFetch(`${base}/v1/host`).then(response => response.json())) as { hostPublicKey: string; remoteApprovals: boolean; capabilities: string[] };
-		expect(host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "approvals"] });
+		expect(host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "follow", "approvals"] });
 		phone.hostPublicKey = host.hostPublicKey;
 		const stream = await streamOf(phone, base);
 
@@ -432,7 +432,7 @@ describe("apps and computers that don't do approvals", () => {
 		await bridge.start();
 		const base = bridge.urls()[0]!;
 		const host = () => hostFetch(`${base}/v1/host`).then(response => response.json()) as Promise<{ remoteApprovals: boolean; capabilities: string[] }>;
-		expect(await host()).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts"] });
+		expect(await host()).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts", "follow"] });
 
 		const phone = await pairedDevice(state, base);
 		const stream = await streamOf(phone, base);
@@ -442,7 +442,7 @@ describe("apps and computers that don't do approvals", () => {
 		const follower = await agent(state);
 		expect(follower.bridge.status().role).toBe("follower");
 		const on = (await stream.next("host")) as Extract<HostEvent, { type: "host" }>;
-		expect(on.host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "approvals"] });
+		expect(on.host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "follow", "approvals"] });
 		expect(await host()).toMatchObject({ remoteApprovals: true });
 
 		// Its prompts travel through the leader like its questions do.
@@ -454,7 +454,7 @@ describe("apps and computers that don't do approvals", () => {
 		const before = stream.events.length;
 		follower.bridge.stop();
 		const off = (await stream.next("host", before)) as Extract<HostEvent, { type: "host" }>;
-		expect(off.host).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts"] });
+		expect(off.host).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts", "follow"] });
 		expect(await host()).toMatchObject({ remoteApprovals: false });
 		// An app from before approvals never hears the new event.
 		expect(plain.events.map(event => event.type)).toEqual(["snapshot"]);
@@ -464,7 +464,7 @@ describe("apps and computers that don't do approvals", () => {
 		for (const options of [{ old: true }, { hasUI: false }] satisfies WindowOptions[]) {
 			const { window, base, stream, book } = await setup(options);
 			expect(passesApprovals(window.ctx)).toBe(false);
-			expect(await hostFetch(`${base}/v1/host`).then(response => response.json())).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts"] });
+			expect(await hostFetch(`${base}/v1/host`).then(response => response.json())).toMatchObject({ remoteApprovals: false, capabilities: ["sessions", "prompts", "follow"] });
 			const call = window.run(COMMAND);
 			if (options.hasUI === false) {
 				// Nobody can see the prompt, so Oh My Pi refuses the call itself.

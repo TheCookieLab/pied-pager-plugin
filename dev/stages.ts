@@ -8,15 +8,19 @@
  *
  * Dev-only: `dev/` is left out of the npm package.
  */
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { uuidv7 } from "../core/crypto";
+import { Follower, followTarget } from "../core/follow";
 import { Bridge } from "../core/hub";
 import type { PendingRequest } from "../core/protocol";
 import { type ApnsMessage, describeFailure, finishedMessage, type PushResult, type PushSender, questionMessage, RELAY_CREDENTIAL, RelayClient, relayRequest } from "../core/push";
 import { RequestBook } from "../core/requests";
+import { SessionStore, SessionTracker } from "../core/sessions";
 import { HostState } from "../core/state";
+import type { TranscriptEntry } from "../core/transcript";
 import { runScenarios, type ScenarioResult } from "./runner";
 import { type Scenario, SCENARIOS } from "./scenarios";
 import { SimDevice } from "./sim-device";
@@ -77,7 +81,10 @@ export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: 
 	const state = await throwawayHost();
 	const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
 	const sender = new RecordingSender();
-	const bridge = await Bridge.create(state, book, { pushSender: () => sender, timing: { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10 } });
+	// Moves on by hand, so a followed task counts as long enough for a finish banner.
+	const clock = { ahead: 0 };
+	const sessions = new SessionTracker({ store: new SessionStore(state.home), finishBannerSeconds: () => 30, summaryDelayMs: 10, statusThrottleMs: 0, now: () => Date.now() + clock.ahead });
+	const bridge = await Bridge.create(state, book, { sessions, pushSender: () => sender, timing: { pairPollMs: 10, welcomeWaitMs: 50, badgeDebounceMs: 10 } });
 	const device = await SimDevice.create();
 	let answering = true;
 	try {
@@ -97,7 +104,7 @@ export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: 
 
 		// Push sign-up, as the app does it once notifications are allowed (the relay stands in here).
 		const credential = `ppr1.${"0".repeat(32)}.${"A".repeat(43)}`;
-		const pushToken = await device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: "ab".repeat(32), environment: "development", topic: "com.thecookielab.piedpager", relay: credential }));
+		const pushToken = await device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: "ab".repeat(32), environment: "development", topic: "com.thecookielab.piedpager", relay: credential, finished: true }));
 		checks.push(check("registers the device for push banners", pushToken.status === 200 && pushToken.body.registered === true && pushToken.signed, JSON.stringify(pushToken.body)));
 
 		await device.listen(base);
@@ -126,12 +133,14 @@ export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: 
 
 		checks.push(...(await deviceSawChecks(device, results)));
 		checks.push(...(await protocolChecks(base, book, device, stranger)));
+		checks.push(...(await followChecks(base, state, sessions, clock, device, sender)));
 		checks.push(check("every event's signature checks out", device.badSignatures === 0, `${device.badSignatures} bad`));
 		checks.push(...privacyChecks(sender.sent, results, state));
 		return { scenarios: results, checks };
 	} finally {
 		answering = false;
 		device.close();
+		sessions.dispose();
 		bridge.stop();
 		book.endAll();
 		fs.rmSync(state.home, { recursive: true, force: true });
@@ -220,11 +229,91 @@ async function protocolChecks(base: string, book: RequestBook, device: SimDevice
 	return checks;
 }
 
+/**
+ * Follow through as the device sees it, with a real Git project and a stand-in for the agent: a late edit that
+ * one reminder puts right, then a recheck that fails after an answer.
+ */
+async function followChecks(base: string, state: HostState, sessions: SessionTracker, clock: { ahead: number }, device: SimDevice, sender: RecordingSender): Promise<Check[]> {
+	const checks: Check[] = [];
+	const work = fs.mkdtempSync(path.join(state.home, "csv-import-"));
+	const edit = (text: string) => fs.writeFileSync(path.join(work, "csv.js"), text);
+	fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "csv-import", scripts: { test: "node --test" } }));
+	edit("// start\n");
+	for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=e2e", "-c", "user.email=e2e@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "start"]]) execFileSync("git", args, { cwd: work });
+
+	const before = await device.call(base, "POST", "/v1/plus", JSON.stringify({ until: null }));
+	const refused = !state.plusLive();
+	const until24h = new Date(Date.now() + 86_400_000).toISOString();
+	const plus = await device.call(base, "POST", "/v1/plus", JSON.stringify({ until: until24h }));
+	checks.push(check("the device says how long Plus lasts", before.status === 200 && refused && plus.body.until === until24h && state.plusLive(), JSON.stringify(plus.body)));
+
+	const target = await followTarget(work);
+	if (typeof target === "string") return [...checks, check("follows a Git project", false, target)];
+	const follower = new Follower({ session: sessions, plus: () => state.plusLive() });
+	sessions.follower = follower;
+	const entries: TranscriptEntry[] = [];
+	sessions.start({ sessionId: "e2e-follow", agent: "omp", project: "csv-import", title: () => "CSV imports", entries: () => entries });
+
+	let calls = 0;
+	const npmTest = async (reading: "passed" | "failed") => {
+		const id = `call-${++calls}`;
+		await follower.commandStarted(id, "npm test", work);
+		await follower.commandEnded(id, reading);
+	};
+	const begin = async (words: string) => {
+		follower.start(target, false);
+		await follower.opening();
+		entries.push({ type: "message", id: `u-${entries.length}`, timestamp: new Date().toISOString(), message: { role: "user", content: words } });
+		follower.runStarted();
+		follower.prompted();
+		sessions.runStart();
+	};
+	const stopping = () => follower.stopping({ continues: false, otherOwner: false });
+	const settle = async () => {
+		clock.ahead += 60_000;
+		await follower.settled({ aborted: false, continues: false });
+		sessions.runEnd();
+	};
+	/** What the stream last said about the session, once the task ended. */
+	const outcome = () =>
+		until(() => {
+			const seen = device.events.findLast(event => event.type === "session" && event.session.sessionId === "e2e-follow");
+			return seen?.type === "session" && seen.session.state === "resting" && seen.session.follow?.state !== "following" ? seen.session.follow : undefined;
+		});
+	const finishes = () => sender.sent.filter(push => push.kind === "finished").length;
+
+	await begin("Quoted commas break imports. Fix that and run npm test.");
+	await npmTest("passed");
+	edit("// a late edit\n");
+	const reminder = await stopping();
+	await npmTest("passed");
+	const second = await stopping();
+	await settle();
+	const passed = await outcome();
+	checks.push(check("a late edit gets one reminder", reminder !== undefined && second === undefined));
+	checks.push(check("the rerun's pass reaches the device", passed?.state === "passed" && passed.steps.join() === "checked,changed,reminded,rechecked", JSON.stringify(passed)));
+	await sleep(100);
+	checks.push(check("a pass sends no banner", finishes() === 0, `${finishes()} sent`));
+
+	await begin("Use semicolons as the separator.");
+	await npmTest("passed");
+	await follower.answered();
+	edit("// a bug\n");
+	await npmTest("failed");
+	const nagged = await stopping();
+	await settle();
+	const failed = await outcome();
+	checks.push(check("a failing recheck reaches the device as a failure after the answer", failed?.state === "failed" && failed.afterAnswer && nagged === undefined, JSON.stringify(failed)));
+	await until(() => (finishes() > 0 ? true : undefined));
+	checks.push(check("a failing recheck sends one banner", finishes() === 1, `${finishes()} sent`));
+	return checks;
+}
+
 /** The relay must never learn the question, the answer, the project or the computer's name. */
 function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[], state: HostState): Check[] {
 	const questions = sent.filter(push => push.kind === "question");
 	const text = JSON.stringify(sent);
-	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper"];
+	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper", "csv-import", "Quoted commas", "npm test"];
 	const leaked = secrets.filter(secret => text.includes(secret));
 	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId", "sessionRef"]);
 	const extra = [...new Set(sent.flatMap(push => Object.keys(push)).filter(key => !allowed.has(key)))];

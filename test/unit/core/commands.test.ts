@@ -1,10 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../../core/commands";
-import type { PagerBridge } from "../../../core/commands";
+import type { PagerBridge, PagerWindow } from "../../../core/commands";
+import { Follower } from "../../../core/follow";
+import { appendAudit } from "../../../core/prompts";
+import type { WireFollow } from "../../../core/protocol";
 import { RequestBook } from "../../../core/requests";
 import type { HostState } from "../../../core/state";
 import { ompPagerUI } from "../../../omp/ui";
-import { FAST_TIMING, testState, waitFor } from "../../helpers";
+import { FAST_TIMING, tempHome, testState, waitFor } from "../../helpers";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -335,7 +341,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "log", "update ", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "follow ", "log", "update ", "help"]);
 		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
 		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
 		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
@@ -428,6 +434,73 @@ describe("/pager", () => {
 	});
 });
 
+describe("/pager follow", () => {
+	async function followSetup(options: { problem?: PagerWindow["followProblem"]; plus?: boolean; answer?: boolean; script?: string; running?: boolean } = {}) {
+		const state = await testState();
+		const plusUntil = new Date(Date.now() + 60_000).toISOString();
+		state.addDevice({ deviceId: "3f2a91c0-1111-4111-8111-111111111111", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString(), ...((options.plus ?? true) ? { plusUntil } : {}) });
+		const cwd = fs.realpathSync(tempHome());
+		execFileSync("git", ["init", "-q"], { cwd });
+		fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ scripts: { test: options.script ?? "bun test" } }));
+		let wire: WireFollow | undefined;
+		const session = { follow: () => wire, setFollow: (follow: WireFollow | undefined) => ((wire = follow), true) };
+		const follower = new Follower({ session, plus: () => state.plusLive() });
+		const commands = new PagerCommands(state, new RequestBook({ hostId: "h", hostName: "Test Mac" }), fakeBridge(), FAST_TIMING, undefined, follower);
+		const notes: string[] = [];
+		const asked: string[] = [];
+		const ui = { notify: (text: string) => void notes.push(text), setPanel: () => {}, confirm: async (title: string, message: string) => (asked.push(`${title}\n${message}`), options.answer ?? true) };
+		const window: PagerWindow = { cwd, running: () => options.running ?? false, followProblem: options.problem };
+		return { cwd, follower, notes, asked, run: (args: string) => commands.run(args, { ui, window }) };
+	}
+
+	test("asks first, naming the check and the folder, then waits for the next prompt", async () => {
+		const { cwd, follower, notes, asked, run } = await followSetup();
+		await run("follow");
+		expect(asked).toEqual([`🧭 Follow npm test in ${cwd}?\nIf the agent stops without a current result, I'll remind it once. That can cost one extra agent turn.`]);
+		expect(follower.folder).toBe(cwd);
+		expect(follower.active).toBe(false);
+		await run("follow");
+		expect(notes.at(-1)).toContain("Ready to follow npm test");
+		expect(asked).toHaveLength(1);
+		await run("follow off");
+		expect(notes.at(-1)).toStartWith("👋");
+		expect(follower.folder).toBeUndefined();
+		await run("follow off");
+		expect(notes.at(-1)).toStartWith("Nothing is being followed");
+	});
+
+	test("joins a run that is going", async () => {
+		const { follower, notes, run } = await followSetup({ running: true });
+		await run("follow");
+		expect(follower.active).toBe(true);
+		await run("follow");
+		expect(notes.at(-1)).toStartWith("🧭 Following npm test");
+	});
+
+	test.each([
+		["a no", { answer: false }, "👍 Not following anything", 1],
+		["no Plus", { plus: false }, "is part of Plus", 0],
+		["no test script", { script: 'echo "Error: no test specified" && exit 1' }, "has no test script", 0],
+		["a window devices don't list", { problem: "unlisted" as const }, "needs an agent window", 0],
+		["an agent without the hook", { problem: "old_agent" as const }, "Update it", 0],
+	])("%s starts nothing and says what to do", async (_name, options, says, dialogs) => {
+		const { follower, notes, asked, run } = await followSetup(options);
+		await run("follow");
+		expect(notes.at(-1)).toContain(says);
+		expect(asked).toHaveLength(dialogs);
+		expect(follower.folder).toBeUndefined();
+	});
+
+	test("the log names a reminder without the command", async () => {
+		const state = await testState();
+		appendAudit(state.home, { at: new Date().toISOString(), kind: "reminder", deviceId: "", device: "", sessionId: "s", project: "proj", outcome: "reminded" });
+		const { ctx, notes } = fakeUi();
+		await new PagerCommands(state, new RequestBook({ hostId: "h", hostName: "Test Mac" }), fakeBridge(), FAST_TIMING).run("log", ctx);
+		expect(notes[0]!.text).toContain("This computer → proj · reminded the agent to run its tests again");
+		expect(notes[0]!.text).not.toContain("npm");
+	});
+});
+
 describe("/pager copy", () => {
 	test("says when a device paired in words, not dates, for the first week", () => {
 		const now = new Date(2026, 11, 9, 15, 0);
@@ -443,7 +516,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(13);
+		expect(rows.length).toBe(14);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});

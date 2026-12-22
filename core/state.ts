@@ -97,6 +97,8 @@ export interface PairedDevice {
 	push?: PushRegistration;
 	/** Pairing again replaces the whole record, so it drops this too. */
 	prompts?: PromptGrant;
+	/** Plus is live on this device until then, as its app last said. */
+	plusUntil?: string;
 }
 
 /** An APNs auth key (`AuthKey_<keyId>.p8`) and the Apple Developer team it belongs to. */
@@ -352,6 +354,21 @@ export class HostState {
 			const { push: _old, ...rest } = device;
 			return { devices: devices.map(existing => (existing === device ? { ...rest, ...(push ? { push } : {}) } : existing)), result: true };
 		});
+	}
+
+	/** Remember until when Plus is live on a device; null forgets it. Returns whether the device exists. */
+	setPlus(deviceId: string, until: string | null): boolean {
+		return this.updateDevices(devices => {
+			const device = devices.find(existing => existing.deviceId === deviceId);
+			if (!device || (device.plusUntil ?? null) === until) return { result: device !== undefined };
+			const { plusUntil: _old, ...rest } = device;
+			return { devices: devices.map(existing => (existing === device ? { ...rest, ...(until ? { plusUntil: until } : {}) } : existing)), result: true };
+		});
+	}
+
+	/** Whether Plus is live on any paired device. */
+	plusLive(now = Date.now()): boolean {
+		return this.devices().some(device => device.plusUntil !== undefined && Date.parse(device.plusUntil) > now);
 	}
 
 	/**

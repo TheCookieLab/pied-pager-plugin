@@ -162,7 +162,7 @@ function closed(stream: EventStream, requestId: string) {
 describe("a real Oh My Pi asking before a shell command", () => {
 	test("approve it from the phone: the terminal's menu closes and the command runs", async () => {
 		const { omp, phone, baseUrl } = await OmpProcess.start("always-ask");
-		expect(omp.host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "approvals"] });
+		expect(omp.host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "follow", "approvals"] });
 		const stream = await listen(phone, baseUrl);
 		omp.send({ id: "go", type: "prompt", message: "Run it" });
 

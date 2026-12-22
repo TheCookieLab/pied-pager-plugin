@@ -116,6 +116,14 @@ function promptOf(entry: TranscriptEntry): string | undefined {
 	return [typed, messageText(blocks(entry.content).filter(block => block.type === "image"))].filter(Boolean).join("\n");
 }
 
+/** Whether a live message is somebody's prompt, by the same rule as {@link turnsOf}. */
+export function isPrompt(message: unknown): boolean {
+	const { role, customType, attribution } = (message ?? {}) as Record<string, string | undefined>;
+	// Oh My Pi delivers another agent's words as a user message too.
+	if (role === "user") return attribution !== "agent" && !(message as { synthetic?: boolean }).synthetic;
+	return role === "custom" && attribution === "user" && (customType === "skill-prompt" || customType === "collab-prompt");
+}
+
 /** The branch's turns, oldest first. Synthetic prompts (auto-continue) stay inside the turn they continue. */
 export function turnsOf(entries: readonly TranscriptEntry[]): Turn[] {
 	const turns: Array<Turn & { fileSet: Set<string> }> = [];

@@ -61,6 +61,7 @@ A code works once and expires after 10 minutes. Every wrong code costs every ope
 | `POST /v1/answers` | signed | `Receipt` |
 | `POST /v1/pairing-codes` | signed | `PairingOffer`, a fresh one-time code for a companion device |
 | `POST /v1/push-token` | signed | `{registered, hostReady}`, below |
+| `POST /v1/plus` | signed | `{until}`, see [Follow through](#follow-through) |
 | `GET /v1/sessions` | signed | `{host, sessions: WireSession[]}`, below |
 | `GET /v1/sessions/{id}/turns[?before=turnId]` | signed | `{sessionId, turns: WireTurn[], more}`, ten a page, newest first; `404 unknown_session` |
 | `POST /v1/prompt-key` | signed | `PromptingStatus`, below |
@@ -69,7 +70,7 @@ A code works once and expires after 10 minutes. Every wrong code costs every ope
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -170,6 +171,22 @@ A `WireSession` is `{sessionId, agent, title, project, state, status, stateSince
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
 
 A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt, truncated}`: one prompt (at most 2,000 characters) and the agent's last words in that turn (at most 4,000), with tool work folded into a count of tool calls and of files written or edited. A prompt that ran a skill shows as it was typed (`/skill:name …`), never the skill's own text. `from` is `{kind: "local"}` (typed at the computer) or `{kind: "device", deviceName}`. `truncated` says the prompt or reply was cut. Turns come from the process running the session, or, once it ended, from the ten its file kept (`more` is then false). Tool output never leaves the computer.
+
+### Follow through
+
+With the `follow` capability a session may carry `follow`, the task `/pager follow` watches or how the last one ended:
+
+`{followId, state, reason?, steps, afterAnswer, at}`
+
+- `state`: `following` until the run settles, then `passed`, `failed` or `unconfirmed`. A pass or failure is about the files as they were when the agent stopped.
+- `reason`, only with `unconfirmed`: `not_run`, `outdated` (files changed after the last result), `changed_during`, `timed_out`, `interrupted`, `compare_failed`, `stopped` or `window_closed`.
+- `steps`: the latest position of `answered`, `changed`, `checked`, `reminded` and `rechecked`, in order.
+- `afterAnswer`: the last check started after the last accepted answer.
+- `at`: when `state` was set.
+
+It goes away with the next prompt. A device that meets a state or reason it doesn't know shows the tests as unconfirmed, without a reason. The command, folders, exit codes, job ids and file fingerprints never leave the computer.
+
+Starting it takes Plus. A device posts `POST /v1/plus` with `{until}` when it connects and when that changes: the ISO 8601 time its Plus lasts until, or null without Plus. The computer keeps the date with the pairing. Anything else is refused with 400.
 
 ### Summaries
 

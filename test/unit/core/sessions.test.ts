@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { WireSession } from "../../../core/protocol";
+import type { WireFollow, WireSession } from "../../../core/protocol";
 import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize } from "../../../core/sessions";
 import type { TranscriptEntry } from "../../../core/transcript";
 import { tempHome, waitFor } from "../../helpers";
@@ -43,6 +43,94 @@ function setup(options: { summarize?: Summarize; summariesOn?: boolean; backfill
 	tracker.subscribe(session => seen.push(session));
 	return { home, store, tracker, seen, calls };
 }
+
+describe("a followed task", () => {
+	const wire = (state: WireFollow["state"], at: number, reason?: WireFollow["reason"]): WireFollow => ({ followId: "f", state, ...(reason ? { reason } : {}), steps: ["reminded"], afterAnswer: false, at: new Date(at).toISOString() });
+
+	function long() {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Fix it", "All tests pass.");
+		let now = Date.parse("2026-12-22T09:00:00Z");
+		const store = new SessionStore(tempHome(), () => now);
+		const tracker = new SessionTracker({ store, finishBannerSeconds: () => 30, summaryDelayMs: 5, now: () => now });
+		trackers.push(tracker);
+		const finishes: SessionFinish[] = [];
+		tracker.subscribeFinishes(finish => finishes.push(finish));
+		tracker.start(source(entries));
+		return { tracker, store, finishes, wait: (seconds: number) => (now += seconds * 1000), now: () => now };
+	}
+
+	test("is one run for its banner, which never quotes the agent", async () => {
+		const { tracker, finishes, wait, now } = long();
+		tracker.runStart();
+		tracker.setFollow(wire("following", now()));
+		wait(20);
+		tracker.runEnd();
+		await Bun.sleep(30);
+		expect(finishes).toEqual([]);
+		tracker.runStart();
+		wait(15);
+		tracker.setFollow(wire("failed", now()));
+		tracker.runEnd();
+		await Bun.sleep(30);
+		expect(finishes).toEqual([{ sessionId: "s-1", project: "pied-pager", said: "" }]);
+	});
+
+	test.each([["passed", undefined], ["unconfirmed", "stopped"]] as const)("%s (%s) sends none, and the next run is ordinary", async (state, reason) => {
+		const { tracker, finishes, wait, now } = long();
+		tracker.runStart();
+		wait(60);
+		tracker.setFollow(wire(state, now(), reason));
+		tracker.runEnd();
+		await Bun.sleep(30);
+		expect(finishes).toEqual([]);
+		wait(1);
+		tracker.runStart();
+		wait(60);
+		tracker.runEnd();
+		await Bun.sleep(30);
+		expect(finishes).toHaveLength(1);
+		expect(finishes[0]!.said).toBe("All tests pass.");
+	});
+
+	test("never resumes: closing, crashing and reopening all leave it unconfirmed", () => {
+		const { tracker, store, now } = long();
+		tracker.runStart();
+		expect(tracker.setFollow(wire("following", now()))).toBe(true);
+		// The process died here. What it saved is what the next window finds.
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Fix it", "Working.");
+		const reopened = new SessionTracker({ store });
+		trackers.push(reopened);
+		reopened.start(source(entries));
+		expect(reopened.follow()).toMatchObject({ state: "unconfirmed", reason: "window_closed", steps: ["reminded"] });
+
+		tracker.setFollow(wire("following", now()));
+		tracker.end();
+		expect(store.load("s-1")?.session.follow).toMatchObject({ state: "unconfirmed", reason: "window_closed" });
+	});
+
+	test("a disk that can't be written says so", () => {
+		const { tracker, store, now } = long();
+		fs.rmSync(store.dir, { recursive: true, force: true });
+		fs.writeFileSync(store.dir, "");
+		expect(tracker.setFollow(wire("following", now()))).toBe(false);
+	});
+
+	test("a device's Stop reaches it, also between runs", () => {
+		const { tracker } = long();
+		const stops: boolean[] = [];
+		tracker.follower = { stop: idle => stops.push(idle), forget: () => {} };
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "2", "Go", "Going.");
+		let idle = false;
+		tracker.start({ ...source(entries, "s-2"), prompts: { send: async () => {}, isIdle: () => idle, abort: () => {}, notify: () => {} } });
+		tracker.stop("s-2", { deviceId: "d", deviceName: "iPhone" });
+		idle = true;
+		tracker.stop("s-2", { deviceId: "d", deviceName: "iPhone" });
+		expect(stops).toEqual([false, true]);
+	});
+});
 
 describe("finish banners", () => {
 	const DELAY = 5;

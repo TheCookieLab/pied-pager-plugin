@@ -91,7 +91,8 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
-| `/pager log` | The last prompts that came from your devices, any that were refused, and the approvals answered from a device. |
+| `/pager follow` | Plus: sees `npm test` through the agent's last edit, for one task ([more](#follow-through)). `off` ends it. |
+| `/pager log` | The last prompts that came from your devices, any that were refused, the approvals answered from a device, and Follow through's reminders. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
@@ -129,6 +130,23 @@ Pied Pager only mirrors. It never adds a prompt, never hides one, and keeps no l
 ### Sessions on your phone
 
 Your devices also list every OMP and Pi window's session, with what it's doing ("running tests, 2 min") and a two-sentence summary of where it stands. When a run settles, a small model writes the summary from a short digest: the prompts, the agent's last reply and the names of tools and files, never tool output. On OMP that's your `tiny` role (or `smol`); on Pi, the cheapest model you're signed in to for that session's provider. Set `"summaryModel": "provider/id"` in `config.json` to pick one, or `/pager summaries off` to make no calls at all (rows then show the first sentence of the agent's last reply). A summary costs a fraction of a cent, and there are at most 200 a day.
+
+### Follow through
+
+Agents often edit once more after a green test run, then stop. `/pager follow` watches `npm test` for one task, so the last result is about the files as the agent leaves them. Part of Pied Pager Plus; the app tells this computer how long yours lasts.
+
+Run it before your prompt (or while the agent works) and confirm. Then:
+
+- A pass that is still current when the agent stops stays quiet.
+- A missing or outdated result gets the same agent reminded, once per task. That can cost one extra turn. Nothing is reminded after a failure, a new prompt, a refused permission or Stop, or while a goal or loop has the agent.
+- How it ended shows in Session on your iPhone. A failure or an unconfirmed result also sends the ordinary finish banner.
+
+What counts is a plain `npm test` (or `npm t`, `npm run test`) in the folder you confirmed, run by the agent itself. A pipe such as `npm test | tail` hides a failure, so it doesn't count. The folder needs a `test` script and a Git repository without submodules, because Git is how changes are noticed:
+
+- Files your tests write look like a change during the run unless Git ignores them. Put coverage and the like in `.gitignore`.
+- Ignored files aren't compared, so a changed `.env` or `node_modules` can leave a pass looking current.
+
+Commands, folders and file contents stay on this computer. Your devices get the outcome, its reason and the steps ("changed", "checked").
 
 ### Prompts from your iPhone
 
@@ -204,6 +222,10 @@ Tests are split by what they touch. `test/unit` runs in-process against fakes (a
 
 The wire protocol is in [docs/protocol.md](docs/protocol.md): enough to write your own device client, and `test/helpers.ts` holds a reference one.
 
+### Follow through on a real model
+
+`bun dev/follow-trial.ts omp 10 omp` (or `pi`) gives a real agent ten small tasks in throwaway projects, follows each one and prints how it ended. It uses your own model and sign-in, so it costs real calls.
+
 ### End-to-end tests
 
 A suite of scenarios (`dev/scenarios.ts`) that runs the whole path an agent's question takes: one choice with a Recommended option you don't take, pick-several, a typed answer, your own "Other" answer, a three-question form, long context with code, swipe cards, a question that changes while it's open, and three ways a question closes without you (the agent gives up, the computer answers first, the answer window runs out). Each question says on the device what to pick, and the run checks what came back to the agent.
@@ -212,7 +234,8 @@ A suite of scenarios (`dev/scenarios.ts`) that runs the whole path an agent's qu
 bun run e2e                    # host + relay: automatic, nobody needs a phone (about 5 seconds)
 bun run e2e host               # a throwaway computer on loopback and a simulated iPhone: every scenario,
                                # plus forged signatures, replays, stale revisions, wrong codes, oversized
-                               # bodies, and a check that relayed pushes carry no question text or names
+                               # bodies, a followed task with a late edit and one whose recheck fails,
+                               # and a check that relayed pushes carry no question text or names
 bun run e2e relay              # the staging relay through the plugin's own client, APNs included
                                # (a made-up token, so no phone rings); `relay production` to aim at production
 bun run e2e devices [ids…]     # your real paired iPhone and Watch: answer on the device

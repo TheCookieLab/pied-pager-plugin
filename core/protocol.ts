@@ -254,6 +254,47 @@ export interface WireSession {
 	canPrompt: boolean;
 	/** Prompts from devices waiting for the run to end. */
 	queued: number;
+	/** The task `/pager follow` is watching, or how the last one ended. Gone once a newer prompt starts. */
+	follow?: WireFollow;
+}
+
+/** `following` until the run settles, then what the tests said about the files as they were left. */
+export type FollowState = "following" | "passed" | "failed" | "unconfirmed";
+
+/** Why the tests are `unconfirmed`. */
+export type FollowReason =
+	/** They never ran in a form that counts. */
+	| "not_run"
+	/** Files changed after the last result. */
+	| "outdated"
+	/** Files changed while they ran. */
+	| "changed_during"
+	| "timed_out"
+	/** They were cut off, or what came back wasn't a result. */
+	| "interrupted"
+	/** The files couldn't be compared. */
+	| "compare_failed"
+	/** Someone stopped the run. */
+	| "stopped"
+	| "window_closed";
+
+export type FollowStep = "answered" | "changed" | "checked" | "reminded" | "rechecked";
+
+/**
+ * What Follow through tells a device. Never the command, a folder, an exit code, a job id or a fingerprint.
+ * A device that meets a state or reason it doesn't know shows the tests as unconfirmed.
+ */
+export interface WireFollow {
+	followId: string;
+	state: FollowState;
+	/** Only with `unconfirmed`. */
+	reason?: FollowReason;
+	/** The latest position of each thing that happened, in order. */
+	steps: FollowStep[];
+	/** The last check started after the last accepted answer. */
+	afterAnswer: boolean;
+	/** When `state` was set. */
+	at: string;
 }
 
 /** Who sent a turn's prompt. */
@@ -303,7 +344,7 @@ export interface HostInfo {
 	remoteApprovals: boolean;
 	/**
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
-	 * allowed at the computer can send prompts), `approvals` (exactly when `remoteApprovals` is true). Older
+	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`), `approvals` (exactly when `remoteApprovals` is true). Older
 	 * hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
@@ -358,6 +399,18 @@ export interface PushTokenResponse {
 	hostReady: boolean;
 	/** How banners will go out: this computer's own key, Pied Pager's relay, or not at all yet. */
 	via?: "key" | "relay" | null;
+}
+
+/**
+ * `POST /v1/plus` body (capability "follow"): until when Plus is live on this device, or null without it. Sent
+ * on connecting and whenever it changes. The computer keeps it to know whether `/pager follow` may start.
+ */
+export interface PlusRequest {
+	until: string | null;
+}
+
+export interface PlusResponse {
+	until: string | null;
 }
 
 // ---------------------------------------------------------------------------------------------

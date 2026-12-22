@@ -6,12 +6,14 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { RuntimeHandle } from "../core/runtime";
 import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { listsRpc } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
+import { settleFollow } from "./follow";
 
 /** Print, JSON and RPC runs have nobody at the keyboard, and subagents fold into their parent. */
 export function listsSession(ctx: ExtensionContext): boolean {
-	return ctx.hasUI && (ctx.mode === undefined || ctx.mode === "tui") && ctx.agent?.kind !== "sub";
+	return ctx.hasUI && (ctx.mode === undefined || ctx.mode === "tui" || (ctx.mode === "rpc" && listsRpc())) && ctx.agent?.kind !== "sub";
 }
 
 /**
@@ -102,12 +104,15 @@ export function trackSessions(pi: ExtensionAPI, runtime: RuntimeHandle, remember
 	pi.on("agent_start", (_event, ctx) => {
 		if (!listsSession(ctx)) return;
 		remember(ctx);
+		runtime.current()?.follower.runStarted();
 		tracker()?.runStart();
 	});
-	pi.on("agent_end", (event, ctx) => {
+	pi.on("agent_end", async (event, ctx) => {
+		if (!listsSession(ctx)) return;
+		const follower = runtime.current()?.follower;
+		if (follower?.active && !(await settleFollow(follower, event, ctx))) return;
 		// A run that continues by itself hasn't settled yet.
-		if (!listsSession(ctx) || event.willContinue) return;
-		tracker()?.runEnd();
+		if (!event.willContinue) tracker()?.runEnd();
 	});
 	pi.on("tool_execution_start", (event, ctx) => {
 		if (listsSession(ctx)) tracker()?.tool(event.toolName, event.args);

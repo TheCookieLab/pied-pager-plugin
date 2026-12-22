@@ -1,0 +1,284 @@
+/**
+ * Follow through end to end: real Oh My Pi and Pi processes over RPC, scripted models, a real Git project
+ * whose `npm test` really runs, and a paired iPhone reading the session.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { type Subprocess, spawn } from "bun";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { WireFollow, WireSession } from "../../core/protocol";
+import { HostState } from "../../core/state";
+import { freePort, hostFetch, TestDevice, tempHome, waitFor } from "../helpers";
+import type { FollowScriptStep } from "./follow-script";
+
+const ROOT = path.resolve(import.meta.dir, "../..");
+const OMP_CLI = path.join(ROOT, "node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
+const PI_CLI = path.join(ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+
+type Agent = "omp" | "pi";
+type Line = Record<string, any>;
+
+const EDIT: FollowScriptStep = { bash: ["echo '// more' >> csv.js"] };
+const CHECK: FollowScriptStep = { bash: ["npm test"] };
+const DONE: FollowScriptStep = { say: "All done." };
+
+class Window {
+	readonly lines: Line[] = [];
+	private sent = 0;
+	private constructor(
+		readonly child: Subprocess<"pipe", "pipe", "pipe">,
+		readonly work: string,
+		readonly state: HostState,
+		readonly phone: TestDevice,
+		readonly baseUrl: string,
+	) {}
+
+	static async start(agent: Agent, script: FollowScriptStep[], options: { plus?: boolean; overlay?: string } = {}): Promise<Window> {
+		const temp = tempHome();
+		const home = path.join(temp, "pied-pager");
+		const work = path.join(temp, "work");
+		fs.mkdirSync(home);
+		fs.mkdirSync(work);
+		// The tests pass until csv.js says "bug"; `slow` in it makes them take a while.
+		fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "work", scripts: { test: "node check.js" } }));
+		fs.writeFileSync(
+			path.join(work, "check.js"),
+			'const text = require("fs").readFileSync("csv.js", "utf8");\nsetTimeout(() => process.exit(text.includes("bug") ? 1 : 0), text.includes("slow") ? 3300 : 0);\n',
+		);
+		fs.writeFileSync(path.join(work, "csv.js"), "// csv\n");
+		for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "start"]]) execFileSync("git", args, { cwd: work });
+
+		const port = freePort();
+		fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({ hostName: "Follow Mac", port, listen: "loopback", summaries: false }));
+		const state = await HostState.open(home);
+		const phone = await TestDevice.create("Test iPhone");
+		state.addDevice({ deviceId: phone.deviceId, name: phone.name, publicKey: phone.publicKey, pairedAt: new Date().toISOString() });
+
+		const overlay = path.join(temp, "overlay.yml");
+		if (options.overlay) fs.writeFileSync(overlay, options.overlay);
+		const command =
+			agent === "omp"
+				? [process.execPath, OMP_CLI, "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-lsp", "--offline", ...(options.overlay ? ["--config", overlay] : []), "-e", path.join(ROOT, "omp/index.ts"), "-e", path.join(ROOT, "test/integration/follow-omp-model.ts"), "--model", "faux/faux-1"]
+				: ["node", PI_CLI, "--mode", "rpc", "--no-session", "-e", path.join(ROOT, "pi/index.ts"), "-e", path.join(ROOT, "test/integration/follow-pi-model.ts"), "--provider", "faux", "--model", "faux-1"];
+		const child = spawn(command, {
+			cwd: work,
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, HOME: temp, PI_CODING_AGENT_DIR: path.join(temp, "agent"), PI_OFFLINE: "1", PIED_PAGER_HOME: home, PIED_PAGER_RPC_SESSIONS: "1", PIED_PAGER_TEST_SCRIPT: JSON.stringify(script) },
+		});
+		const window = new Window(child, work, state, phone, `https://127.0.0.1:${port}`);
+		running.push(window);
+		void window.read();
+		const host = await window.poll(async () => {
+			const response = await hostFetch(`${window.baseUrl}/v1/host`).catch(() => undefined);
+			return response?.ok ? ((await response.json()) as { hostPublicKey: string }) : undefined;
+		});
+		phone.hostPublicKey = host.hostPublicKey;
+		if (options.plus ?? true) {
+			const until = new Date(Date.now() + 86_400_000).toISOString();
+			expect((await phone.call(window.baseUrl, "POST", "/v1/plus", JSON.stringify({ until }))).body).toEqual({ until });
+		}
+		return window;
+	}
+
+	async poll<T>(check: () => Promise<T | undefined>, timeoutMs = 30_000): Promise<T> {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const value = await check();
+			if (value !== undefined) return value;
+			if (Date.now() > deadline) throw new Error(`Timed out. Last lines:\n${this.lines.slice(-8).map(line => JSON.stringify(line).slice(0, 400)).join("\n")}`);
+			await Bun.sleep(50);
+		}
+	}
+
+	private async read(): Promise<void> {
+		const decoder = new TextDecoder();
+		let buffer = "";
+		for await (const chunk of this.child.stdout) {
+			buffer += decoder.decode(chunk, { stream: true });
+			let index: number;
+			while ((index = buffer.indexOf("\n")) >= 0) {
+				const line = buffer.slice(0, index).trim();
+				buffer = buffer.slice(index + 1);
+				if (line.startsWith("{")) this.lines.push(JSON.parse(line));
+			}
+		}
+	}
+
+	send(message: Line): void {
+		this.child.stdin.write(`${JSON.stringify(message)}\n`);
+		this.child.stdin.flush();
+	}
+
+	prompt(message: string): void {
+		this.send({ id: `p-${++this.sent}`, type: "prompt", message });
+	}
+
+	/** `/pager follow`, confirmed (or not) in the terminal. */
+	async follow(confirmed = true): Promise<void> {
+		this.prompt("/pager follow");
+		const dialog = await waitFor(() => this.lines.find(line => line.type === "extension_ui_request" && line.method === "confirm"), 15_000);
+		expect(dialog.title).toStartWith("🧭 Follow npm test in ");
+		expect(dialog.message).toBe("If the agent stops without a current result, I'll remind it once. That can cost one extra agent turn.");
+		this.send({ type: "extension_ui_response", id: dialog.id, confirmed });
+		await this.notice(confirmed ? "🧭 Ready." : "👍 Not following");
+	}
+
+	notice(start: string): Promise<Line> {
+		return waitFor(() => this.lines.find(line => line.method === "notify" && String(line.message).startsWith(start)), 15_000);
+	}
+
+	async session(): Promise<WireSession | undefined> {
+		const { sessions } = (await this.phone.call(this.baseUrl, "GET", "/v1/sessions")).body as { sessions: WireSession[] };
+		return sessions[0];
+	}
+
+	/** The outcome, once the run settled with one. */
+	outcome(): Promise<WireFollow> {
+		return this.poll(async () => {
+			const session = await this.session();
+			return session?.state === "resting" && session.follow && session.follow.state !== "following" ? session.follow : undefined;
+		});
+	}
+
+	reminders(): number {
+		try {
+			return fs.readFileSync(path.join(this.state.home, "audit.jsonl"), "utf8").split("\n").filter(line => line.includes('"reminder"')).length;
+		} catch {
+			return 0;
+		}
+	}
+
+	stop(): void {
+		this.child.kill("SIGKILL");
+	}
+}
+
+const running: Window[] = [];
+afterEach(() => {
+	for (const window of running.splice(0)) window.stop();
+});
+
+async function followed(agent: Agent, script: FollowScriptStep[], options?: { overlay?: string }): Promise<{ window: Window; outcome: WireFollow }> {
+	const window = await Window.start(agent, script, options);
+	await window.follow();
+	window.prompt("Fix the CSV import");
+	return { window, outcome: await window.outcome() };
+}
+
+describe.each(["omp", "pi"] as const)("following npm test in a real agent (%s)", agent => {
+	test("a current pass is the outcome, with no reminder", async () => {
+		const { window, outcome } = await followed(agent, [EDIT, CHECK, DONE]);
+		expect(outcome).toMatchObject({ state: "passed", steps: ["changed", "checked"], afterAnswer: false });
+		expect(window.reminders()).toBe(0);
+	}, 60_000);
+
+	test("an edit after a pass gets one reminder, and the same agent reruns the tests", async () => {
+		const { window, outcome } = await followed(agent, [CHECK, EDIT, DONE, CHECK, DONE]);
+		expect(outcome).toMatchObject({ state: "passed", steps: ["checked", "changed", "reminded", "rechecked"] });
+		expect(window.reminders()).toBe(1);
+		// A new prompt clears the old outcome.
+		window.prompt("Something else");
+		await window.poll(async () => ((await window.session())?.follow === undefined ? true : undefined));
+	}, 60_000);
+
+	test("an agent that ignores the reminder isn't reminded again", async () => {
+		const { window, outcome } = await followed(agent, [CHECK, EDIT, DONE, DONE]);
+		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "outdated" });
+		expect(window.reminders()).toBe(1);
+	}, 60_000);
+
+	test("a current failure is recorded, not reminded", async () => {
+		const { window, outcome } = await followed(agent, [{ bash: ["echo bug >> csv.js"] }, CHECK, DONE]);
+		expect(outcome).toMatchObject({ state: "failed", steps: ["changed", "checked"] });
+		expect(outcome.reason).toBeUndefined();
+		expect(window.reminders()).toBe(0);
+	}, 60_000);
+
+	test("a piped run doesn't count", async () => {
+		const { outcome } = await followed(agent, [{ bash: ["npm test 2>&1 | tail -5"] }, DONE, DONE]);
+		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "not_run", steps: ["reminded"] });
+	}, 60_000);
+
+	test("aborting ends it as stopped", async () => {
+		const window = await Window.start(agent, [{ bash: ["sleep 20"] }, DONE]);
+		await window.follow();
+		window.prompt("Fix it");
+		await waitFor(() => window.lines.find(line => line.type === "tool_execution_start"), 15_000);
+		window.send({ id: "stop", type: "abort" });
+		expect(await window.outcome()).toMatchObject({ state: "unconfirmed", reason: "stopped" });
+		expect(window.reminders()).toBe(0);
+	}, 60_000);
+
+	test("killed after the reminder, the session comes back as a closed window", async () => {
+		const window = await Window.start(agent, [CHECK, EDIT, DONE, { bash: ["sleep 20"] }]);
+		await window.follow();
+		window.prompt("Fix it");
+		await window.poll(async () => (window.reminders() === 1 ? true : undefined));
+		const { sessionId } = (await window.session())!;
+		window.stop();
+		const { SessionStore } = await import("../../core/sessions");
+		const store = new SessionStore(window.state.home);
+		expect(store.load(sessionId)?.session.follow).toMatchObject({ state: "following" });
+		expect(store.load(sessionId)?.session.follow?.steps).toContain("reminded");
+		const ended = store.markEnded(store.load(sessionId)!.session);
+		expect(ended.follow).toMatchObject({ state: "unconfirmed", reason: "window_closed" });
+	}, 60_000);
+
+	test("needs Plus and a yes", async () => {
+		const window = await Window.start(agent, [CHECK, DONE], { plus: false });
+		window.prompt("/pager follow");
+		expect((await window.notice("🧭 Follow through is part of Plus")).message).toContain("open Pied Pager on your iPhone once");
+		window.state.setPlus(window.phone.deviceId, new Date(Date.now() + 60_000).toISOString());
+		await window.follow(false);
+		window.prompt("Fix it");
+		await window.poll(async () => ((await window.session())?.state === "resting" ? true : undefined));
+		expect((await window.session())?.follow).toBeUndefined();
+	}, 60_000);
+});
+
+test("the computer keeps a device's Plus date with its pairing, and refuses anything else", async () => {
+	const window = await Window.start("omp", [], { plus: false });
+	const { phone, baseUrl, state } = window;
+	const plus = (body: unknown) => phone.call(baseUrl, "POST", "/v1/plus", JSON.stringify(body));
+	for (const bad of [{}, { until: 5 }, { until: "soon" }, { until: "" }]) expect((await plus(bad)).status).toBe(400);
+	expect((await (await TestDevice.create()).call(baseUrl, "POST", "/v1/plus", JSON.stringify({ until: null }))).status).toBe(401);
+
+	await plus({ until: "2020-01-01T00:00:00Z" });
+	expect(state.plusLive()).toBe(false);
+	await plus({ until: new Date(Date.now() + 60_000).toISOString() });
+	expect(state.plusLive()).toBe(true);
+	expect(await plus({ until: null })).toMatchObject({ status: 200, body: { until: null }, signed: true });
+	expect(state.plusLive()).toBe(false);
+}, 60_000);
+
+describe("only Oh My Pi", () => {
+	const SLOW: FollowScriptStep = { bash: ["echo slow >> csv.js"] };
+	const SLOW_CHECK: FollowScriptStep = { bash: ["npm test"], timeout: 4 };
+
+	test("a check moved to the background counts when its result arrives", async () => {
+		const { window, outcome } = await followed("omp", [SLOW, SLOW_CHECK, DONE, DONE]);
+		expect(window.lines.some(line => line.type === "tool_execution_end" && line.result?.details?.async?.state === "running")).toBe(true);
+		expect(outcome).toMatchObject({ state: "passed", steps: ["changed", "checked"] });
+		expect(window.reminders()).toBe(0);
+	}, 60_000);
+
+	test("and when the agent waits for it, whether it passes or fails", async () => {
+		const passed = await followed("omp", [SLOW, SLOW_CHECK, { wait: true }, DONE, DONE]);
+		expect(passed.outcome).toMatchObject({ state: "passed" });
+		const failed = await followed("omp", [{ bash: ["echo slow bug >> csv.js"] }, SLOW_CHECK, { wait: true }, DONE, DONE]);
+		expect(failed.outcome).toMatchObject({ state: "failed" });
+	}, 90_000);
+
+	test("a denied permission means no reminder", async () => {
+		const window = await Window.start("omp", [CHECK, DONE], { overlay: "tools:\n  approvalMode: always-ask\n" });
+		await window.follow();
+		window.prompt("Fix it");
+		const menu = await waitFor(() => window.lines.find(line => line.method === "select" && line.approval === true), 15_000);
+		window.send({ type: "extension_ui_response", id: menu.id, value: "Deny" });
+		expect(await window.outcome()).toMatchObject({ state: "unconfirmed", reason: "interrupted" });
+		expect(window.reminders()).toBe(0);
+	}, 60_000);
+});

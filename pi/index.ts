@@ -10,6 +10,7 @@ import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/comman
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
+import { piWindow, trackFollow } from "./follow";
 import { piSummarizer, trackSessions } from "./sessions";
 import { piPagerUI } from "./ui";
 
@@ -50,7 +51,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 			const current = runtime();
 			try {
 				const { commands } = await current.ready;
-				await commands.run(args, { ui: piPagerUI(ctx) });
+				await commands.run(args, { ui: piPagerUI(ctx), window: piWindow(ctx) });
 			} catch (error) {
 				ctx.ui.notify(current.failureText() ?? snagMessage(error), "error");
 			}
@@ -78,5 +79,6 @@ export default function piedPager(pi: ExtensionAPI): void {
 		handle = undefined;
 	});
 	// After the handlers above, so they run first on each event.
+	trackFollow(pi, runtime);
 	trackSessions(pi, runtime, ctx => (latest = ctx));
 }
