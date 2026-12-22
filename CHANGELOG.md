@@ -2,6 +2,10 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
+## Unreleased
+
+- Session titles drop a stray `</title` that Oh My Pi's titling sometimes leaves on the end.
+
 ## 0.7.0 - 2026-12-22
 
 - Oh My Pi's own approval prompts reach your iPhone and Apple Watch. When `tools.approvalMode` makes Oh My Pi ask before a tool runs, the same prompt, with the same choices, shows on your devices; answer wherever you are and the terminal's prompt closes. Pied Pager adds no prompts and no rules of its own: in Oh My Pi's default mode nothing asks, so nothing is sent. Needs Oh My Pi 19.4.3 or newer and an app version that shows approvals (answering them there is part of Pied Pager Plus).

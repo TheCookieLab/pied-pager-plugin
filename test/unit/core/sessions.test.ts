@@ -211,6 +211,18 @@ describe("session tracker", () => {
 		expect(tracker.sessions()[0]).toMatchObject({ state: "working", status: "thinking" });
 	});
 
+	test("a title drops the closing tag its titling model left on the end", () => {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Hi", "Hello");
+		const { tracker } = setup();
+		tracker.start(source(entries, "s-1", "\u{F02AB} GMAIL: Run reconciliation with fallback</title"));
+		expect(tracker.sessions()[0]!.title).toBe("GMAIL: Run reconciliation with fallback");
+		tracker.start(source(entries, "s-2", "Fix the <title> tag </title>"));
+		expect(tracker.sessions()[0]!.title).toBe("Fix the <title> tag");
+		tracker.start(source(entries, "s-3", "</title"));
+		expect(tracker.sessions()[0]!.title).toBe("Hi");
+	});
+
 	test("a fresh session's first run picks up its title before it settles", () => {
 		// OMP and Pi start the run before saving its prompt, so the first look finds only the project.
 		const entries: TranscriptEntry[] = [];

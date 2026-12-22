@@ -271,7 +271,8 @@ function iso(ms: number): string {
 
 function clipTitle(text: string): string {
 	// Terminal icon fonts keep their icons in Unicode's private-use areas, which phones draw as an empty box.
-	const flat = text.replace(/\p{Co}/gu, "").replace(/\s+/g, " ").trim();
+	// An agent's titling model can leave the end of its own wrapper on the name: "Fix the gate</title".
+	const flat = text.replace(/\p{Co}/gu, "").replace(/\s+/g, " ").trim().replace(/\s*<\/title>?$/i, "");
 	return flat.length <= TITLE_MAX ? flat : `${flat.slice(0, TITLE_MAX - 1).trimEnd()}…`;
 }
 
