@@ -106,7 +106,7 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
   Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
-  Version        0.7.0 · updates install on their own
+  Version        0.8.0 · updates install on their own
   Host key       853ab585b318981b
 ```
 

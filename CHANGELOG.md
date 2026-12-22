@@ -2,7 +2,7 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.8.0 - 2026-12-22
 
 - `/pager follow` sees `npm test` through one task. If the agent edits after the tests passed and stops, it's reminded once to run them again; how it ended shows in Session on your iPhone, and only a failure or an unconfirmed result sends a banner. It asks before it starts, works in Git projects, and is part of Pied Pager Plus. It needs an app version that shows it.
 - Session titles drop a stray `</title` that Oh My Pi's titling sometimes leaves on the end.
