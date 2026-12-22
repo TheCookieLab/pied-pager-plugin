@@ -7,6 +7,8 @@ import { SessionStore, SessionTracker } from "../../core/sessions";
 import { HostState } from "../../core/state";
 import type { TranscriptEntry } from "../../core/transcript";
 import { FAST_TIMING, FORM, TestDevice, testState, waitFor } from "../helpers";
+import { CREDENTIALS, fakeSender, TOKEN } from "../push-fixtures";
+import type { PushSender } from "../../core/push";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -14,12 +16,12 @@ afterEach(() => {
 });
 
 /** One agent window: its own book, tracker and bridge on a shared home. */
-async function agentWindow(state: HostState, sessionId: string, title: string) {
+async function agentWindow(state: HostState, sessionId: string, title: string, pushSender?: () => PushSender) {
 	const own = await HostState.open(state.home);
 	const book = new RequestBook({ hostId: own.config.hostId, hostName: own.config.hostName });
-	const tracker = new SessionTracker({ store: new SessionStore(own.home), summarize: () => async () => `${title} is going well. Next it ships.`, summaryDelayMs: 5 });
+	const tracker = new SessionTracker({ store: new SessionStore(own.home), summarize: () => async () => `${title} is going well. Next it ships.`, finishBannerSeconds: () => 0.001, summaryDelayMs: 5 });
 	book.subscribe(request => tracker.question(request.origin.sessionId, request.requestId, request.state === "open"));
-	const bridge = await Bridge.create(own, book, { timing: FAST_TIMING, sessions: tracker });
+	const bridge = await Bridge.create(own, book, { timing: FAST_TIMING, sessions: tracker, pushSender });
 	const entries: TranscriptEntry[] = [];
 	cleanup.push(() => {
 		tracker.dispose();
@@ -44,6 +46,46 @@ async function pairedDevice(state: HostState, base: string) {
 	expect((await device.pair(base, state.config.hostId, code)).status).toBe(200);
 	return device;
 }
+
+describe("finish banners through the hub", () => {
+	test("runs in every window page the devices that opted in, until they switch it off", async () => {
+		const state = await testState();
+		state.saveApns(CREDENTIALS);
+		const fake = fakeSender();
+		const leader = await agentWindow(state, "s-lead", "Relay rate limits", fake.factory);
+		const base = leader.bridge.urls()[0]!;
+		const follower = await agentWindow(state, "s-follow", "Site pricing page", fake.factory);
+		await waitFor(() => follower.bridge.status().role === "follower" && follower.bridge.urls().length > 0);
+		const device = await pairedDevice(state, base);
+		const register = (extra: object) => device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: TOKEN, environment: "development", topic: "com.thecookielab.piedpager", ...extra }));
+		const finish = async (window: typeof leader) => {
+			window.tracker.runStart();
+			await Bun.sleep(5);
+			window.run("Go on", "Went on. More to come.");
+			await Bun.sleep(60);
+		};
+		expect((await register({ finished: "yes" })).status).toBe(400);
+
+		// An app from before finish banners never says it wants them.
+		expect((await register({})).status).toBe(200);
+		await finish(leader);
+		expect(fake.sent).toHaveLength(0);
+
+		await register({ finished: true });
+		await finish(leader);
+		await finish(follower);
+		expect(fake.sent.map(({ message }) => message.payload.pp)).toEqual([
+			{ sessionId: "s-lead", hostId: state.config.hostId },
+			{ sessionId: "s-follow", hostId: state.config.hostId },
+		]);
+		expect(fake.sent[1]!.message.payload.aps).toMatchObject({ badge: 0, alert: { title: "proj has an update", subtitle: "On Test Mac", body: "Went on." } });
+
+		await register({ finished: false });
+		expect(state.device(device.deviceId)!.push).toMatchObject({ token: TOKEN, finished: false });
+		await finish(follower);
+		expect(fake.sent).toHaveLength(2);
+	});
+});
 
 describe("sessions on the hub", () => {
 	test("lists every window's session, streams changes and serves turns from the owner", async () => {

@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { uuidv7 } from "../core/crypto";
 import { Bridge } from "../core/hub";
 import type { PendingRequest } from "../core/protocol";
-import { type ApnsMessage, describeFailure, type PushResult, type PushSender, questionMessage, RELAY_CREDENTIAL, RelayClient, relayRequest } from "../core/push";
+import { type ApnsMessage, describeFailure, finishedMessage, type PushResult, type PushSender, questionMessage, RELAY_CREDENTIAL, RelayClient, relayRequest } from "../core/push";
 import { RequestBook } from "../core/requests";
 import { HostState } from "../core/state";
 import { runScenarios, type ScenarioResult } from "./runner";
@@ -226,7 +226,7 @@ function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[
 	const text = JSON.stringify(sent);
 	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper"];
 	const leaked = secrets.filter(secret => text.includes(secret));
-	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId"]);
+	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId", "sessionRef"]);
 	const extra = [...new Set(sent.flatMap(push => Object.keys(push)).filter(key => !allowed.has(key)))];
 	const answered = results.filter(r => r.outcome.kind !== "skipped").length;
 	return [
@@ -301,6 +301,9 @@ export async function relayStage(baseUrl: string, log: (line: string) => void = 
 	if (devCredential) {
 		const malformed = await call(`${relay}/v1/pushes`, { method: "POST", headers: { authorization: `Bearer ${devCredential}`, "content-type": "application/json" }, body: JSON.stringify({ kind: "question", badge: -1 }) });
 		checks.push(check("refuses a malformed page", malformed.status === 400, `HTTP ${malformed.status}`));
+		// A relay from before finish banners refuses the kind itself and never mentions sessionRef.
+		const nameless = await call(`${relay}/v1/pushes`, { method: "POST", headers: { authorization: `Bearer ${devCredential}`, "content-type": "application/json" }, body: JSON.stringify({ kind: "finished", badge: 0, hostId: uuidv7() }) });
+		checks.push(check("knows finish banners, and refuses one that names no session", nameless.status === 400 && String(nameless.body.message).includes("sessionRef"), `HTTP ${nameless.status} ${nameless.body.message}`));
 		if (dev.body.entitled) {
 			const paged = await client.send(target(devCredential), { ...questionMessage(sampleRequest(), 1, false), hostId: uuidv7() });
 			// A made-up token: Apple must get as far as judging the token, which means it took the relay's key.
@@ -321,6 +324,9 @@ export async function relayStage(baseUrl: string, log: (line: string) => void = 
 	if (storeCredential) {
 		const refused = await client.send(target(storeCredential), questionMessage(sampleRequest(), 1, false));
 		checks.push(check("won't page without Plus, and says why", !refused.ok && refused.status === 402 && refused.reason === "subscription_required", note(refused)));
+		const finish = finishedMessage({ sessionId: uuidv7(), project: "Pied Pager test", said: "" }, { hostId: uuidv7(), hostName: "E2E Mac" }, 0, false);
+		const unpaid = await client.send(target(storeCredential), finish);
+		checks.push(check("won't page for a finish without Plus either", !unpaid.ok && unpaid.status === 402 && unpaid.reason === "subscription_required", note(unpaid)));
 		const signOut = await call(`${relay}/v1/registrations`, { method: "DELETE", headers: { authorization: `Bearer ${storeCredential}` } });
 		checks.push(check("signs a device out", signOut.status === 204, `HTTP ${signOut.status}`));
 		const gone = await client.send(target(storeCredential), questionMessage(sampleRequest(), 1, false));

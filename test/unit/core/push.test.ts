@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { badgeMessage, checkApnsKey, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
+import { badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
 import { FORM, testState, waitFor } from "../../helpers";
 import { CREDENTIALS, fakeSender, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
 
 const FAST = 10;
+const FINISH = { sessionId: "0190f2c4-0000-7000-8000-0000000000aa", project: "pied-pager", said: "Fixed the login bug." };
+const HOST = { hostId: "host", hostName: "Studio Mac" };
 const cleanup: (() => void)[] = [];
 afterEach(() => {
 	for (const fn of cleanup.splice(0)) fn();
@@ -48,6 +50,17 @@ describe("banner copy", () => {
 		expect(alert.body).not.toContain("database");
 	});
 
+	test("a finish names the project and says what the agent said only with previews on, never that it worked", () => {
+		const { payload, collapseId, urgent } = finishedMessage(FINISH, HOST, 2, true);
+		expect(payload.aps.alert).toEqual({ title: "pied-pager has an update", subtitle: "On Studio Mac", body: "Fixed the login bug." });
+		expect(payload.aps).toMatchObject({ badge: 2, sound: "default", "thread-id": FINISH.sessionId });
+		expect(payload.pp).toEqual({ sessionId: FINISH.sessionId, hostId: "host" });
+		expect(collapseId!.length).toBeLessThanOrEqual(64);
+		expect(urgent).toBe(true);
+		expect(finishedMessage(FINISH, HOST, 0, false).payload.aps.alert?.body).toBe("Tap to see where it stands.");
+		expect(finishedMessage({ ...FINISH, said: "" }, HOST, 0, true).payload.aps.alert?.body).toBe("Tap to see where it stands.");
+	});
+
 	test("clips long questions to fit a banner", () => {
 		const long = `<form><label>${"Should we really ".repeat(30)}? <input type="text" name="x"></label></form>`;
 		const body = questionAlert(request({}, long), true).body;
@@ -74,6 +87,36 @@ describe("push notifier", () => {
 		expect(message.collapseId).toBe(request().requestId);
 		expect(message.payload.aps).toMatchObject({ badge: 3, sound: "default", "thread-id": "s1", category: "PP_QUESTION" });
 		expect(message.payload.pp).toEqual({ requestId: request().requestId, hostId: "host" });
+	});
+
+	test("a finish pages only devices that asked for finishes", async () => {
+		const state = await stateWithDevice();
+		state.setPush("phone-0001", { ...TARGET, finished: true });
+		state.addDevice({ deviceId: "phone-0002", name: "Old app", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0002", { ...TARGET, token: "b".repeat(64) });
+		state.addDevice({ deviceId: "phone-0003", name: "Switched off", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0003", { ...TARGET, token: "c".repeat(64), finished: false });
+		const fake = fakeSender();
+		new PushNotifier(state, fake.factory, Date.now, FAST).finished(FINISH, 0);
+		await Bun.sleep(20);
+		expect(fake.sent.map(({ target }) => target.token)).toEqual([TOKEN]);
+	});
+
+	test("a session that just asked something doesn't page again for finishing", async () => {
+		const state = await stateWithDevice();
+		state.setPush("phone-0001", { ...TARGET, finished: true });
+		const fake = fakeSender();
+		let now = Date.now();
+		const notifier = new PushNotifier(state, fake.factory, () => now, FAST);
+		cleanup.push(() => notifier.stop());
+		notifier.opened(request(), 1, true);
+		notifier.finished({ ...FINISH, sessionId: "s1" }, 0);
+		notifier.finished(FINISH, 0);
+		now += 5000;
+		notifier.finished({ ...FINISH, sessionId: "s1" }, 0);
+		await waitFor(() => fake.sent.length === 3);
+		expect(fake.sent.map(({ message }) => message.payload.aps["thread-id"])).toEqual(["s1", FINISH.sessionId, "s1"]);
+		expect(fake.sent[0]!.message.payload.pp).toMatchObject({ requestId: request().requestId });
 	});
 
 	test("a new leader doesn't page again for questions asked before it took over", async () => {
@@ -150,6 +193,15 @@ describe("push relay", () => {
 		expect(JSON.stringify(question)).not.toMatch(/database|pied-pager|Studio Mac|s1/);
 		expect(relayRequest(testMessage("Studio Mac", 1))).toEqual({ kind: "test", badge: 1 });
 		expect(relayRequest(badgeMessage(0))).toEqual({ kind: "badge", badge: 0 });
+	});
+
+	test("a finish tells the relay only that one happened, with the session hashed", () => {
+		const finish = relayRequest({ ...finishedMessage(FINISH, HOST, 1, true), hostId: "host" });
+		const hashed = expect.stringMatching(/^[A-Za-z0-9_-]{22}$/);
+		expect(finish).toEqual({ kind: "finished", badge: 1, hostId: "host", sumBadges: true, sessionRef: hashed, threadId: hashed });
+		expect(JSON.stringify(finish)).not.toMatch(/pied-pager|Studio Mac|login|0190f2c4/);
+		// The app finds the session by hashing the ids it knows the same way: see PushTests.
+		expect(relayRequest(finishedMessage({ ...FINISH, sessionId: "s-1" }, HOST, 0, true)).sessionRef).toBe("aoQLr12MP_JBaIrrFFRuZT");
 	});
 
 	test("names the sending computer on every push, so the relay can add up badges across computers", () => {

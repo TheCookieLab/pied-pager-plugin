@@ -38,7 +38,7 @@ import {
 } from "./protocol";
 import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
-import { type DevicePrompt, SessionStore, type SessionTracker } from "./sessions";
+import { type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
 import { DEFAULT_TIMING, type Timing, timing } from "./timing";
@@ -195,6 +195,8 @@ type AgentMessage =
 	| { type: "submit"; id: number; submission: AnswerSubmission; device: PairedDevice }
 	/** A follower's session was listed or changed. Leaders before sessions ignore it. */
 	| { type: "session"; session: WireSession }
+	/** A follower's session finished a run worth a banner. Leaders before finish banners ignore it. */
+	| { type: "finished"; finish: SessionFinish }
 	/** The leader asks a follower for a page of turns; followers before sessions never answer, so it times out. */
 	| { type: "turns"; id: number; sessionId: string; before?: string }
 	| { type: "turns_page"; id: number; page: TurnsResponse | null }
@@ -485,6 +487,12 @@ export class Hub {
 		this.broadcast({ type: "session", session });
 	}
 
+	/** A session finished a run. One of its questions still being open means it has already paged for more. */
+	finished(finish: SessionFinish): void {
+		if (this.openRequests().some(request => request.origin.sessionId === finish.sessionId)) return;
+		this.push.finished(finish, this.mirror.size);
+	}
+
 	/** Every listed session: what needs attention first, then the newest. */
 	listSessions(): WireSession[] {
 		const rank = { waiting: 0, working: 1, resting: 2, ended: 3 } as const;
@@ -596,6 +604,7 @@ export class Hub {
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
 		else if (message.type === "prompt_receipt" || message.type === "stop_receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
+		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
 	}
 
 	private onAgentClose(socket: AgentPeer<AgentSocketData>): void {
@@ -802,9 +811,10 @@ export class Hub {
 		} catch {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const { token, environment, topic, relay } = registration;
+		const { token, environment, topic, relay, finished } = registration;
 		if (
 			(relay !== undefined && (typeof relay !== "string" || !RELAY_CREDENTIAL.test(relay))) ||
+			(finished !== undefined && typeof finished !== "boolean") ||
 			typeof token !== "string" ||
 			!/^([0-9A-Fa-f]{64,200})?$/.test(token) ||
 			(environment !== "development" && environment !== "production") ||
@@ -814,7 +824,7 @@ export class Hub {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
 		const push = token
-			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), updatedAt: new Date().toISOString() }
+			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), finished: finished === true, updatedAt: new Date().toISOString() }
 			: undefined;
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
 		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;
@@ -988,6 +998,7 @@ export class Bridge {
 	private readonly localOwner: Owner;
 	private unsubscribe?: () => void;
 	private unsubscribeSessions?: () => void;
+	private unsubscribeFinishes?: () => void;
 	private connecting?: Promise<void>;
 	/** Why this process can neither lead nor follow until the user fixes something (a missing install). */
 	private startError?: string;
@@ -1107,6 +1118,7 @@ export class Bridge {
 	start(): Promise<void> {
 		this.unsubscribe ??= this.book.subscribe(request => this.forward(request));
 		if (this.tracker) this.unsubscribeSessions ??= this.tracker.subscribe(session => this.forwardSession(session));
+		if (this.tracker) this.unsubscribeFinishes ??= this.tracker.subscribeFinishes(finish => this.forwardFinish(finish));
 		// Already leading or following: nothing to do. Elections happen only when neither holds.
 		if (this.hub || this.socket?.readyState === WebSocket.OPEN || this.startError) return Promise.resolve();
 		this.connecting ??= this.connect().finally(() => (this.connecting = undefined));
@@ -1120,6 +1132,8 @@ export class Bridge {
 		this.unsubscribe = undefined;
 		this.unsubscribeSessions?.();
 		this.unsubscribeSessions = undefined;
+		this.unsubscribeFinishes?.();
+		this.unsubscribeFinishes = undefined;
 		this.socket?.close();
 		this.socket = undefined;
 		this.hub?.stop();
@@ -1139,6 +1153,11 @@ export class Bridge {
 	private forwardSession(session: WireSession): void {
 		if (this.hub) this.hub.updateSession(session, this.localOwner);
 		else this.leader?.send(JSON.stringify({ type: "session", session } satisfies AgentMessage));
+	}
+
+	private forwardFinish(finish: SessionFinish): void {
+		if (this.hub) this.hub.finished(finish);
+		else this.leader?.send(JSON.stringify({ type: "finished", finish } satisfies AgentMessage));
 	}
 
 	/** Tell a (new) leader about everything this process owns: its session, open requests, and closed ones retries may still reach. */

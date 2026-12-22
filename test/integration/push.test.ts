@@ -200,6 +200,21 @@ describe("/pager push", () => {
 		expect(fake.sent[0]!.target.relay).toBe(RELAY);
 	});
 
+	test("says which devices hear about finished runs, and when none can", async () => {
+		const { state, pager } = await commands(fakeSender().factory);
+		const ui = fakeUi();
+		state.setPush("phone-0001", { ...TARGET, environment: "production", relay: RELAY });
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("Finished runs: no device wants banners for these");
+		state.setPush("phone-0001", { ...TARGET, environment: "production", relay: RELAY, finished: true });
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("Finished runs: a banner for runs of 30 seconds or more · 1 device listening");
+		const file = path.join(state.home, "config.json");
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), finishBannerSeconds: 0 }));
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("Finished runs: no banners from this computer");
+	});
+
 	test("refuses files that aren't APNs keys", async () => {
 		const { state, pager } = await commands();
 		const ui = fakeUi();

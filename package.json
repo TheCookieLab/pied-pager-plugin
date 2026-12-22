@@ -1,6 +1,6 @@
 {
   "name": "pied-pager",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Pied Pager plugin for Oh My Pi and Pi: answer the agent's questions from your iPhone and Apple Watch. Unofficial; not affiliated with Oh My Pi or Pi.",
   "type": "module",
   "license": "MIT",

@@ -87,13 +87,18 @@ Comment pings (`: ping`) arrive every 15 seconds.
 
 ## Push
 
-A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, and the app's bundle id. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
+A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, finished?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, and whether it wants a banner when a run finishes. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
 
 The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the key in `apns.json`:
 
 - A question that opens pages every registered device once: `apns-priority: 10`, `apns-collapse-id` = `requestId`, `aps.badge` = questions open on this computer, `aps.thread-id` = `sessionId`, `aps.category` = `PP_QUESTION`, and `pp: {requestId, hostId}` so a tap opens it. Questions a new leader hears about only because it took over (more than two minutes old) are not paged again.
+- A run that finishes pages the registered devices whose `finished` is true, once: `apns-priority: 10`, `apns-collapse-id` = `fin-` and the hashed session id, `aps.badge` as above, `aps.thread-id` = `sessionId`, no category, and `pp: {sessionId, hostId}` so a tap opens the session. The title is the project "has an update" and the body the first sentence of the agent's last reply, or "Tap to see where it stands." with `pushPreview` off. The banner never says the work succeeded.
 - When open questions close, one quiet `{aps: {badge}}` at priority 5 follows a short burst of closes.
 - A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
+
+A run counts as finished when it settles after `finishBannerSeconds` or more (`config.json`, 30 by default, 0 for never), unless it was stopped from a device, the session is waiting on a question, or another run starts within 5 seconds. A run that continues by itself keeps its first start. A session that paged with a question in the last 5 seconds doesn't page again for finishing. Windows other than the leader hand their finishes to it over the agent socket.
+
+Without an APNs key the leader sends through the push relay, which gets only `{kind, badge, hostId, sumBadges}` with `requestId` and `threadId` for a question, or `sessionRef` and `threadId` for a finish (`kind: "finished"`). `sessionRef` is the first 22 characters of the base64url SHA-256 of the session id: the banner carries it as `pp: {sessionRef, hostId}`, and the device finds the session by hashing the ids it knows on that computer.
 
 ## Requests
 

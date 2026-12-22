@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WireSession } from "../../../core/protocol";
-import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type SessionSource, SessionStore, SessionTracker, type Summarize } from "../../../core/sessions";
+import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize } from "../../../core/sessions";
 import type { TranscriptEntry } from "../../../core/transcript";
 import { tempHome, waitFor } from "../../helpers";
 
@@ -43,6 +43,109 @@ function setup(options: { summarize?: Summarize; summariesOn?: boolean; backfill
 	tracker.subscribe(session => seen.push(session));
 	return { home, store, tracker, seen, calls };
 }
+
+describe("finish banners", () => {
+	const DELAY = 5;
+
+	function tracked(options: { seconds?: number; prompts?: SessionSource["prompts"] } = {}) {
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Ship it", "Shipped the limiter. The gate is green.");
+		let now = Date.parse("2026-12-22T09:00:00Z");
+		const tracker = new SessionTracker({ store: new SessionStore(tempHome()), finishBannerSeconds: () => options.seconds ?? 30, summaryDelayMs: DELAY, now: () => now });
+		trackers.push(tracker);
+		const finishes: SessionFinish[] = [];
+		tracker.subscribeFinishes(finish => finishes.push(finish));
+		tracker.start({ ...source(entries), prompts: options.prompts });
+		const run = (seconds: number) => {
+			tracker.runStart();
+			now += seconds * 1000;
+		};
+		/** Long past the wait after a run settles. */
+		const settle = () => Bun.sleep(DELAY * 8);
+		return { tracker, finishes, run, settle };
+	}
+
+	test("a run of 30 seconds or more that settles says it finished, once", async () => {
+		const { tracker, finishes, run, settle } = tracked();
+		run(30);
+		tracker.runEnd();
+		tracker.runEnd();
+		await settle();
+		expect(finishes).toEqual([{ sessionId: "s-1", project: "pied-pager", said: "Shipped the limiter." }]);
+	});
+
+	test("a shorter run stays quiet, and so does every run with the setting at 0", async () => {
+		const short = tracked();
+		short.run(29);
+		short.tracker.runEnd();
+		const off = tracked({ seconds: 0 });
+		off.run(600);
+		off.tracker.runEnd();
+		await short.settle();
+		expect([...short.finishes, ...off.finishes]).toEqual([]);
+	});
+
+	test("a run that continues by itself counts from its first start", async () => {
+		const { tracker, finishes, run, settle } = tracked();
+		run(20);
+		run(20);
+		tracker.runEnd();
+		await settle();
+		expect(finishes).toHaveLength(1);
+	});
+
+	test("a run that ends in a question leaves the paging to the question", async () => {
+		const { tracker, finishes, run, settle } = tracked();
+		run(60);
+		tracker.question("s-1", "r-1", true);
+		tracker.runEnd();
+		await settle();
+		run(60);
+		tracker.question("s-1", "r-1", false);
+		tracker.runEnd();
+		// Asked just after settling, before the banner went out.
+		tracker.question("s-1", "r-2", true);
+		await settle();
+		expect(finishes).toEqual([]);
+	});
+
+	test("a new run right after settling, or the window closing, cancels the banner", async () => {
+		const again = tracked();
+		again.run(60);
+		again.tracker.runEnd();
+		again.run(5);
+		await again.settle();
+		again.tracker.runEnd();
+		const closed = tracked();
+		closed.run(60);
+		closed.tracker.runEnd();
+		closed.tracker.end();
+		await again.settle();
+		expect([...again.finishes, ...closed.finishes]).toEqual([]);
+	});
+
+	test("a run stopped from a device stays quiet; the next one doesn't", async () => {
+		const prompts = { send: async () => {}, isIdle: () => false, abort: () => {}, notify: () => {} };
+		const { tracker, finishes, run, settle } = tracked({ prompts });
+		run(60);
+		expect(tracker.stop("s-1", { deviceId: "phone-0001", deviceName: "iPhone" }).status).toBe("stopped");
+		tracker.runEnd();
+		await settle();
+		expect(finishes).toEqual([]);
+
+		// A queued follow-up can start before the stopped run settles, and is timed on its own.
+		run(60);
+		tracker.stop("s-1", { deviceId: "phone-0001", deviceName: "iPhone" });
+		run(10);
+		tracker.runEnd();
+		await settle();
+		expect(finishes).toEqual([]);
+		run(60);
+		tracker.runEnd();
+		await settle();
+		expect(finishes).toHaveLength(1);
+	});
+});
 
 describe("session tracker", () => {
 	test("is listed once it took a prompt, and follows the run", async () => {

@@ -2,6 +2,11 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
+## 0.7.0 - 2026-12-22
+
+- Your devices get a banner when a run of 30 seconds or more finishes, and tapping it on iPhone opens that session. Turn it off per device in the app (Computers › Notifications › When a session finishes), or for this computer with `"finishBannerSeconds": 0` in `config.json`. It needs an app version with that switch. `/pager push` shows which devices listen.
+- On your home network, pairing codes leave out addresses that only reach containers on this computer.
+
 ## 0.6.0 - 2026-12-17
 
 - Pied Pager keeps itself up to date. A few seconds after an agent window starts, it asks npm for the latest version (at most every few hours) and installs it through Oh My Pi or Pi; restart the window to load it. `/pager update` installs the latest right away, and `/pager update notify` or `/pager update off` changes how it works.

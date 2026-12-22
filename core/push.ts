@@ -6,11 +6,13 @@
  *   "provider token") signed by the `.p8` key.
  * - Otherwise through Pied Pager's push relay, with the credential the app got there. The relay holds
  *   the App Store app's key and checks the subscription. It gets only the badge and opaque ids, never
- *   the question, the project or this computer's name, so relayed banners say just that something waits.
+ *   the question, the project or this computer's name, so relayed banners say just that something waits,
+ *   or that a session has an update.
  */
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import * as http2 from "node:http2";
 import type { PendingRequest } from "./protocol";
+import type { SessionFinish } from "./sessions";
 import type { ApnsCredentials, HostState, PairedDevice, PushRegistration } from "./state";
 import { DEFAULT_TIMING } from "./timing";
 
@@ -33,6 +35,8 @@ const SEND_TIMEOUT_MS = 10_000;
 /** A request this old when a leader first hears of it was republished after a leader change, not just asked. */
 const FRESH_MS = 2 * 60 * 1000;
 const ALERTED_MAX = 512;
+/** A session that just paged with a question doesn't page again for finishing: the question matters more. */
+const QUESTION_QUIET_MS = 5000;
 
 export interface ApnsAlert {
 	title: string;
@@ -48,8 +52,8 @@ export interface ApnsPayload {
 		"thread-id"?: string;
 		category?: string;
 	};
-	/** What the app needs to open the question when the banner is tapped. */
-	pp?: { requestId: string; hostId: string };
+	/** What the app needs to open the question, or the session that finished, when the banner is tapped. */
+	pp?: { requestId: string; hostId: string } | { sessionId: string; hostId: string };
 }
 
 export interface ApnsMessage {
@@ -203,7 +207,7 @@ export function isStaleRelayCredential(result: PushResult): boolean {
 	return !result.ok && result.status === 401 && result.reason === "unknown_credential";
 }
 
-/** A short opaque stand-in, so the relay can group banners without learning the session id. */
+/** A short opaque stand-in, so the relay can group banners, and the app open a session, without the relay learning its id. */
 function opaque(text: string): string {
 	return createHash("sha256").update(text).digest("base64url").slice(0, 22);
 }
@@ -217,6 +221,10 @@ export function relayRequest(message: ApnsMessage): Record<string, unknown> {
 	if (!aps.alert) return { kind: "badge", badge: aps.badge, ...host };
 	if (!pp) return { kind: "test", badge: aps.badge, ...host };
 	const thread = aps["thread-id"];
+	if ("sessionId" in pp) {
+		const sessionRef = opaque(pp.sessionId);
+		return { kind: "finished", badge: aps.badge, ...host, sessionRef, threadId: sessionRef };
+	}
 	return {
 		kind: "question",
 		badge: aps.badge,
@@ -358,6 +366,32 @@ export function questionMessage(request: PendingRequest, badge: number, preview:
 	};
 }
 
+/**
+ * The banner for a run that finished. Ending isn't proof the work succeeded, so it never says "done". With
+ * `preview` off it leaves out what the agent said.
+ */
+export function finishedMessage(finish: SessionFinish, host: { hostId: string; hostName: string }, badge: number, preview: boolean): ApnsMessage {
+	const said = preview ? clip(oneLine(finish.said)) : "";
+	return {
+		payload: {
+			aps: {
+				alert: {
+					title: `${finish.project || "Your session"} has an update`,
+					subtitle: `On ${host.hostName}`,
+					body: said || "Tap to see where it stands.",
+				},
+				badge,
+				sound: "default",
+				"thread-id": finish.sessionId,
+			},
+			pp: { sessionId: finish.sessionId, hostId: host.hostId },
+		},
+		// A session's later finish replaces its earlier one.
+		collapseId: `fin-${opaque(finish.sessionId)}`,
+		urgent: true,
+	};
+}
+
 export function testMessage(hostName: string, badge: number): ApnsMessage {
 	return {
 		payload: {
@@ -395,10 +429,13 @@ export interface DeliveryReport {
 /**
  * Runs in the process that leads the hub. A new question pages every device that registered for
  * pushes, with the badge set to the questions still open; when one closes, the badge follows quietly.
+ * A run that finished pages the devices that asked for finishes.
  */
 export class PushNotifier {
 	private sender?: { key: string; sender: PushSender };
 	private readonly alerted = new Set<string>();
+	/** When each session last paged with a question. */
+	private readonly askedAt = new Map<string, number>();
 	private badgeTimer?: ReturnType<typeof setTimeout>;
 	/** The latest failure, for `/pager status`. Cleared by the next push that gets through. */
 	lastError?: string;
@@ -417,8 +454,21 @@ export class PushNotifier {
 		if (this.now() - Date.parse(request.createdAt) > FRESH_MS) return;
 		this.alerted.add(request.requestId);
 		if (this.alerted.size > ALERTED_MAX) this.alerted.delete(this.alerted.values().next().value!);
+		this.askedAt.delete(request.origin.sessionId);
+		this.askedAt.set(request.origin.sessionId, this.now());
+		if (this.askedAt.size > ALERTED_MAX) this.askedAt.delete(this.askedAt.keys().next().value!);
 		clearTimeout(this.badgeTimer);
 		void this.deliver(questionMessage(request, openCount, this.state.config.pushPreview));
+	}
+
+	/** A run finished: page the devices that want finishes, unless the session only just paged with a question. */
+	finished(finish: SessionFinish, openCount: number): void {
+		if (this.now() - (this.askedAt.get(finish.sessionId) ?? Number.NEGATIVE_INFINITY) < QUESTION_QUIET_MS) return;
+		const { config } = this.state;
+		void this.deliver(
+			finishedMessage(finish, config, openCount, config.pushPreview),
+			this.state.devices().filter(device => device.push?.finished),
+		);
 	}
 
 	/** An open request closed: settle the badge once a burst of closes is over. */

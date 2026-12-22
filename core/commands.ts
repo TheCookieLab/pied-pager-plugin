@@ -836,6 +836,15 @@ export class PagerCommands {
 		return `on, through Pied Pager's relay · ${count(relayed, "device")} listening${warning}`;
 	}
 
+	/** One line on banners for finished runs, for `/pager push`. */
+	private finishLine(): string {
+		const seconds = this.state.finishBannerSeconds();
+		if (seconds <= 0) return 'no banners from this computer ("finishBannerSeconds" is 0 in config.json)';
+		const wanting = (this.state.apns() ? this.state.devices() : this.relayedDevices()).filter(device => device.push?.finished).length;
+		if (wanting === 0) return "no device wants banners for these. Turn on When a session finishes in the app, under Computers › Notifications.";
+		return `a banner for runs of ${seconds} seconds or more · ${count(wanting, "device")} listening`;
+	}
+
 	/** Devices that can be paged through the relay, for computers without a key of their own. */
 	private relayedDevices() {
 		return this.state.devices().filter(device => device.push?.relay);
@@ -865,6 +874,7 @@ export class PagerCommands {
 				),
 			);
 		}
+		if (this.canPush()) lines.push("", `Finished runs: ${this.finishLine()}`);
 		if (!this.canPush()) {
 			lines.push(
 				"",

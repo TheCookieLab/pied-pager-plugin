@@ -297,6 +297,8 @@ export interface PushTokenRequest {
 	topic: string;
 	/** The device's push relay credential, when the app registered with the relay. */
 	relay?: string;
+	/** Also page this device when a run finishes. Left out means no: the app is too old to open that banner. */
+	finished?: boolean;
 }
 
 export interface PushTokenResponse {

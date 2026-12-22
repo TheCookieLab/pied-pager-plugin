@@ -32,6 +32,8 @@ export interface HostConfig {
 	answerWindowSeconds: number;
 	/** Push banners show the question itself. False sends only that a question is waiting. */
 	pushPreview: boolean;
+	/** Runs at least this long send a banner when they finish, to devices that want those. 0 turns them off here. */
+	finishBannerSeconds: number;
 	/**
 	 * A small model writes each session's two-line summary when a run settles. False (`/pager summaries off`)
 	 * makes no model calls: rows then show the first sentence of the agent's last reply.
@@ -77,6 +79,8 @@ export interface PushRegistration {
 	 * builds page through Pied Pager's relay, which holds the key and checks the subscription.
 	 */
 	relay?: string;
+	/** The device wants a banner when a run finishes. Apps from before those never say so, and get none. */
+	finished?: boolean;
 	updatedAt: string;
 }
 
@@ -105,6 +109,7 @@ interface PairingOfferRecord {
 }
 
 export const DEFAULT_PORT = 47474;
+export const DEFAULT_FINISH_BANNER_SECONDS = 30;
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
 const PAIRING_ATTEMPTS = 5;
 
@@ -219,6 +224,7 @@ export class HostState {
 			listen: stored.listen ?? "auto",
 			answerWindowSeconds: stored.answerWindowSeconds ?? 0,
 			pushPreview: stored.pushPreview ?? true,
+			finishBannerSeconds: stored.finishBannerSeconds ?? DEFAULT_FINISH_BANNER_SECONDS,
 			summaries: stored.summaries ?? true,
 			summaryModel: stored.summaryModel ?? "",
 			prompts: stored.prompts ?? false,
@@ -259,6 +265,12 @@ export class HostState {
 	/** Whether prompts from devices are on right now, re-read like {@link summariesOn}. */
 	promptsOn(): boolean {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.prompts ?? this.config.prompts;
+	}
+
+	/** How long a run must last for a finish banner (0: never), re-read like {@link summariesOn}. */
+	finishBannerSeconds(): number {
+		const seconds = readJson<Partial<HostConfig>>(this.file("config.json"))?.finishBannerSeconds ?? this.config.finishBannerSeconds;
+		return Number.isFinite(seconds) ? seconds : DEFAULT_FINISH_BANNER_SECONDS;
 	}
 
 	/** The update mode, re-read like {@link summariesOn}. */

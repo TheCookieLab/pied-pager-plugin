@@ -105,7 +105,7 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
   Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
-  Version        0.6.0 · updates install on their own
+  Version        0.7.0 · updates install on their own
   Host key       853ab585b318981b
 ```
 
@@ -153,6 +153,7 @@ The rest of the settings live in `config.json` in Pied Pager's home: `~/.pied-pa
 | `hostName` | computer name | The name devices show. |
 | `answerWindowSeconds` | `0` | OMP only: used when OMP's `ask.timeout` cannot be read. Pi's `ask` waits for as long as it takes. |
 | `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call. |
+| `finishBannerSeconds` | `30` | How long a run must take to be worth a banner when it finishes. `0` turns these banners off for this computer. |
 
 Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
 
@@ -174,6 +175,8 @@ This computer pages your iPhone (and, through it, your Apple Watch) when a quest
 
 - **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. Relayed banners carry only the badge and opaque ids, never the question, the project or this computer's name, so they say just that something needs your call. What the relay keeps is in the [privacy policy](https://piedpager.com/privacy). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
 - **Building from source:** this computer talks to Apple Push Notification service directly with your own Apple Developer key, and banners preview the question. Setup takes three steps: see [docs/push-setup.md](docs/push-setup.md). A computer with its own key always uses it.
+
+A session that finishes a run of 30 seconds or more sends a banner too, through the same two ways, and tapping it opens that session. It stays quiet when the session is waiting on a question, when you stopped the run from a device, or when more work starts within 5 seconds. Each device has its own switch: **When a session finishes**, under Computers › Notifications in the app.
 
 ## Develop
 

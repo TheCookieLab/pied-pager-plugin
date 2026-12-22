@@ -58,6 +58,14 @@ export interface DevicePrompt {
 	deviceName: string;
 }
 
+/** A run that ended and is worth a banner. */
+export interface SessionFinish {
+	sessionId: string;
+	project: string;
+	/** The first sentence of the agent's last reply. The relay never gets it. */
+	said: string;
+}
+
 /** What a harness tells the tracker about its session. */
 export interface SessionSource {
 	sessionId: string;
@@ -227,6 +235,9 @@ export interface TrackerOptions {
 	summariesOn?: () => boolean;
 	/** Whether a resumed session with history but no summary is worth a call (a device is paired). */
 	backfill?: () => boolean;
+	/** Runs at least this long get a finish banner; 0, or leaving it out, means none do. */
+	finishBannerSeconds?: () => number;
+	/** The wait after a run settles before its summary and its finish banner, for a follow-up prompt to cancel both. */
 	summaryDelayMs?: number;
 	statusThrottleMs?: number;
 	now?: () => number;
@@ -242,6 +253,11 @@ interface Live {
 	lastTurns: Turn[];
 	remote: RemotePrompt[];
 	summaryTimer?: ReturnType<typeof setTimeout>;
+	/** When the run that is going began. A run that continues by itself keeps its first start. */
+	runAt?: number;
+	/** A device stopped the run that is going, so whoever holds it knows it ended. */
+	stopped?: boolean;
+	finishTimer?: ReturnType<typeof setTimeout>;
 	summaryRun?: AbortController;
 	statusTimer?: ReturnType<typeof setTimeout>;
 	lastEmit: number;
@@ -266,6 +282,7 @@ export class SessionTracker {
 	/** Prompts being handed to the agent right now, by device and idempotency key. */
 	private readonly admitting = new Map<string, Promise<PromptReceipt>>();
 	private readonly listeners = new Set<(session: WireSession) => void>();
+	private readonly finishListeners = new Set<(finish: SessionFinish) => void>();
 	private readonly now: () => number;
 	private readonly summaryDelayMs: number;
 	private readonly statusThrottleMs: number;
@@ -282,6 +299,12 @@ export class SessionTracker {
 		return () => this.listeners.delete(listener);
 	}
 
+	/** Called when a run finished that is worth a banner. */
+	subscribeFinishes(listener: (finish: SessionFinish) => void): () => void {
+		this.finishListeners.add(listener);
+		return () => this.finishListeners.delete(listener);
+	}
+
 	/** The session as devices see it, once it took its first prompt. */
 	sessions(): WireSession[] {
 		return this.live && this.live.session.turns > 0 ? [structuredClone(this.live.session)] : [];
@@ -292,8 +315,9 @@ export class SessionTracker {
 		if (this.live?.source.sessionId === source.sessionId) {
 			// Same session, another branch (tree navigation, a branch): list what this branch holds.
 			const live = this.live;
-			// A summary under way was for the branch it left.
+			// A summary under way was for the branch it left, and whoever moved it is at the keyboard.
 			this.cancelSummary(live);
+			clearTimeout(live.finishTimer);
 			live.source = source;
 			live.session.canPrompt = source.prompts !== undefined;
 			const turns = this.readTurns(source);
@@ -338,6 +362,11 @@ export class SessionTracker {
 		const live = this.live;
 		if (!live) return;
 		this.cancelSummary(live);
+		clearTimeout(live.finishTimer);
+		// What follows a stop is a run of its own.
+		if (live.stopped) live.runAt = undefined;
+		live.stopped = undefined;
+		live.runAt ??= this.now();
 		const turns = this.readTurns(live.source);
 		live.session.turns = Math.max(live.session.turns, turns.length, 1);
 		this.fillTitle(live, turns);
@@ -378,6 +407,7 @@ export class SessionTracker {
 		this.save(turns);
 		const key = turns.at(-1)?.lastId;
 		if (key && key !== live.summaryKey) this.scheduleSummary();
+		this.scheduleFinish(live, turns);
 	}
 
 	/** One of this session's questions opened or closed. */
@@ -409,6 +439,7 @@ export class SessionTracker {
 		if (!live) return;
 		this.live = undefined;
 		this.cancelSummary(live);
+		clearTimeout(live.finishTimer);
 		clearTimeout(live.statusTimer);
 		const current = live.source.isCurrent?.() ?? true;
 		const turns = current ? this.readTurns(live.source) : live.lastTurns;
@@ -498,6 +529,7 @@ export class SessionTracker {
 		if (!port) return { status: "rejected", sessionId, reason: "not_supported" };
 		const idle = port.isIdle();
 		if (!idle) {
+			live.stopped = true;
 			port.abort();
 			port.notify(`📟 ${device.deviceName} stopped this run.`);
 		}
@@ -509,6 +541,7 @@ export class SessionTracker {
 	dispose(): void {
 		if (!this.live) return;
 		this.cancelSummary(this.live);
+		clearTimeout(this.live.finishTimer);
 		clearTimeout(this.live.statusTimer);
 	}
 
@@ -642,6 +675,25 @@ export class SessionTracker {
 		this.cancelSummary(live);
 		live.summaryTimer = setTimeout(() => void this.summarize(live), this.summaryDelayMs);
 		live.summaryTimer.unref?.();
+	}
+
+	/** Say that the run which just settled finished, if it was long enough and nothing follows it. */
+	private scheduleFinish(live: Live, turns: readonly Turn[]): void {
+		const { runAt, stopped } = live;
+		// Settling can be reported twice; the first one counts.
+		if (runAt === undefined) return;
+		live.runAt = undefined;
+		live.stopped = undefined;
+		clearTimeout(live.finishTimer);
+		const least = this.options.finishBannerSeconds?.() ?? 0;
+		if (least <= 0 || stopped || this.now() - runAt < least * 1000) return;
+		const finish: SessionFinish = { sessionId: live.source.sessionId, project: live.source.project, said: fallbackSummary(turns) };
+		live.finishTimer = setTimeout(() => {
+			// A question since then has its own banner, and work since then isn't finished.
+			if (this.live !== live || live.session.state !== "resting") return;
+			for (const listener of this.finishListeners) listener(finish);
+		}, this.summaryDelayMs);
+		live.finishTimer.unref?.();
 	}
 
 	private async summarize(live: Live): Promise<void> {

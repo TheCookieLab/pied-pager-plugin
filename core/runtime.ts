@@ -48,6 +48,7 @@ export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 			summarize: () => options.summarize?.(state),
 			summariesOn: () => state.summariesOn(),
 			backfill: () => state.devices().length > 0,
+			finishBannerSeconds: () => state.finishBannerSeconds(),
 		});
 		// A session waits while one of its questions is open.
 		book.subscribe(request => sessions.question(request.origin.sessionId, request.requestId, request.state === "open"));
