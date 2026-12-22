@@ -123,11 +123,11 @@ export class TestDevice {
 		return { ...base, dataJson, signature: await this.signer.sign(answerSigningString(base, sha256Hex(dataJson))) };
 	}
 
-	/** Open `GET /v1/events`; events arrive verified in `events`. */
-	async stream(baseUrl: string): Promise<EventStream> {
+	/** Open `GET /v1/events`; events arrive verified in `events`. `query` is what a newer app adds (`?approvals=1`). */
+	async stream(baseUrl: string, query = ""): Promise<EventStream> {
 		const time = Date.now();
 		const controller = new AbortController();
-		const response = await hostFetch(`${baseUrl}/v1/events`, { headers: await this.headers("GET", "/v1/events", "", time), signal: controller.signal });
+		const response = await hostFetch(`${baseUrl}/v1/events${query}`, { headers: await this.headers("GET", `/v1/events${query}`, "", time), signal: controller.signal });
 		if (!response.ok || !response.body) throw new Error(`events: ${response.status}`);
 		const stream = new EventStream(controller);
 		void stream.pump(response.body, this.hostPublicKey!, time);

@@ -91,7 +91,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
-| `/pager log` | The last prompts that came from your devices, and any that were refused. |
+| `/pager log` | The last prompts that came from your devices, any that were refused, and the approvals answered from a device. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
@@ -114,6 +114,17 @@ Anything that needs your attention shows under it with a ⚠️, along with what
 In Pi, the terminal question says which of your devices can answer it too, so you know you're free to walk away.
 
 One window serves devices for every OMP and Pi window on the computer, and another takes over when it closes.
+
+### Approvals on your phone
+
+If you run Oh My Pi with approvals on (`tools.approvalMode` set to `always-ask`, `always-ask-cached` or `write`), it asks before a tool runs. Pied Pager passes that same prompt to your devices: the heading, the command or path, and Oh My Pi's own choices. Answer on the iPhone or the Watch and the terminal's prompt closes with `📟 Approve on iPhone. Off it goes!`; answer in the terminal and the card on your phone closes.
+
+Pied Pager only mirrors. It never adds a prompt, never hides one, and keeps no list of commands: what needs approval is Oh My Pi's call, set in Oh My Pi. In the default mode (`yolo`) nothing asks, so nothing reaches your devices. Prompts Oh My Pi lets only the terminal answer (a provider's safety check, a restricted folder) stay in the terminal.
+
+- Needs Oh My Pi 19.4.3 or newer. Pi has no approval prompts of its own.
+- The prompt's text goes straight to your paired devices, never through Pied Pager's relay; a banner says only that something is waiting (with your own APNs key it may name the project and the tool).
+- Each approval answered from a device lands in `/pager log` and `audit.jsonl`: the tool and the choice, never the command.
+- Answering approvals in the app is part of Pied Pager Plus. Without it the prompt simply stays in your terminal.
 
 ### Sessions on your phone
 

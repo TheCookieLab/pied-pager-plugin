@@ -41,7 +41,8 @@ export function createAskTool(deps: AskDeps): ToolDefinition {
 		description: native.description,
 		parameters: native.parameters,
 		approval: native.approval,
-		concurrency: native.concurrency,
+		// Oh My Pi dropped `concurrency` from its tools after 19.4; copied where it still exists.
+		...("concurrency" in native ? { concurrency: (native as { concurrency?: unknown }).concurrency } : {}),
 		strict: native.strict,
 		lenientArgValidation: native.lenientArgValidation,
 		loadMode: native.loadMode,

@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
+import { permissionPrompt } from "../../../core/permission";
+import { approvalAlert, badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
 import { FORM, testState, waitFor } from "../../helpers";
 import { CREDENTIALS, fakeSender, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
 
 const FAST = 10;
+/** That many requests open, none of them an approval prompt. */
+const open = (count: number) => ({ all: count, questions: count });
 const FINISH = { sessionId: "0190f2c4-0000-7000-8000-0000000000aa", project: "pied-pager", said: "Fixed the login bug." };
 const HOST = { hostId: "host", hostName: "Studio Mac" };
 const cleanup: (() => void)[] = [];
@@ -69,6 +72,88 @@ describe("banner copy", () => {
 	});
 });
 
+/** A request for one of the agent's own approval prompts. */
+function approval(overrides: Parameters<typeof request>[0] = {}) {
+	const permission = permissionPrompt({
+		tool: "bash",
+		text: "Allow tool: bash\nCommand: rm -rf build",
+		choices: [
+			{ id: "once", label: "Approve", role: "approve", lasting: false },
+			{ id: "deny", label: "Deny", role: "deny", lasting: false },
+		],
+	});
+	return request({ requestId: "0190f2c4-0000-7000-8000-00000000000a", kind: "permission", permission, form: { context: [], fields: [], cards: [] }, defaults: {}, ...overrides });
+}
+
+describe("approval banners", () => {
+	test("name the project and the tool, and leave what the tool would do to the app", () => {
+		const alert = approvalAlert(approval(), true);
+		expect(alert).toEqual({ title: "✋ pied-pager is waiting for your OK", subtitle: "On Studio Mac", body: "It wants to use bash. Tap to see exactly what, then make the call." });
+		const message = questionMessage(approval(), 2, true);
+		expect(message.payload.aps.alert).toEqual(alert);
+		expect(JSON.stringify(message)).not.toContain("rm -rf");
+		// With previews off the tool stays home too.
+		const quiet = approvalAlert(approval({ origin: { hostId: "h", hostName: "Studio Mac", sessionId: "s", project: "", subagent: true } }), false);
+		expect(quiet).toEqual({ title: "✋ Your agent is waiting for your OK", subtitle: "A helper agent on Studio Mac", body: "Something needs your call. Tap to answer from right here." });
+	});
+
+	test("through the relay an approval is a question like any other: a kind, a badge and opaque ids", () => {
+		const relayed = relayRequest({ ...questionMessage(approval(), 2, true), hostId: "host" });
+		expect(relayed).toEqual({ kind: "question", badge: 2, requestId: approval().requestId, hostId: "host", sumBadges: true, threadId: expect.any(String) });
+		for (const secret of ["bash", "rm -rf", "pied-pager", "Studio Mac", "s1"]) expect(JSON.stringify(relayed)).not.toContain(secret);
+	});
+
+	test("page, and count for, only the devices whose app shows approvals", async () => {
+		const state = await stateWithDevice();
+		state.addDevice({ deviceId: "phone-0002", name: "New iPhone", publicKey: "k", pairedAt: "" });
+		state.setPush("phone-0002", { ...TARGET, token: "b".repeat(64), approvals: true });
+		const fake = fakeSender();
+		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
+		cleanup.push(() => notifier.stop());
+		const tokens = () => fake.sent.map(({ target, message }) => [target.token.slice(0, 1), message.payload.aps.badge]).sort();
+
+		notifier.opened(approval(), { all: 2, questions: 1 }, true);
+		await waitFor(() => fake.sent.length === 1);
+		await Bun.sleep(20);
+		expect(tokens()).toEqual([["b", 2]]);
+
+		// A question pages both, each with the count its app can show.
+		fake.sent.length = 0;
+		notifier.opened(request(), { all: 3, questions: 2 }, true);
+		await waitFor(() => fake.sent.length === 2);
+		expect(tokens()).toEqual([
+			["a", 2],
+			["b", 3],
+		]);
+
+		fake.sent.length = 0;
+		notifier.closed({ all: 1, questions: 0 });
+		await waitFor(() => fake.sent.length === 2);
+		expect(tokens()).toEqual([
+			["a", 0],
+			["b", 1],
+		]);
+	});
+
+	test("a device that gets no page for an approval still gets the badge update it was owed", async () => {
+		const state = await stateWithDevice();
+		const fake = fakeSender();
+		// A long pause after a close, so its badge update is still waiting when the approval opens.
+		const notifier = new PushNotifier(state, fake.factory, Date.now, 60_000);
+		cleanup.push(() => notifier.stop());
+		notifier.closed(open(0));
+		notifier.opened(approval(), { all: 1, questions: 0 }, true);
+		await waitFor(() => fake.sent.length === 1);
+		expect(fake.sent[0]!.message.payload.aps).toEqual({ badge: 0 });
+
+		// With nothing owed, an approval sends that device nothing at all.
+		fake.sent.length = 0;
+		notifier.opened(approval({ requestId: "0190f2c4-0000-7000-8000-00000000000b" }), { all: 2, questions: 0 }, true);
+		await Bun.sleep(20);
+		expect(fake.sent).toEqual([]);
+	});
+});
+
 describe("push notifier", () => {
 	test("pages every listening device once per new question, with the open count as badge", async () => {
 		const state = await stateWithDevice();
@@ -77,9 +162,9 @@ describe("push notifier", () => {
 		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
 		cleanup.push(() => notifier.stop());
 
-		notifier.opened(request(), 3, true);
-		notifier.opened(request(), 3, false);
-		notifier.opened(request(), 3, true);
+		notifier.opened(request(), open(3), true);
+		notifier.opened(request(), open(3), false);
+		notifier.opened(request(), open(3), true);
 		await waitFor(() => fake.sent.length === 1);
 		const { target, message } = fake.sent[0]!;
 		expect(target.token).toBe(TOKEN);
@@ -97,7 +182,7 @@ describe("push notifier", () => {
 		state.addDevice({ deviceId: "phone-0003", name: "Switched off", publicKey: "k", pairedAt: "" });
 		state.setPush("phone-0003", { ...TARGET, token: "c".repeat(64), finished: false });
 		const fake = fakeSender();
-		new PushNotifier(state, fake.factory, Date.now, FAST).finished(FINISH, 0);
+		new PushNotifier(state, fake.factory, Date.now, FAST).finished(FINISH, open(0));
 		await Bun.sleep(20);
 		expect(fake.sent.map(({ target }) => target.token)).toEqual([TOKEN]);
 	});
@@ -109,11 +194,11 @@ describe("push notifier", () => {
 		let now = Date.now();
 		const notifier = new PushNotifier(state, fake.factory, () => now, FAST);
 		cleanup.push(() => notifier.stop());
-		notifier.opened(request(), 1, true);
-		notifier.finished({ ...FINISH, sessionId: "s1" }, 0);
-		notifier.finished(FINISH, 0);
+		notifier.opened(request(), open(1), true);
+		notifier.finished({ ...FINISH, sessionId: "s1" }, open(0));
+		notifier.finished(FINISH, open(0));
 		now += 5000;
-		notifier.finished({ ...FINISH, sessionId: "s1" }, 0);
+		notifier.finished({ ...FINISH, sessionId: "s1" }, open(0));
 		await waitFor(() => fake.sent.length === 3);
 		expect(fake.sent.map(({ message }) => message.payload.aps["thread-id"])).toEqual(["s1", FINISH.sessionId, "s1"]);
 		expect(fake.sent[0]!.message.payload.pp).toMatchObject({ requestId: request().requestId });
@@ -123,7 +208,7 @@ describe("push notifier", () => {
 		const state = await stateWithDevice();
 		const fake = fakeSender();
 		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
-		notifier.opened(request({ createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }), 1, true);
+		notifier.opened(request({ createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString() }), open(1), true);
 		await Bun.sleep(20);
 		expect(fake.sent).toHaveLength(0);
 	});
@@ -133,9 +218,9 @@ describe("push notifier", () => {
 		const fake = fakeSender();
 		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
 		cleanup.push(() => notifier.stop());
-		notifier.closed(2);
-		notifier.closed(1);
-		notifier.closed(0);
+		notifier.closed(open(2));
+		notifier.closed(open(1));
+		notifier.closed(open(0));
 		await waitFor(() => fake.sent.length === 1, 2000);
 		await Bun.sleep(50);
 		expect(fake.sent).toHaveLength(1);
@@ -146,14 +231,14 @@ describe("push notifier", () => {
 		const state = await stateWithDevice();
 		const fake = fakeSender([{ ok: false, status: 410, reason: "Unregistered" }]);
 		const notifier = new PushNotifier(state, fake.factory, Date.now, FAST);
-		const reports = await notifier.test(0);
+		const reports = await notifier.test(open(0));
 		expect(reports).toEqual([{ device: "David's iPhone", result: { ok: false, status: 410, reason: "Unregistered" } }]);
 		expect(state.device("phone-0001")!.push).toBeUndefined();
 		expect(notifier.lastError).toContain("stale");
 
 		const keyProblem = new PushNotifier(state, fakeSender([{ ok: false, status: 403, reason: "InvalidProviderToken" }]).factory);
 		state.setPush("phone-0001", TARGET);
-		await keyProblem.test(0);
+		await keyProblem.test(open(0));
 		expect(keyProblem.lastError).toContain("Team ID");
 		// Only dead tokens are dropped.
 		expect(state.device("phone-0001")!.push?.token).toBe(TOKEN);
@@ -162,11 +247,11 @@ describe("push notifier", () => {
 	test("does nothing without a key or a listening device", async () => {
 		const quiet = await stateWithDevice(false);
 		const fake = fakeSender();
-		expect(await new PushNotifier(quiet, fake.factory).test(0)).toEqual([]);
+		expect(await new PushNotifier(quiet, fake.factory).test(open(0))).toEqual([]);
 		const keyless = await testState();
 		keyless.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
 		keyless.setPush("phone-0001", TARGET);
-		expect(await new PushNotifier(keyless, fake.factory).test(0)).toEqual([]);
+		expect(await new PushNotifier(keyless, fake.factory).test(open(0))).toEqual([]);
 		expect(fake.sent).toHaveLength(0);
 	});
 });
@@ -263,7 +348,7 @@ describe("push relay", () => {
 			asked.push(credentials);
 			return fake.factory();
 		});
-		const reports = await notifier.test(0);
+		const reports = await notifier.test(open(0));
 		expect(asked).toEqual([undefined]);
 		expect(reports.map(report => report.device)).toEqual(["iPhone"]);
 		expect(fake.sent[0]!.target.relay).toBe(RELAY);
@@ -274,12 +359,12 @@ describe("push relay", () => {
 		state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
 		state.setPush("phone-0001", { ...TARGET, relay: RELAY });
 		const unpaid = new PushNotifier(state, fakeSender([{ ok: false, status: 402, reason: "subscription_required" }]).factory);
-		await unpaid.test(0);
+		await unpaid.test(open(0));
 		expect(unpaid.lastError).toContain("Pied Pager Plus");
 		expect(state.device("phone-0001")!.push?.relay).toBe(RELAY);
 
 		const forgot = new PushNotifier(state, fakeSender([{ ok: false, status: 401, reason: "unknown_credential" }]).factory);
-		await forgot.test(0);
+		await forgot.test(open(0));
 		expect(state.device("phone-0001")!.push).toMatchObject({ token: TOKEN });
 		expect(state.device("phone-0001")!.push?.relay).toBeUndefined();
 		expect(forgot.lastError).toContain("signs up again");
@@ -294,7 +379,7 @@ describe("push relay", () => {
 			},
 			close: () => {},
 		}));
-		await racing.test(0);
+		await racing.test(open(0));
 		expect(state.device("phone-0001")!.push?.relay).toBe(fresh);
 	});
 });

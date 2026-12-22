@@ -349,11 +349,23 @@ function headline(form: PendingRequest["form"]): string {
 	return cards.length > 0 ? `${cards.length} cards to sort` : "";
 }
 
+/**
+ * The banner for one of the agent's own approval prompts. It may name the project and the tool; what the
+ * tool is about to do (the command, the paths) is only ever read over the direct connection, in the app.
+ */
+export function approvalAlert(request: PendingRequest, preview: boolean): ApnsAlert {
+	const project = request.origin.project || "Your agent";
+	const subtitle = request.origin.subagent ? `A helper agent on ${request.origin.hostName}` : `On ${request.origin.hostName}`;
+	const tool = oneLine(request.permission?.tool ?? "");
+	const body = preview && tool ? clip(`It wants to use ${tool}. Tap to see exactly what, then make the call.`) : "Something needs your call. Tap to answer from right here.";
+	return { title: `✋ ${project} is waiting for your OK`, subtitle, body };
+}
+
 export function questionMessage(request: PendingRequest, badge: number, preview: boolean): ApnsMessage {
 	return {
 		payload: {
 			aps: {
-				alert: questionAlert(request, preview),
+				alert: request.kind === "permission" ? approvalAlert(request, preview) : questionAlert(request, preview),
 				badge,
 				sound: "default",
 				"thread-id": request.origin.sessionId,
@@ -426,9 +438,26 @@ export interface DeliveryReport {
 	result: PushResult;
 }
 
+/** How many requests are open: all of them, and the ones every version of the app can show. */
+export interface OpenCounts {
+	all: number;
+	/** Without the agent's approval prompts, which only newer apps show. */
+	questions: number;
+}
+
+/** Whether the app on `device` said it shows approval prompts when it registered for pushes. */
+function showsApprovals(device: PairedDevice): boolean {
+	return device.push?.approvals === true;
+}
+
+function badgeFor(device: PairedDevice, open: OpenCounts): number {
+	return showsApprovals(device) ? open.all : open.questions;
+}
+
 /**
  * Runs in the process that leads the hub. A new question pages every device that registered for
- * pushes, with the badge set to the questions still open; when one closes, the badge follows quietly.
+ * pushes, with the badge set to the requests still open; when one closes, the badge follows quietly.
+ * An approval prompt pages, and counts for, only the devices whose app shows them.
  * A run that finished pages the devices that asked for finishes.
  */
 export class PushNotifier {
@@ -448,7 +477,7 @@ export class PushNotifier {
 	) {}
 
 	/** A request opened or changed. `isNew` when the hub had not seen it open before. */
-	opened(request: PendingRequest, openCount: number, isNew: boolean): void {
+	opened(request: PendingRequest, open: OpenCounts, isNew: boolean): void {
 		if (!isNew || this.alerted.has(request.requestId)) return;
 		// A leader that just took over hears every open request again; those were paged already.
 		if (this.now() - Date.parse(request.createdAt) > FRESH_MS) return;
@@ -457,30 +486,42 @@ export class PushNotifier {
 		this.askedAt.delete(request.origin.sessionId);
 		this.askedAt.set(request.origin.sessionId, this.now());
 		if (this.askedAt.size > ALERTED_MAX) this.askedAt.delete(this.askedAt.keys().next().value!);
+		// A page carries the badge, so it stands in for a badge update that was still waiting out its burst.
+		const badgeWaiting = this.badgeTimer !== undefined;
 		clearTimeout(this.badgeTimer);
-		void this.deliver(questionMessage(request, openCount, this.state.config.pushPreview));
+		this.badgeTimer = undefined;
+		const approval = request.kind === "permission";
+		const preview = this.state.config.pushPreview;
+		void this.deliver(device => {
+			if (!approval || showsApprovals(device)) return questionMessage(request, badgeFor(device, open), preview);
+			// No page for a device that can't show the prompt, but the badge update it was owed still goes.
+			return badgeWaiting ? badgeMessage(badgeFor(device, open)) : undefined;
+		});
 	}
 
 	/** A run finished: page the devices that want finishes, unless the session only just paged with a question. */
-	finished(finish: SessionFinish, openCount: number): void {
+	finished(finish: SessionFinish, open: OpenCounts): void {
 		if (this.now() - (this.askedAt.get(finish.sessionId) ?? Number.NEGATIVE_INFINITY) < QUESTION_QUIET_MS) return;
 		const { config } = this.state;
 		void this.deliver(
-			finishedMessage(finish, config, openCount, config.pushPreview),
+			device => finishedMessage(finish, config, badgeFor(device, open), config.pushPreview),
 			this.state.devices().filter(device => device.push?.finished),
 		);
 	}
 
 	/** An open request closed: settle the badge once a burst of closes is over. */
-	closed(openCount: number): void {
+	closed(open: OpenCounts): void {
 		clearTimeout(this.badgeTimer);
-		this.badgeTimer = setTimeout(() => void this.deliver(badgeMessage(openCount)), this.badgeDebounceMs);
+		this.badgeTimer = setTimeout(() => {
+			this.badgeTimer = undefined;
+			void this.deliver(device => badgeMessage(badgeFor(device, open)));
+		}, this.badgeDebounceMs);
 		this.badgeTimer.unref?.();
 	}
 
 	/** Page every registered device with a test banner. */
-	test(openCount: number): Promise<DeliveryReport[]> {
-		return this.deliver(testMessage(this.state.config.hostName, openCount));
+	test(open: OpenCounts): Promise<DeliveryReport[]> {
+		return this.deliver(device => testMessage(this.state.config.hostName, badgeFor(device, open)));
 	}
 
 	/**
@@ -490,7 +531,7 @@ export class PushNotifier {
 	 */
 	async release(devices: PairedDevice[]): Promise<DeliveryReport[]> {
 		if (this.state.apns()) return [];
-		return this.deliver(badgeMessage(0), devices.filter(device => device.push?.relay));
+		return this.deliver(() => badgeMessage(0), devices.filter(device => device.push?.relay));
 	}
 
 	stop(): void {
@@ -510,14 +551,19 @@ export class PushNotifier {
 		return { sender: this.sender.sender, viaRelay: !credentials };
 	}
 
-	private async deliver(message: ApnsMessage, to: PairedDevice[] = this.state.devices()): Promise<DeliveryReport[]> {
+	/** Send each registered device its message; `messageFor` leaves out a device by returning nothing. */
+	private async deliver(messageFor: (device: PairedDevice) => ApnsMessage | undefined, to: PairedDevice[] = this.state.devices()): Promise<DeliveryReport[]> {
 		const listening = to.filter(device => device.push);
 		if (listening.length === 0) return [];
 		const { sender, viaRelay } = this.currentSender();
 		// Without a key of our own, only devices that registered with the relay can be paged.
-		const devices = viaRelay ? listening.filter(device => device.push!.relay) : listening;
+		const reachable = viaRelay ? listening.filter(device => device.push!.relay) : listening;
+		const pages = reachable.flatMap(device => {
+			const message = messageFor(device);
+			return message ? [{ device, message }] : [];
+		});
 		return Promise.all(
-			devices.map(async device => {
+			pages.map(async ({ device, message }) => {
 				const push = device.push!;
 				const result = await sender.send(push, { ...message, hostId: this.state.config.hostId });
 				if (result.ok) this.lastError = undefined;

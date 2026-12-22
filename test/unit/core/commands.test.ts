@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { answeredOnMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../../core/commands";
 import type { PagerBridge } from "../../../core/commands";
 import { RequestBook } from "../../../core/requests";
 import type { HostState } from "../../../core/state";
@@ -215,13 +215,19 @@ describe("/pager", () => {
 		expect(state.device("abcdef123456")?.prompts?.allowed).toBeUndefined();
 
 		await commands.run("log", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("No prompts from devices yet.");
+		expect(ui.notes.pop()!.text).toContain("Nothing from your devices yet.");
 		const { appendAudit } = await import("../../../core/prompts");
 		appendAudit(state.home, { at: new Date().toISOString(), kind: "prompt", deviceId: "abcdef123456", device: "iPhone", sessionId: "s", project: "relay", deliverAs: "followUp", outcome: "started", text: "Run the\ntests" });
 		appendAudit(state.home, { at: new Date().toISOString(), kind: "prompt", deviceId: "abcdef123456", device: "iPhone", sessionId: "s", outcome: "device_not_allowed", chars: 4 });
 		await commands.run("log", ui.ctx);
 		const log = ui.notes.pop()!.text;
 		expect(log).toMatch(/iPhone · refused: not allowed\n.*iPhone → relay · sent: Run the tests/);
+		// An approval answered from a device is listed by tool and choice.
+		appendAudit(state.home, { at: new Date().toISOString(), kind: "approval", deviceId: "abcdef123456", device: "iPhone", sessionId: "s", project: "relay", tool: "bash", choice: "Approve bash for this session", outcome: "approved" });
+		await commands.run("log", ui.ctx);
+		expect(ui.notes.pop()!.text).toMatch(/Latest from your devices, newest first\n\n.*iPhone → relay · bash: Approve bash for this session\n/);
+		expect(approvalAnsweredMessage({ label: "Approve", role: "approve" }, "Watch")).toBe("📟 Approve on Watch. Off it goes!");
+		expect(approvalAnsweredMessage({ label: "Deny", role: "deny" }, "iPhone")).toBe("📟 Deny on iPhone. That one stays put.");
 	});
 
 	test("devices, revoke and status", async () => {

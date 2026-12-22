@@ -192,7 +192,7 @@ export class PromptGate {
 
 export interface AuditEntry {
 	at: string;
-	kind: "prompt" | "stop";
+	kind: "prompt" | "stop" | "approval";
 	deviceId: string;
 	device: string;
 	sessionId: string;
@@ -204,6 +204,10 @@ export interface AuditEntry {
 	/** The prompt's text, for prompts that reached a session. */
 	text?: string;
 	chars?: number;
+	/** For an approval answered from a device: the tool that asked. Never the command or what it touches. */
+	tool?: string;
+	/** For an approval: the label of the choice the device picked, as the agent's own prompt worded it. */
+	choice?: string;
 }
 
 const AUDIT_FILE = "audit.jsonl";

@@ -93,6 +93,42 @@ export interface RequestOrigin {
 	subagent: boolean;
 }
 
+/** What picking a permission choice does: lets the call run, refuses it, or something else the agent offers. */
+export type PermissionRole = "approve" | "deny" | "other";
+
+/** One choice of the agent's own approval prompt. */
+export interface PermissionChoice {
+	/** What an answer names: `once`, `session`, `deny`, or `grant:<scope>[:always]`. */
+	id: string;
+	/** The choice's label, as the terminal prompt words it. */
+	label: string;
+	role: PermissionRole;
+	/** True when the agent remembers the choice past this one call (for the session, a folder, or for good). */
+	lasting: boolean;
+}
+
+/**
+ * The agent's own approval prompt for one tool call (capability "approvals"), passed through as the
+ * terminal shows it. Pied Pager adds no prompt, choice or text of its own.
+ */
+export interface PermissionPrompt {
+	/** The tool's name, as the agent shows it. */
+	tool: string;
+	/** The prompt's heading, as shown in the terminal ("Allow tool: bash"). */
+	title: string;
+	/** The prompt's detail lines (the command, the path): at most 40 lines of 500 characters. */
+	lines: string[];
+	/** Lines or characters were cut to fit; the whole prompt is in the terminal. */
+	truncated: boolean;
+	/** Why the agent asks, when it says. */
+	reason?: string;
+	/** One per choice the terminal prompt offers. A device offers no other. */
+	choices: PermissionChoice[];
+}
+
+export const PERMISSION_MAX_LINES = 40;
+export const PERMISSION_MAX_LINE_CHARS = 500;
+
 export interface PendingRequest {
 	/** Stable across revisions. UUIDv7. */
 	requestId: string;
@@ -101,6 +137,13 @@ export interface PendingRequest {
 	fingerprint: string;
 	toolCallId: string;
 	origin: RequestOrigin;
+	/**
+	 * Absent for a question. `permission`: the agent's approval prompt for a tool call, in `permission`;
+	 * `form` is then empty and the answer is `{"choice": "<id>"}`. Only devices that ask for approvals
+	 * (`?approvals=1`) are sent these.
+	 */
+	kind?: "permission";
+	permission?: PermissionPrompt;
 	form: FormSchema;
 	/** What the form submits untouched (prefills, preselections, hidden inputs). */
 	defaults: FormData;
@@ -163,6 +206,8 @@ export type HostEvent =
 	 * when it has `prompts`.
 	 */
 	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[]; sessions?: WireSession[]; prompting?: PromptingStatus }
+	/** What the host can do changed (an agent that passes approvals through opened or closed). Only to devices that asked for approvals. */
+	| { type: "host"; host: HostInfo }
 	| { type: "request"; request: PendingRequest }
 	| { type: "closed"; request: PendingRequest }
 	/** A session was listed or changed (including ending). Status changes come at most every 2 seconds. */
@@ -251,11 +296,15 @@ export interface HostInfo {
 	hostName: string;
 	/** base64 x9.63 (uncompressed) P-256 public key the host signs responses with. */
 	hostPublicKey: string;
-	/** Always false in this version: tool approvals stay on the computer. */
+	/**
+	 * True while an agent on this computer passes its own approval prompts through to devices (capability
+	 * `approvals`): today Oh My Pi 19.4.3 or newer. False on hosts where approvals stay on the computer.
+	 */
 	remoteApprovals: boolean;
 	/**
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
-	 * allowed at the computer can send prompts). Older hosts leave it out, so a device hides what they lack.
+	 * allowed at the computer can send prompts), `approvals` (exactly when `remoteApprovals` is true). Older
+	 * hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
 }
@@ -297,6 +346,8 @@ export interface PushTokenRequest {
 	topic: string;
 	/** The device's push relay credential, when the app registered with the relay. */
 	relay?: string;
+	/** This app shows approval prompts, so page it for those too. Older apps leave it out. */
+	approvals?: boolean;
 	/** Also page this device when a run finishes. Left out means no: the app is too old to open that banner. */
 	finished?: boolean;
 }

@@ -31,7 +31,7 @@ const SUBCOMMANDS = [
 	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
 	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
 	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
-	{ name: "log", usage: "log", description: "The last prompts that came from your devices" },
+	{ name: "log", usage: "log", description: "The last prompts and approvals that came from your devices" },
 	{ name: "update", usage: "update [mode]", description: "Get the latest Pied Pager now; auto, notify or off sets how it updates" },
 	{ name: "help", usage: "help", description: "Show this list" },
 ];
@@ -234,6 +234,14 @@ function table(rows: readonly (readonly [string, string])[]): string[] {
 /** The line both adapters show once a paired device answered and the terminal dialog closed. */
 export function answeredOnMessage(deviceName: string): string {
 	return `📟 Answered on ${deviceName}. Carrying on!`;
+}
+
+/**
+ * The line Oh My Pi's window shows once a paired device answered one of its approval prompts. `label` is the
+ * prompt's own wording for the choice, so the terminal records exactly what was picked.
+ */
+export function approvalAnsweredMessage(choice: { label: string; role: string }, deviceName: string): string {
+	return choice.role === "deny" ? `📟 ${choice.label} on ${deviceName}. That one stays put.` : `📟 ${choice.label} on ${deviceName}. Off it goes!`;
 }
 
 /** What `/pager` says when a subcommand threw: the error, and a way forward. */
@@ -795,11 +803,11 @@ export class PagerCommands {
 		);
 	}
 
-	/** `/pager log`: the last prompts from devices, newest first. */
+	/** `/pager log`: the last prompts and approvals from devices, newest first. */
 	private log(ctx: { ui: PagerUI }): void {
 		const entries = readAudit(this.state.home, 15);
 		if (entries.length === 0) {
-			ctx.ui.notify("📜 No prompts from devices yet. Once one comes in, it's listed here.", "info");
+			ctx.ui.notify("📜 Nothing from your devices yet. Once a prompt or an approval comes in, it's listed here.", "info");
 			return;
 		}
 		const outcome: Record<string, string> = {
@@ -817,9 +825,11 @@ export class PagerCommands {
 			const when = new Date(entry.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 			const where = entry.project ? ` → ${promptPreview(entry.project, 40)}` : "";
 			const what = entry.kind === "stop" ? "" : entry.text ? `: ${promptPreview(entry.text, 70)}` : "";
+			// An approval lists the tool and the choice; what the tool was about to do stays in the session.
+			if (entry.kind === "approval") return `  ${when}  ${entry.device}${where} · ${promptPreview(entry.tool ?? "a tool", 30)}: ${promptPreview(entry.choice ?? entry.outcome, 50)}`;
 			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
 		});
-		ctx.ui.notify(["📜 Last prompts from your devices, newest first", "", ...lines, "", `Everything is in ${this.state.home}/audit.jsonl.`].join("\n"), "info");
+		ctx.ui.notify(["📜 Latest from your devices, newest first", "", ...lines, "", `Everything is in ${this.state.home}/audit.jsonl.`].join("\n"), "info");
 	}
 
 	/** One line on push banners, for `/pager status` and `/pager push`. */

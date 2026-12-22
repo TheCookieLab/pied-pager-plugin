@@ -11,6 +11,7 @@ import {
 	answerSigningString,
 	type FormData,
 	type PendingRequest,
+	type PermissionPrompt,
 	type Receipt,
 	type RejectReason,
 	type RequestState,
@@ -27,6 +28,8 @@ const CLOSED_KEEP = 64;
 
 export interface PublishInput {
 	question: Question;
+	/** The agent's own approval prompt, when the request is one (see `permission.ts`) rather than a question. */
+	permission?: PermissionPrompt;
 	toolCallId: string;
 	sessionId: string;
 	project: string;
@@ -43,6 +46,7 @@ interface Entry {
 	request: PendingRequest;
 	question: Question;
 	onRemote?: (answer: RemoteAnswer) => void;
+	settle?: (answer: RemoteAnswer) => boolean;
 }
 
 export class RequestBook {
@@ -88,10 +92,16 @@ export class RequestBook {
 	 * Open a request for an `ask` call. A re-ask shortly after the same session's previous ask was
 	 * cancelled or interrupted continues that request: the same question keeps its revision (a draft
 	 * on the phone still fits), a changed question gets the next revision.
+	 *
+	 * A permission prompt is always a request of its own: an agent can hold several at once, beside a
+	 * question, and each belongs to one tool call.
+	 *
+	 * `settle` is for a harness that has to take a device's answer itself: it runs before the answer is
+	 * accepted, and returning false (the harness settled the prompt a moment ago) turns the answer away.
 	 */
-	publish(input: PublishInput, onRemote: (answer: RemoteAnswer) => void): PendingRequest {
+	publish(input: PublishInput, onRemote: (answer: RemoteAnswer) => void, settle?: (answer: RemoteAnswer) => boolean): PendingRequest {
 		const now = this.now();
-		const previous = this.lastOfSession(input.sessionId);
+		const previous = input.permission ? undefined : this.lastQuestionOfSession(input.sessionId);
 		// One dialog per session at a time: a new ask replaces one still open.
 		if (previous?.request.state === "open") this.close(previous.request.requestId, "superseded");
 		const relink =
@@ -113,6 +123,7 @@ export class RequestBook {
 			fingerprint: input.question.fingerprint,
 			toolCallId: input.toolCallId,
 			origin,
+			...(input.permission ? { kind: "permission" as const, permission: input.permission } : {}),
 			form: input.question.schema,
 			defaults: input.question.defaults,
 			createdAt: relink ? previous.request.createdAt : new Date(now).toISOString(),
@@ -121,15 +132,17 @@ export class RequestBook {
 		};
 		// Map order is insertion order; re-insert so the newest request of a session is last.
 		this.entries.delete(fresh.requestId);
-		this.entries.set(fresh.requestId, { request: fresh, question: input.question, onRemote });
+		this.entries.set(fresh.requestId, { request: fresh, question: input.question, onRemote, ...(settle ? { settle } : {}) });
 		this.prune();
 		this.emit(fresh);
 		return structuredClone(fresh);
 	}
 
-	private lastOfSession(sessionId: string): Entry | undefined {
+	private lastQuestionOfSession(sessionId: string): Entry | undefined {
 		let last: Entry | undefined;
-		for (const entry of this.entries.values()) if (entry.request.origin.sessionId === sessionId) last = entry;
+		for (const entry of this.entries.values()) {
+			if (entry.request.origin.sessionId === sessionId && entry.request.kind === undefined) last = entry;
+		}
 		return last;
 	}
 
@@ -141,6 +154,7 @@ export class RequestBook {
 		entry.request.closedAt = new Date(this.now()).toISOString();
 		if (acceptedBy) entry.request.acceptedBy = acceptedBy;
 		entry.onRemote = undefined;
+		entry.settle = undefined;
 		this.emit(entry.request);
 	}
 
@@ -204,6 +218,9 @@ export class RequestBook {
 		}
 		const checked: AnswerCheck = entry.question.check(raw);
 		if (!checked.ok) return reject("invalid_answer", { errors: checked.errors });
+
+		// A prompt the harness settles itself has the last word: one it closed a moment ago takes no answer.
+		if (entry.settle && !entry.settle({ data: checked.data, device })) return reject("already_answered");
 
 		const acceptedBy: AcceptedBy = { kind: "device", deviceId: device.deviceId, deviceName: device.name };
 		const onRemote = entry.onRemote;

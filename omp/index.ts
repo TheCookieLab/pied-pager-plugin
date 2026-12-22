@@ -2,13 +2,16 @@
  * Pied Pager adapter for Oh My Pi.
  *
  * While an `ask` dialog is open in the terminal, the question also goes to the phones and watches
- * paired with this computer; the first answer wins. `/pager` pairs, lists and revokes devices.
+ * paired with this computer; the first answer wins. Oh My Pi's own approval prompts travel the same way.
+ * `/pager` pairs, lists and revokes devices.
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { askTimeoutMs } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, snagMessage } from "../core/commands";
+import { appendAudit } from "../core/prompts";
 import { startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
+import { passApprovals, passesApprovals } from "./approvals";
 import { createAskTool } from "./ask";
 import { ompSummarizer, trackSessions } from "./sessions";
 import { ompPagerUI } from "./ui";
@@ -56,6 +59,31 @@ export default function piedPager(pi: ExtensionAPI): void {
 		}),
 	);
 
+	// Oh My Pi's approval prompts (`tools.approvalMode`), mirrored to devices. Nothing here asks for one.
+	passApprovals(pi, {
+		book: () => runtime.current()?.book,
+		ready: runtime.ready,
+		hostName: () => runtime.current()?.state.config.hostName ?? "this computer",
+		ensureStarted: () => void runtime.current()?.bridge.start().catch(() => {}),
+		onRemoteAnswer: (answer, ctx) => {
+			ctx.ui.notify(approvalAnsweredMessage(answer.choice, answer.deviceName), "info");
+			const home = runtime.current()?.state.home;
+			if (!home) return;
+			// Which tool and which choice, never what the tool was about to do.
+			appendAudit(home, {
+				at: new Date().toISOString(),
+				kind: "approval",
+				deviceId: answer.deviceId,
+				device: answer.deviceName,
+				sessionId: answer.sessionId,
+				project: answer.project,
+				tool: answer.tool,
+				choice: answer.choice.label,
+				outcome: answer.choice.role === "deny" ? "denied" : "approved",
+			});
+		},
+	});
+
 	pi.registerCommand("pager", {
 		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
 		getArgumentCompletions: prefix => pagerCompletions(prefix, runtime.current()?.state.devices() ?? []),
@@ -73,6 +101,8 @@ export default function piedPager(pi: ExtensionAPI): void {
 		syncSession(ctx);
 		try {
 			const { bridge, state, updater } = await runtime.ready;
+			// Devices hear whether this window's prompts can be answered from them (Oh My Pi 19.4.3 or newer).
+			bridge.setApprovals(passesApprovals(ctx));
 			// Look for a new version once the window has settled; never in print or JSON runs.
 			if (ctx.hasUI) checkForUpdate(updater, ctx);
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.

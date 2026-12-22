@@ -56,8 +56,8 @@ A code works once and expires after 10 minutes. Every wrong code costs every ope
 | - | - | - |
 | `GET /v1/host` | none | `HostInfo` |
 | `POST /v1/pair` | code and proof | `{host: HostInfo, deviceId}` |
-| `GET /v1/requests` | signed | `{host, requests: PendingRequest[]}` (open ones) |
-| `GET /v1/events` | signed | Server-sent events, below |
+| `GET /v1/requests[?approvals=1]` | signed | `{host, requests: PendingRequest[]}` (open ones; approval prompts only with `approvals=1`) |
+| `GET /v1/events[?approvals=1]` | signed | Server-sent events, below |
 | `POST /v1/answers` | signed | `Receipt` |
 | `POST /v1/pairing-codes` | signed | `PairingOffer`, a fresh one-time code for a companion device |
 | `POST /v1/push-token` | signed | `{registered, hostReady}`, below |
@@ -69,7 +69,7 @@ A code works once and expires after 10 minutes. Every wrong code costs every ope
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals: false, capabilities}`. Tool approvals stay on the computer in this version. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts"]` today. Hosts before sessions leave it out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -81,13 +81,14 @@ Each event is `event: <type>` with `data: {"payload": "<event JSON text>", "sign
 - `session` `{session}`, when a session is listed or changes, ending included. Status words alone change at most every 2 seconds per session;
 - `session_closed` `{sessionId}`, when an ended session's 30 days are up and it leaves the list;
 - `prompting` `{prompting}`, when this device's grant to prompt changed (within about 2 seconds of `/pager allow`, `/pager disallow` or `/pager prompts` in any window);
+- `host` `{host}`, when what the host offers changed (the `approvals` capability coming or going). Sent only on streams opened with `approvals=1`;
 - `revoked`, after which the stream ends.
 
 Comment pings (`: ping`) arrive every 15 seconds.
 
 ## Push
 
-A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, finished?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, and whether it wants a banner when a run finishes. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
+A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, finished?, approvals?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, and whether it wants a banner when a run finishes. An app that shows approval prompts adds `approvals: true`. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
 
 The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the key in `apns.json`:
 
@@ -95,6 +96,7 @@ The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the 
 - A run that finishes pages the registered devices whose `finished` is true, once: `apns-priority: 10`, `apns-collapse-id` = `fin-` and the hashed session id, `aps.badge` as above, `aps.thread-id` = `sessionId`, no category, and `pp: {sessionId, hostId}` so a tap opens the session. The title is the project "has an update" and the body the first sentence of the agent's last reply, or "Tap to see where it stands." with `pushPreview` off. The banner never says the work succeeded.
 - When open questions close, one quiet `{aps: {badge}}` at priority 5 follows a short burst of closes.
 - A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
+- An approval prompt pages only devices registered with `approvals: true`, and only those count it on their badge. Its banner may name the project and the tool; the prompt's detail lines are never in a push. Through the relay it is a `question` like any other: a kind, a badge and opaque ids.
 
 A run counts as finished when it settles after `finishBannerSeconds` or more (`config.json`, 30 by default, 0 for never), unless it was stopped from a device, the session is waiting on a question, or another run starts within 5 seconds. A run that continues by itself keeps its first start. A session that paged with a question in the last 5 seconds doesn't page again for finishing. Windows other than the leader hand their finishes to it over the agent socket.
 
@@ -114,9 +116,28 @@ A `PendingRequest` carries:
 
 Lifecycle:
 
-- One open request per session. A new `ask` supersedes the open one.
+- One open question per session. A new `ask` supersedes the open one. (Approval prompts are requests of their own; see [Approvals](#approvals).)
 - If the same session asks again within 15 minutes of a cancelled or interrupted ask, it continues that request. The same form keeps its revision, so a draft on the phone still fits. A changed form gets the next revision.
 - Answering in the terminal closes the request as `accepted` with `acceptedBy {kind: "local", timedOut}`. A device answer closes the terminal dialog, and the model gets the same result text the terminal answer would have produced (on OMP, exactly what OMP's own `ask` returns; on Pi, the same `User answers:` JSON shape).
+
+## Approvals
+
+Capability `approvals`. Some agents ask the person at the keyboard before a tool runs (Oh My Pi with `tools.approvalMode` set to anything but its default `yolo`). The plugin passes those prompts through and nothing more: it never raises a prompt, hides one, or decides what needs approval. In an agent's default mode nothing asks, so nothing is published. Today that is Oh My Pi 19.4.3 or newer in a window with a terminal; Pi has no approval prompts of its own. Prompts only the terminal may answer (a provider's safety check, a restricted folder) are not published.
+
+An approval prompt is a `PendingRequest` with `kind: "permission"` and:
+
+`permission {tool, title, lines, truncated, reason?, choices}`
+
+- `tool` is the tool's name and `title` the prompt's heading, both as the terminal shows them (`Allow tool: bash`);
+- `lines` are the prompt's detail lines (the command, the path), at most 40 lines of 500 characters; `truncated` says the terminal shows more. Terminal colours and control characters are stripped;
+- `reason` is why the agent asks, when it says;
+- `choices` are the terminal prompt's own choices in its order, each `{id, label, role, lasting}`: `label` is the agent's wording, `role` is `approve` or `deny` (`other` is reserved), and `lasting` marks a choice that outlives this one call (a whole session, a folder, "always"). On Oh My Pi the ids are `once`, `session`, `deny`, and for `always-ask-cached` grants `grant:<scope>` and `grant:<scope>:always`.
+
+Its `form` is empty and its `defaults` are `{}`. A device answers through `POST /v1/answers` as for any request, with `dataJson` `{"choice": "<id>"}`; any other id is `invalid_answer`. The agent applies the choice exactly as if it were picked in the terminal, the terminal prompt closes, and the window says `📟 <choice label> on <device>`. Answering in the terminal closes the request as `accepted` with `acceptedBy {kind: "local"}`, and a later device answer gets `already_answered`. An aborted tool call closes it as `cancelled`. A permission request is never superseded or continued: an agent can hold several at once, beside a question, and each belongs to one tool call.
+
+Apps from before approvals would show such a request as a question with nothing in it. So the host sends permission requests only where the app asked for them: on `GET /v1/events?approvals=1` and `GET /v1/requests?approvals=1` (the query is part of the signed path), and in pushes to devices registered with `approvals: true`. A window following a leader too old to do this keeps its approval prompts in the terminal.
+
+Each approval answered from a device adds a line to `audit.jsonl`: when, which device, session, project, tool and choice. The prompt's detail lines are written nowhere and are sent only to paired devices over the direct connection.
 
 ## Answers
 

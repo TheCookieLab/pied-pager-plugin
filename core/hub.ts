@@ -36,7 +36,7 @@ import {
 	type TurnsResponse,
 	type WireSession,
 } from "./protocol";
-import { type DeliveryReport, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
+import { type DeliveryReport, type OpenCounts, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
 import { type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
@@ -68,6 +68,19 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
 export const CAPABILITIES = ["sessions", "prompts"];
+/** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
+export const APPROVALS_CAPABILITY = "approvals";
+/** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
+export const APPROVALS_QUERY = "approvals";
+
+/** Whether a device may hear about `request`: approval prompts go only to apps that said they show them. */
+function shows(request: PendingRequest, approvals: boolean): boolean {
+	return approvals || request.kind !== "permission";
+}
+
+function openCounts(requests: readonly PendingRequest[]): OpenCounts {
+	return { all: requests.length, questions: requests.filter(request => request.kind !== "permission").length };
+}
 
 // ---------------------------------------------------------------------------------------------
 // Where devices can reach this computer
@@ -170,6 +183,8 @@ interface StreamClient {
 	requestTime: number;
 	/** The grant this device last heard about, as JSON. */
 	prompting?: string;
+	/** The app on the other end shows approval prompts (it asked for them when it opened the stream). */
+	approvals: boolean;
 	send(chunk: string): void;
 	close(): void;
 }
@@ -185,8 +200,13 @@ type AgentMessage =
 	| { type: "hello"; nonce?: string; token?: string }
 	| { type: "challenge"; nonce: string; proof: string }
 	| { type: "auth"; proof: string }
-	/** The leader's answer to a good hello: where devices reach it. Leaders before HTTPS never send it. */
-	| { type: "welcome"; urls: string[] }
+	/**
+	 * The leader's answer to a good hello: where devices reach it. Leaders before HTTPS never send it.
+	 * `approvals` is set by leaders that relay approval prompts; a follower keeps its own from older ones.
+	 */
+	| { type: "welcome"; urls: string[]; approvals?: boolean }
+	/** What a follower's agent can do beyond questions: pass its approval prompts through. Older leaders ignore it. */
+	| { type: "abilities"; approvals: boolean }
 	/** Where devices reach the leader changed (`/pager listen`, or the network). Followers before it ignore it. */
 	| { type: "urls"; urls: string[] }
 	| { type: "update"; request: PendingRequest }
@@ -296,6 +316,8 @@ export class Hub {
 	private tls?: { cert: string; key: string };
 	/** Followers that proved the token, to hear where devices reach this computer. */
 	private readonly agents = new Set<AgentPeer<AgentSocketData>>();
+	/** Owners whose agent passes its own approval prompts through, right now. */
+	private readonly approvalOwners = new Set<Owner>();
 	private stopped = false;
 	/** A device server that couldn't open (the port busy, the address gone) is tried again this often. */
 	private listenRetryMs = 10_000;
@@ -454,16 +476,33 @@ export class Hub {
 	/** Record a request's latest state from its owner and tell connected devices. */
 	update(request: PendingRequest, owner: Owner): void {
 		const wasOpen = this.mirror.has(request.requestId);
+		const approvalsOnly = request.kind === "permission";
 		if (request.state === "open") {
 			this.mirror.set(request.requestId, { request, owner });
-			this.broadcast({ type: "request", request });
-			this.push.opened(request, this.mirror.size, !wasOpen);
+			this.broadcast({ type: "request", request }, approvalsOnly);
+			this.push.opened(request, this.counts(), !wasOpen);
 		} else {
 			this.mirror.delete(request.requestId);
 			this.rememberClosed(request.requestId, owner);
-			this.broadcast({ type: "closed", request });
-			if (wasOpen) this.push.closed(this.mirror.size);
+			this.broadcast({ type: "closed", request }, approvalsOnly);
+			if (wasOpen) this.push.closed(this.counts());
 		}
+	}
+
+	/**
+	 * An owner's agent started or stopped passing its approval prompts through. Devices that show approvals
+	 * hear when that changes what this computer offers.
+	 */
+	setApprovals(owner: Owner, on: boolean): void {
+		const before = this.approvalOwners.size > 0;
+		if (on) this.approvalOwners.add(owner);
+		else this.approvalOwners.delete(owner);
+		if (this.approvalOwners.size > 0 !== before) this.broadcast({ type: "host", host: this.hostInfo() }, true);
+	}
+
+	/** How many requests are open, for badges. */
+	counts(): OpenCounts {
+		return openCounts(this.openRequests());
 	}
 
 	/** Route retries for an already closed request to its owner, without telling devices anything. */
@@ -490,7 +529,7 @@ export class Hub {
 	/** A session finished a run. One of its questions still being open means it has already paged for more. */
 	finished(finish: SessionFinish): void {
 		if (this.openRequests().some(request => request.origin.sessionId === finish.sessionId)) return;
-		this.push.finished(finish, this.mirror.size);
+		this.push.finished(finish, this.counts());
 	}
 
 	/** Every listed session: what needs attention first, then the newest. */
@@ -547,20 +586,23 @@ export class Hub {
 			this.update({ ...request, state: "session_ended", closedAt: new Date().toISOString() }, owner);
 		}
 		for (const [id, entry] of [...this.closedOwners]) if (entry.owner === owner) this.closedOwners.delete(id);
+		this.setApprovals(owner, false);
 	}
 
-	openRequests(): PendingRequest[] {
-		return [...this.mirror.values()].map(entry => entry.request);
+	/** Every open request; with `approvals` off, without the approval prompts an older app can't show. */
+	openRequests(approvals = true): PendingRequest[] {
+		return [...this.mirror.values()].map(entry => entry.request).filter(request => shows(request, approvals));
 	}
 
 	hostInfo(): HostInfo {
+		const approvals = this.approvalOwners.size > 0;
 		return {
 			protocol: PROTOCOL_VERSION,
 			hostId: this.state.config.hostId,
 			hostName: this.state.config.hostName,
 			hostPublicKey: this.signer.publicKey,
-			remoteApprovals: false,
-			capabilities: CAPABILITIES,
+			remoteApprovals: approvals,
+			capabilities: approvals ? [...CAPABILITIES, APPROVALS_CAPABILITY] : CAPABILITIES,
 		};
 	}
 
@@ -594,11 +636,12 @@ export class Hub {
 			socket.data.challenge = undefined;
 			socket.data.owner = new RemoteOwner(socket);
 			this.agents.add(socket);
-			socket.send(JSON.stringify({ type: "welcome", urls: this.urls } satisfies AgentMessage));
+			socket.send(JSON.stringify({ type: "welcome", urls: this.urls, approvals: true } satisfies AgentMessage));
 			return;
 		}
 		const owner = socket.data.owner!;
-		if (message.type === "update") this.update(message.request, owner);
+		if (message.type === "abilities") this.setApprovals(owner, message.approvals === true);
+		else if (message.type === "update") this.update(message.request, owner);
 		else if (message.type === "route" && typeof message.requestId === "string") this.route(message.requestId, owner);
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
@@ -663,7 +706,9 @@ export class Hub {
 			return this.respond({ error: "bad_signature" }, time, 401);
 		}
 
-		if (route === "GET /v1/requests") return this.respond({ host: this.hostInfo(), requests: this.openRequests() }, time);
+		// An app that shows approval prompts asks for them; the query is signed with the rest of the path.
+		const approvals = url.searchParams.get(APPROVALS_QUERY) === "1";
+		if (route === "GET /v1/requests") return this.respond({ host: this.hostInfo(), requests: this.openRequests(approvals) }, time);
 		if (route === "GET /v1/sessions") return this.respond({ host: this.hostInfo(), sessions: this.listSessions() } satisfies SessionsResponse, time);
 		if (turnsOf) {
 			let sessionId: string;
@@ -677,7 +722,7 @@ export class Hub {
 		}
 		if (route === "GET /v1/events") {
 			keepOpen();
-			return this.events(device, requestTime);
+			return this.events(device, requestTime, approvals);
 		}
 		if (route === "POST /v1/pairing-codes") return this.respond(this.pairingOffer(), time);
 		if (route === "POST /v1/push-token") return this.pushToken(body, device, time);
@@ -811,7 +856,7 @@ export class Hub {
 		} catch {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const { token, environment, topic, relay, finished } = registration;
+		const { token, environment, topic, relay, approvals, finished } = registration;
 		if (
 			(relay !== undefined && (typeof relay !== "string" || !RELAY_CREDENTIAL.test(relay))) ||
 			(finished !== undefined && typeof finished !== "boolean") ||
@@ -824,7 +869,7 @@ export class Hub {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
 		const push = token
-			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), finished: finished === true, updatedAt: new Date().toISOString() }
+			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), ...(approvals === true ? { approvals: true } : {}), finished: finished === true, updatedAt: new Date().toISOString() }
 			: undefined;
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
 		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;
@@ -893,7 +938,7 @@ export class Hub {
 		return this.respond(receipt, time);
 	}
 
-	private events(device: PairedDevice, requestTime: number): Response {
+	private events(device: PairedDevice, requestTime: number, approvals: boolean): Response {
 		let client: StreamClient | undefined;
 		const stream = new ReadableStream<Uint8Array>({
 			start: controller => {
@@ -902,6 +947,7 @@ export class Hub {
 				client = {
 					deviceId: device.deviceId,
 					requestTime,
+					approvals,
 					send: chunk => {
 						if (!open) return;
 						try {
@@ -922,7 +968,7 @@ export class Hub {
 				this.clients.add(client);
 				const prompting = promptingStatus(this.state, device);
 				client.prompting = JSON.stringify(prompting);
-				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(), sessions: this.listSessions(), prompting });
+				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(approvals), sessions: this.listSessions(), prompting });
 			},
 			cancel: () => client?.close(),
 		});
@@ -941,9 +987,11 @@ export class Hub {
 		client.send(`event: ${event.type}\ndata: ${JSON.stringify({ payload, signature })}\n\n`);
 	}
 
-	private broadcast(event: HostEvent): void {
+	/** Tell every connected device; with `approvalsOnly`, only the apps that show approval prompts. */
+	private broadcast(event: HostEvent, approvalsOnly = false): void {
 		for (const client of [...this.clients]) {
 			if (this.revokeIfUnpaired(client)) continue;
+			if (approvalsOnly && !client.approvals) continue;
 			void this.sendEvent(client, event);
 		}
 	}
@@ -1004,6 +1052,10 @@ export class Bridge {
 	private startError?: string;
 	/** `/pager listen` calls waiting for the leader's new URLs. */
 	private readonly urlWaiters = new Set<() => void>();
+	/** Whether this process's agent passes its own approval prompts through (see {@link setApprovals}). */
+	private approvals = false;
+	/** Whether the leader this process follows relays approval prompts; older ones would show devices a blank card. */
+	private leaderApprovals = false;
 
 	constructor(
 		private readonly state: HostState,
@@ -1040,7 +1092,7 @@ export class Bridge {
 	async testPush(): Promise<DeliveryReport[]> {
 		const notifier = new PushNotifier(this.state, this.pushSender, Date.now, this.timing.badgeDebounceMs);
 		try {
-			return await notifier.test(this.hub?.openRequests().length ?? this.book.open().length);
+			return await notifier.test(this.hub?.counts() ?? openCounts(this.book.open()));
 		} finally {
 			notifier.stop();
 		}
@@ -1145,8 +1197,26 @@ export class Bridge {
 		return this.leaderUrls && this.socket?.readyState === WebSocket.OPEN ? this.socket : undefined;
 	}
 
+	/**
+	 * The adapter says whether its agent passes its own approval prompts through: an Oh My Pi new enough to
+	 * let an extension answer them, in a window with a terminal. Devices see the `approvals` capability while
+	 * any window here does.
+	 */
+	setApprovals(on: boolean): void {
+		if (this.approvals === on) return;
+		this.approvals = on;
+		this.announceApprovals();
+	}
+
+	private announceApprovals(): void {
+		if (this.hub) this.hub.setApprovals(this.localOwner, this.approvals);
+		else if (this.leaderApprovals) this.leader?.send(JSON.stringify({ type: "abilities", approvals: this.approvals } satisfies AgentMessage));
+	}
+
 	private forward(request: PendingRequest): void {
 		if (this.hub) this.hub.update(request, this.localOwner);
+		// A leader from before approvals would hand the prompt to every app as a question with nothing in it.
+		else if (request.kind === "permission" && !this.leaderApprovals) return;
 		else this.leader?.send(JSON.stringify({ type: "update", request } satisfies AgentMessage));
 	}
 
@@ -1162,6 +1232,7 @@ export class Bridge {
 
 	/** Tell a (new) leader about everything this process owns: its session, open requests, and closed ones retries may still reach. */
 	private republish(): void {
+		this.announceApprovals();
 		for (const session of this.tracker?.sessions() ?? []) this.forwardSession(session);
 		for (const requestId of this.book.closedIds()) {
 			if (this.hub) this.hub.route(requestId, this.localOwner);
@@ -1227,6 +1298,7 @@ export class Bridge {
 					welcomed = true;
 					this.failedFollows = 0;
 					this.leaderUrls = message.urls.filter(url => typeof url === "string");
+					this.leaderApprovals = message.approvals === true;
 					this.republish();
 					resolve();
 					return;
@@ -1275,6 +1347,7 @@ export class Bridge {
 				if (this.socket === socket) {
 					this.socket = undefined;
 					this.leaderUrls = undefined;
+					this.leaderApprovals = false;
 				}
 				// Settle the pending start even mid-welcome-wait, so the retry below runs a fresh election
 				// instead of reusing this attempt's promise.

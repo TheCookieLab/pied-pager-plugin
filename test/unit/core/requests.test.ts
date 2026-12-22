@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { parseAsk } from "../../../omp/form";
+import { permissionPrompt, permissionQuestion } from "../../../core/permission";
 import { RELINK_WINDOW_MS, type RemoteAnswer, RequestBook } from "../../../core/requests";
 import type { PairedDevice } from "../../../core/state";
 import { FORM, TestDevice } from "../../helpers";
@@ -127,5 +128,79 @@ describe("request book", () => {
 		const request = publish();
 		request.state = "accepted";
 		expect(book.get(request.requestId)!.state).toBe("open");
+	});
+});
+
+describe("permission prompts in the book", () => {
+	const prompt = (command: string) =>
+		permissionPrompt({
+			tool: "bash",
+			text: `Allow tool: bash\nCommand: ${command}`,
+			choices: [
+				{ id: "once", label: "Approve", role: "approve", lasting: false },
+				{ id: "deny", label: "Deny", role: "deny", lasting: false },
+			],
+		});
+	function publishPermission(command: string, settle?: (answer: RemoteAnswer) => boolean, sessionId = "s1") {
+		const permission = prompt(command);
+		return book.publish(
+			{ question: permissionQuestion(permission), permission, toolCallId: `t-${command}`, sessionId, project: "proj", subagent: false, expiresAt: null },
+			answer => remote.push(answer),
+			settle,
+		);
+	}
+
+	test("travel as their own kind, with the prompt and an empty form", () => {
+		const request = publishPermission("ls");
+		expect(request).toMatchObject({ kind: "permission", revision: 1, state: "open", permission: { tool: "bash", lines: ["Command: ls"] }, form: { fields: [] } });
+		expect(publish("s2").kind).toBeUndefined();
+	});
+
+	test("never replace or continue anything: each prompt is a request of its own", () => {
+		const question = publish();
+		const first = publishPermission("ls");
+		const second = publishPermission("pwd");
+		expect(book.open().map(request => request.requestId)).toEqual([question.requestId, first.requestId, second.requestId]);
+
+		// A new question replaces the open question, and leaves the prompts alone.
+		const next = publish("s1", FORM.replace("Which database?", "Which cache?"));
+		expect(book.get(question.requestId)!.state).toBe("superseded");
+		expect(book.open().map(request => request.requestId)).toEqual([first.requestId, second.requestId, next.requestId]);
+
+		// A cancelled prompt is over: asking again shortly after starts a new request, not revision 2.
+		book.close(first.requestId, "cancelled");
+		const again = publishPermission("ls");
+		expect(again.requestId).not.toBe(first.requestId);
+		expect(again.revision).toBe(1);
+		// And a question asked right after a cancelled prompt doesn't pick the prompt up either.
+		book.close(next.requestId, "cancelled");
+		book.close(again.requestId, "cancelled");
+		expect(publish().requestId).toBe(next.requestId);
+	});
+
+	test("the harness has the last word on a device's answer", async () => {
+		const settled: unknown[] = [];
+		let takes = false;
+		const request = publishPermission("ls", answer => {
+			settled.push(answer.data);
+			return takes;
+		});
+		// Refused by the harness (it settled the prompt a moment ago): nothing is accepted.
+		const turnedAway = await book.submit(await device.submission(request.requestId, 1, { choice: "once" }), paired);
+		expect(turnedAway).toMatchObject({ status: "rejected", reason: "already_answered" });
+		expect(remote).toEqual([]);
+		expect(book.get(request.requestId)!.state).toBe("open");
+
+		// A bad answer never reaches the harness at all.
+		expect(await book.submit(await device.submission(request.requestId, 1, { choice: "always" }), paired)).toMatchObject({ status: "rejected", reason: "invalid_answer" });
+		expect(settled).toEqual([{ choice: "once" }]);
+
+		takes = true;
+		const accepted = await book.submit(await device.submission(request.requestId, 1, { choice: "deny" }, "key"), paired);
+		expect(accepted.status).toBe("accepted");
+		expect(remote.map(answer => answer.data)).toEqual([{ choice: "deny" }]);
+		// The retry is answered from the receipt: the harness isn't asked twice.
+		expect(await book.submit(await device.submission(request.requestId, 1, { choice: "deny" }, "key"), paired)).toEqual(accepted);
+		expect(settled).toEqual([{ choice: "once" }, { choice: "deny" }]);
 	});
 });

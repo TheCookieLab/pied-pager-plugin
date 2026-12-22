@@ -1,14 +1,18 @@
 /**
- * The race behind every harness's `ask`: the terminal dialog runs as usual while the question is
- * published for paired phones and watches. Whichever answer comes first wins. A device answer closes
- * the terminal dialog (through the abort signal it was given); a terminal answer closes the request.
+ * The race behind every harness's `ask`, and behind an agent's own approval prompts: the terminal dialog
+ * runs as usual while the question is published for paired phones and watches. Whichever answer comes
+ * first wins. A device answer closes the terminal dialog (through the abort signal it was given, or
+ * through `settleRemote` when the harness closes it itself); a terminal answer closes the request.
  */
+import type { PermissionPrompt } from "./protocol";
 import type { Question } from "./question";
 import type { RemoteAnswer, RequestBook } from "./requests";
 
 export interface AskRace<R> {
 	book: RequestBook;
 	question: Question;
+	/** The agent's own approval prompt, when the race is over one rather than over a question. */
+	permission?: PermissionPrompt;
 	hostName: string;
 	toolCallId: string;
 	sessionId: string;
@@ -23,6 +27,11 @@ export interface AskRace<R> {
 	runLocal(signal: AbortSignal): Promise<R>;
 	/** Whether the dialog's result means the user answered (or the timeout submitted), not a cancel or error. */
 	answeredLocally(result: R): { timedOut: boolean } | undefined;
+	/**
+	 * For a harness that takes a device's answer itself (an approval prompt it settles): hand the answer
+	 * over before it is accepted. False when the harness no longer takes it, which turns the device away.
+	 */
+	settleRemote?(answer: RemoteAnswer): boolean;
 }
 
 export type AskOutcome<R> = { kind: "local"; result: R } | { kind: "remote"; answer: RemoteAnswer };
@@ -40,6 +49,7 @@ export async function raceAsk<R>(options: AskRace<R>): Promise<AskOutcome<R>> {
 	const request = book.publish(
 		{
 			question: options.question,
+			...(options.permission ? { permission: options.permission } : {}),
 			toolCallId: options.toolCallId,
 			sessionId: options.sessionId,
 			project: options.project,
@@ -51,6 +61,7 @@ export async function raceAsk<R>(options: AskRace<R>): Promise<AskOutcome<R>> {
 			remoteWon(answer);
 			dialog.abort(new Error("Answered on a paired device"));
 		},
+		options.settleRemote && (answer => options.settleRemote!(answer)),
 	);
 
 	const localRun = options.runLocal(dialog.signal);

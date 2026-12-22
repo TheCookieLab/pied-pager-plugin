@@ -14,7 +14,7 @@ echo "📦 bun install --frozen-lockfile"
 bun install --frozen-lockfile >/dev/null
 echo "🧪 Unit tests"
 bun run test
-echo "🔌 Integration tests (the hub, setup.sh, Pi on Node, the packed npm package)"
+echo "🔌 Integration tests (the hub, setup.sh, Pi on Node, Oh My Pi, the packed npm package)"
 bun run test:integration
 echo "🔎 Type check"
 bunx tsc --noEmit

@@ -79,6 +79,11 @@ export interface PushRegistration {
 	 * builds page through Pied Pager's relay, which holds the key and checks the subscription.
 	 */
 	relay?: string;
+	/**
+	 * The app on this device shows approval prompts. Only those are paged for one and count it on their badge;
+	 * an older app would open to nothing.
+	 */
+	approvals?: boolean;
 	/** The device wants a banner when a run finishes. Apps from before those never say so, and get none. */
 	finished?: boolean;
 	updatedAt: string;
