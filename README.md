@@ -259,7 +259,7 @@ Debug questions go out like any `ask`, so push banners go through whichever rela
 
 ## Release
 
-Releases go to npm from a maintainer's computer, gated by the same checks as every change. Nothing runs on hosted CI. The steps below run in the private repository the plugin is developed in (see [How this repository works](#how-this-repository-works)), where it lives in `plugin/`.
+Releases reach npm in one of two ways, gated by the same checks as every change: from a maintainer's computer, with the steps below, or through GitHub Actions. There, the merged version bump of step 1 is enough: its tag reaches the public mirror, `.github/workflows/release.yml` tests the package and uploads it, and a maintainer approves it on npm with 2FA before anyone can install it. Pull requests aren't checked on hosted CI. The steps below run in the private repository the plugin is developed in (see [How this repository works](#how-this-repository-works)), where it lives in `plugin/`.
 
 1. In a PR, bump `version` in `package.json` (semver, independent of the app's version), rename `## Unreleased` in `CHANGELOG.md` to `## <version> - <date>`, and merge it. Installed copies pick up the release on their own within hours (see [Staying up to date](#staying-up-to-date)), so a release reaches everyone quickly: keep each one working with the app versions people have.
 2. On an up-to-date, clean `main`, signed in to npm (`npm login`), run `plugin/scripts/publish.sh`. It checks the branch, the tree, that the version is new and that `CHANGELOG.md` has a section for it. Then `npm publish` runs the gate (`prepublishOnly`) and asks for your npm one-time code. Once the package is published, the script tags the commit `plugin-v<version>` and pushes the tag.
@@ -272,7 +272,7 @@ The package holds only `core/`, `docs/`, `omp/`, `pi/`, this README, the changel
 
 ## How this repository works
 
-Pied Pager is built in one private repository that holds the iPhone and Watch app, the push relay, the website and this plugin. The public [pied-pager-plugin](https://github.com/TheCookieLab/pied-pager-plugin) repository is a mirror of its `plugin/` folder, history included, updated on every npm release: each `vX.Y.Z` tag there is the code published to npm as that version.
+Pied Pager is built in one private repository that holds the iPhone and Watch app, the push relay, the website and this plugin. The public [pied-pager-plugin](https://github.com/TheCookieLab/pied-pager-plugin) repository is a mirror of its `plugin/` folder, history included, updated on every npm release: each `vX.Y.Z` tag there is the code sent to npm as that version.
 
 - **Issues** are welcome there: bugs, rough edges, and ideas for other agents.
 - **Pull requests** are welcome too. They aren't merged in the mirror, since the next sync would overwrite them; a maintainer applies the change in the private repository, with you credited as co-author by your GitHub noreply address, and it arrives in the mirror with the next release.
