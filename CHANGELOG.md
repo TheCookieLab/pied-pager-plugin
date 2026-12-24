@@ -2,7 +2,7 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.9.0 - 2026-12-24
 
 - `/pager follow` now sees a whole task through, not just `npm test`. Say what you want done; the agent lists what has to be true and the command that proves each part, in any language or build system. If it stops before they pass on the final files, it's sent back to what's missing: a check it skipped, a failure to fix, a result an edit put out of date. It stops when nothing new is left to try, or after 20 extra turns, and says what is still open and what it needs from you.
 
