@@ -176,15 +176,18 @@ A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt,
 
 With the `follow` capability a session may carry `follow`, the task `/pager follow` watches or how the last one ended:
 
-`{followId, state, reason?, steps, afterAnswer, at}`
+`{followId, state, reason?, steps, afterAnswer, at, outcomes?, continued?, ending?}`
 
-- `state`: `following` until the run settles, then `passed`, `failed` or `unconfirmed`. A pass or failure is about the files as they were when the agent stopped.
-- `reason`, only with `unconfirmed`: `not_run`, `outdated` (files changed after the last result), `changed_during`, `timed_out`, `interrupted`, `compare_failed`, `stopped` or `window_closed`.
+- `state`: `following` until the run settles, then `passed` (every outcome's check passed), `failed` (one failed) or `unconfirmed`. It is about the files as they were when the agent stopped.
+- `reason`, only with `unconfirmed`: `not_run`, `outdated` (files changed after the last result), `changed_during`, `timed_out`, `interrupted`, `compare_failed`, `no_plan` (the agent never listed what the task has to show), `unpushed` (a check about the remote, with work not there yet), `pending` (still running elsewhere, as CI does), `blocked` (all that is left needs the user), `stopped` or `window_closed`.
 - `steps`: the latest position of `answered`, `changed`, `checked`, `reminded` and `rechecked`, in order.
 - `afterAnswer`: the last check started after the last accepted answer.
 - `at`: when `state` was set.
+- `outcomes`: what the task has to show, empty until the agent lists it: `{title, state, reason?, needs?}`, at most 20. `title` is the agent's own sentence (at most 120 characters). `state` is `open` (with a `reason` from the list above), `running`, `passed`, `failed` or `blocked` (with `needs`, the least the user would have to do, at most 200 characters). Computers before 0.9.0 follow `npm test` alone and leave it out.
+- `continued`: how many times the agent was sent back to work.
+- `ending`, with `failed` or `unconfirmed`: `stalled` (nothing new was left to try) or `budget` (the extra turns ran out).
 
-It goes away with the next prompt. A device that meets a state or reason it doesn't know shows the tests as unconfirmed, without a reason. The command, folders, exit codes, job ids and file fingerprints never leave the computer.
+It goes away with the next prompt. A device that meets a state or reason it doesn't know shows the task as unconfirmed, without a reason. Commands, folders, exit codes, job ids and file fingerprints never leave the computer.
 
 Starting it takes Plus. A device posts `POST /v1/plus` with `{until}` when it connects and when that changes: the ISO 8601 time its Plus lasts until, or null without Plus. The computer keeps the date with the pairing. Anything else is refused with 400.
 

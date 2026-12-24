@@ -1,6 +1,6 @@
 /**
  * Follow through end to end: real Oh My Pi and Pi processes over RPC, scripted models, a real Git project
- * whose `npm test` really runs, and a paired iPhone reading the session.
+ * whose checks really run, and a paired iPhone reading the session.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Subprocess, spawn } from "bun";
@@ -21,6 +21,7 @@ type Line = Record<string, any>;
 
 const EDIT: FollowScriptStep = { bash: ["echo '// more' >> csv.js"] };
 const CHECK: FollowScriptStep = { bash: ["npm test"] };
+const LIST: FollowScriptStep = { list: { outcomes: [{ id: "quoted", outcome: "Quoted commas import correctly", check: "npm test" }] } };
 const DONE: FollowScriptStep = { say: "All done." };
 
 class Window {
@@ -44,7 +45,7 @@ class Window {
 		fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "work", scripts: { test: "node check.js" } }));
 		fs.writeFileSync(
 			path.join(work, "check.js"),
-			'const text = require("fs").readFileSync("csv.js", "utf8");\nsetTimeout(() => process.exit(text.includes("bug") ? 1 : 0), text.includes("slow") ? 3300 : 0);\n',
+			'const text = require("fs").readFileSync("csv.js", "utf8");\nsetTimeout(() => { if (text.includes("bug")) console.log(text); process.exit(text.includes("bug") ? 1 : 0); }, text.includes("slow") ? 3300 : 0);\n',
 		);
 		fs.writeFileSync(path.join(work, "csv.js"), "// csv\n");
 		for (const args of [["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "start"]]) execFileSync("git", args, { cwd: work });
@@ -120,8 +121,8 @@ class Window {
 	async follow(confirmed = true): Promise<void> {
 		this.prompt("/pager follow");
 		const dialog = await waitFor(() => this.lines.find(line => line.type === "extension_ui_request" && line.method === "confirm"), 15_000);
-		expect(dialog.title).toStartWith("🧭 Follow npm test in ");
-		expect(dialog.message).toBe("If the agent stops without a current result, I'll remind it once. That can cost one extra agent turn.");
+		expect(dialog.title).toStartWith("🧭 Follow a task in ");
+		expect(dialog.message).toContain("20 at most. It gets no new permissions.");
 		this.send({ type: "extension_ui_response", id: dialog.id, confirmed });
 		await this.notice(confirmed ? "🧭 Ready." : "👍 Not following");
 	}
@@ -168,37 +169,67 @@ async function followed(agent: Agent, script: FollowScriptStep[], options?: { ov
 	return { window, outcome: await window.outcome() };
 }
 
-describe.each(["omp", "pi"] as const)("following npm test in a real agent (%s)", agent => {
-	test("a current pass is the outcome, with no reminder", async () => {
-		const { window, outcome } = await followed(agent, [EDIT, CHECK, DONE]);
-		expect(outcome).toMatchObject({ state: "passed", steps: ["changed", "checked"], afterAnswer: false });
+describe.each(["omp", "pi"] as const)("following a task in a real agent (%s)", agent => {
+	test("a current pass is the outcome, and the agent isn't sent back", async () => {
+		const { window, outcome } = await followed(agent, [LIST, EDIT, CHECK, DONE]);
+		expect(outcome).toMatchObject({ state: "passed", steps: ["changed", "checked"], afterAnswer: false, outcomes: [{ title: "Quoted commas import correctly", state: "passed" }] });
 		expect(window.reminders()).toBe(0);
 	}, 60_000);
 
-	test("an edit after a pass gets one reminder, and the same agent reruns the tests", async () => {
-		const { window, outcome } = await followed(agent, [CHECK, EDIT, DONE, CHECK, DONE]);
-		expect(outcome).toMatchObject({ state: "passed", steps: ["checked", "changed", "reminded", "rechecked"] });
-		expect(window.reminders()).toBe(1);
+	test("from the request alone: two checks, a real failure, a repair and a late edit, with no nudge from the user", async () => {
+		const build = "node -e 'process.exit(require(\"fs\").existsSync(\"built.js\") ? 0 : 1)'";
+		const { window, outcome } = await followed(agent, [
+			DONE, // stops without a list
+			{ list: { outcomes: [...LIST.list!.outcomes!, { id: "build", outcome: "The app still builds", check: build }] } },
+			{ bash: ["echo bug >> csv.js"] },
+			CHECK,
+			DONE, // stops on a failure
+			{ bash: ["echo '// fixed' > csv.js"] },
+			CHECK,
+			DONE, // the build never ran
+			{ bash: [build] },
+			{ bash: ["echo built > built.js"] },
+			{ bash: [build] },
+			DONE, // the tests ran before that edit
+			CHECK,
+			DONE,
+		]);
+		expect(outcome).toMatchObject({ state: "passed", continued: 4, outcomes: [{ state: "passed" }, { title: "The app still builds", state: "passed" }] });
+		expect(window.reminders()).toBe(4);
 		// A new prompt clears the old outcome.
 		window.prompt("Something else");
 		await window.poll(async () => ((await window.session())?.follow === undefined ? true : undefined));
+	}, 90_000);
+
+	test("without npm, the feature itself is exercised, and what can't be is said", async () => {
+		const works = "node -e 'require(\"assert\")(require(\"fs\").readFileSync(\"csv.js\", \"utf8\").includes(\"more\"))'";
+		const { outcome } = await followed(agent, [
+			{ bash: ["git rm -q package.json check.js"] },
+			{ list: { outcomes: [{ id: "works", outcome: "Quoted commas import", check: works }, { id: "mac", outcome: "It builds on a Mac", check: "xcodebuild build" }] } },
+			EDIT,
+			{ bash: [works] },
+			{ list: { blocked: [{ id: "mac", reason: "Xcode isn't here", needs: "Build it once on a Mac" }] } },
+			DONE,
+		]);
+		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "blocked", outcomes: [{ state: "passed" }, { title: "It builds on a Mac", state: "blocked", needs: "Build it once on a Mac" }] });
+		expect(outcome.continued).toBeUndefined();
 	}, 60_000);
 
-	test("an agent that ignores the reminder isn't reminded again", async () => {
-		const { window, outcome } = await followed(agent, [CHECK, EDIT, DONE, DONE]);
-		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "outdated" });
+	test("an agent that gets nowhere is sent back once, then let go", async () => {
+		const { window, outcome } = await followed(agent, [LIST, CHECK, EDIT, DONE, DONE]);
+		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "outdated", ending: "stalled" });
 		expect(window.reminders()).toBe(1);
 	}, 60_000);
 
-	test("a current failure is recorded, not reminded", async () => {
-		const { window, outcome } = await followed(agent, [{ bash: ["echo bug >> csv.js"] }, CHECK, DONE]);
-		expect(outcome).toMatchObject({ state: "failed", steps: ["changed", "checked"] });
+	test("the same failure isn't chased twice", async () => {
+		const { window, outcome } = await followed(agent, [LIST, { bash: ["echo bug >> csv.js"] }, CHECK, DONE, CHECK, DONE]);
+		expect(outcome).toMatchObject({ state: "failed", ending: "stalled" });
 		expect(outcome.reason).toBeUndefined();
-		expect(window.reminders()).toBe(0);
+		expect(window.reminders()).toBe(1);
 	}, 60_000);
 
 	test("a piped run doesn't count", async () => {
-		const { outcome } = await followed(agent, [{ bash: ["npm test 2>&1 | tail -5"] }, DONE, DONE]);
+		const { outcome } = await followed(agent, [LIST, { bash: ["npm test 2>&1 | tail -5"] }, DONE, DONE]);
 		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "not_run", steps: ["reminded"] });
 	}, 60_000);
 
@@ -212,8 +243,8 @@ describe.each(["omp", "pi"] as const)("following npm test in a real agent (%s)",
 		expect(window.reminders()).toBe(0);
 	}, 60_000);
 
-	test("killed after the reminder, the session comes back as a closed window", async () => {
-		const window = await Window.start(agent, [CHECK, EDIT, DONE, { bash: ["sleep 20"] }]);
+	test("killed after it was sent back, the session comes back as a closed window", async () => {
+		const window = await Window.start(agent, [LIST, CHECK, EDIT, DONE, { bash: ["sleep 20"] }]);
 		await window.follow();
 		window.prompt("Fix it");
 		await window.poll(async () => (window.reminders() === 1 ? true : undefined));
@@ -255,25 +286,34 @@ test("the computer keeps a device's Plus date with its pairing, and refuses anyt
 }, 60_000);
 
 describe("only Oh My Pi", () => {
+	test("its own limit on extra turns is respected, and said", async () => {
+		// Each turn fails differently, so there would always be a reason to go on.
+		const turns = Array.from({ length: 12 }, (_, turn): FollowScriptStep[] => [{ bash: [`echo 'bug ${turn}' >> csv.js`] }, CHECK, DONE]).flat();
+		const { window, outcome } = await followed("omp", [LIST, ...turns]);
+		expect(outcome).toMatchObject({ state: "failed", ending: "budget" });
+		// Oh My Pi lets a stop hook go on eight times in a row, and refuses the ninth.
+		expect(window.reminders()).toBe(9);
+	}, 90_000);
+
 	const SLOW: FollowScriptStep = { bash: ["echo slow >> csv.js"] };
 	const SLOW_CHECK: FollowScriptStep = { bash: ["npm test"], timeout: 4 };
 
 	test("a check moved to the background counts when its result arrives", async () => {
-		const { window, outcome } = await followed("omp", [SLOW, SLOW_CHECK, DONE, DONE]);
+		const { window, outcome } = await followed("omp", [SLOW, LIST, SLOW_CHECK, DONE, DONE]);
 		expect(window.lines.some(line => line.type === "tool_execution_end" && line.result?.details?.async?.state === "running")).toBe(true);
 		expect(outcome).toMatchObject({ state: "passed", steps: ["changed", "checked"] });
 		expect(window.reminders()).toBe(0);
 	}, 60_000);
 
 	test("and when the agent waits for it, whether it passes or fails", async () => {
-		const passed = await followed("omp", [SLOW, SLOW_CHECK, { wait: true }, DONE, DONE]);
+		const passed = await followed("omp", [SLOW, LIST, SLOW_CHECK, { wait: true }, DONE, DONE]);
 		expect(passed.outcome).toMatchObject({ state: "passed" });
-		const failed = await followed("omp", [{ bash: ["echo slow bug >> csv.js"] }, SLOW_CHECK, { wait: true }, DONE, DONE]);
+		const failed = await followed("omp", [{ bash: ["echo slow bug >> csv.js"] }, LIST, SLOW_CHECK, { wait: true }, DONE, DONE]);
 		expect(failed.outcome).toMatchObject({ state: "failed" });
 	}, 90_000);
 
-	test("a denied permission means no reminder", async () => {
-		const window = await Window.start("omp", [CHECK, DONE], { overlay: "tools:\n  approvalMode: always-ask\n" });
+	test("a denied permission means it isn't sent back", async () => {
+		const window = await Window.start("omp", [LIST, CHECK, DONE], { overlay: "tools:\n  approvalMode: always-ask\n" });
 		await window.follow();
 		window.prompt("Fix it");
 		const menu = await waitFor(() => window.lines.find(line => line.method === "select" && line.approval === true), 15_000);

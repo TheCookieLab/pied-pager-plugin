@@ -286,7 +286,7 @@ export function activityOf(toolName: string, args: unknown): string {
 	if (/^(read|grep|glob|find|ls|search|rg|lsp|ast_grep|view)$/.test(name)) return "reading code";
 	if (/web|fetch|browser|search/.test(name)) return "looking things up";
 	if (/^(task|agent|subagent|delegate)$/.test(name)) return "working with helpers";
-	if (/todo|plan/.test(name)) return "planning";
+	if (/todo|plan|follow_through/.test(name)) return "planning";
 	if (name === "ask") return "asking you";
 	return `using ${toolName.replace(/[_-]+/g, " ").slice(0, 32)}`;
 }

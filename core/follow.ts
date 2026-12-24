@@ -1,16 +1,19 @@
 /**
- * Follow through: `/pager follow` watches `npm test` for one task, so the last thing it said is about the
- * files as the agent leaves them. An agent that stops without a current result is reminded once.
+ * Follow through: `/pager follow` sees one task to its outcome. The agent says what done means and how to show
+ * it, and an agent that stops short is sent back to exactly what is missing, while that still helps.
  *
- * Every rule lives here. The adapters turn agent events into calls on {@link Follower}, and the
- * {@link SessionTracker} reads only the outcome ({@link finishFor}).
+ * What counts as shown is in `delivery.ts`. This file compares the files and owns the task's life: the
+ * adapters turn agent events into calls on {@link Follower}, and the {@link SessionTracker} reads only the
+ * outcome ({@link finishFor}).
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { uuidv7 } from "./crypto";
-import type { FollowReason, FollowState, FollowStep, WireFollow } from "./protocol";
+import { type CheckResult, type CheckRun, type Ending, Ledger, type Look, OPENING, type PlanInput } from "./delivery";
+import type { FollowStep, WireFollow } from "./protocol";
 
 // --- The files, as one value
 
@@ -123,80 +126,62 @@ export async function snapshot(top: string, options: SnapshotOptions = {}): Prom
 	}
 }
 
-// --- What counts as the check
+/** Above this a file is told apart by its size and time instead of what's in it. */
+const READ_LIMIT = 1024 * 1024;
 
-/** The one command Follow through knows. */
-export const CHECK = "npm test";
-
-/** `cd` to one plain or quoted path; anything the shell would expand is left out. */
-const CHECK_COMMAND = /^(?:cd[ \t]+(?:'([^'\n]+)'|"([^"$`\\\n]+)"|([^\s'"$`\\;&|<>(){}[\]*?!#]+))[ \t]*&&[ \t]*)?npm[ \t]+(?:test|t|run[ \t]+test)(?:[ \t]+2>&1)?$/;
-
-function realFolder(folder: string): string | undefined {
+/** What a file holds, as one short value. Empty when it isn't there. */
+async function contentOf(file: string): Promise<string> {
 	try {
-		return fs.realpathSync(folder);
+		const stat = await fs.promises.lstat(file);
+		if (stat.isSymbolicLink()) return await fs.promises.readlink(file);
+		if (stat.size > READ_LIMIT) return `${stat.size}@${stat.mtimeMs}`;
+		return createHash("sha256").update(await fs.promises.readFile(file)).digest("hex");
+	} catch {
+		return "";
+	}
+}
+
+/** Files Git lists as changed or new, each with how and what it holds, so a further edit to one shows. */
+export async function unsaved(top: string, options: SnapshotOptions = {}): Promise<Set<string> | undefined> {
+	try {
+		const deadline = Date.now() + (options.timeoutMs ?? COMPARE_TIMEOUT_MS);
+		const listed = await runGit(options.git ?? "git", ["status", "--porcelain=v1", "--no-renames", "--untracked-files=all", "-z"], top, {}, deadline);
+		const found = new Set<string>();
+		// One at a time: there can be thousands.
+		for (const line of listed.split("\0").filter(Boolean)) {
+			if (Date.now() > deadline) return undefined;
+			found.add(`${line}\0${await contentOf(path.join(top, line.slice(3)))}`);
+		}
+		return found;
 	} catch {
 		return undefined;
 	}
 }
 
-/** Whether `command`, run from `cwd`, is the plain check in `folder`: no pipe, no arguments, no other script. */
-export function isCheck(command: string, cwd: string, folder: string): boolean {
-	const match = CHECK_COMMAND.exec(command.trim());
-	if (!match) return false;
-	const quoted = match[1] ?? match[2];
-	let target = quoted ?? match[3] ?? ".";
-	if (quoted === undefined && /^~(\/|$)/.test(target)) target = path.join(os.homedir(), target.slice(1));
-	const ran = realFolder(path.resolve(cwd, target));
-	return ran !== undefined && ran === realFolder(folder);
+/**
+ * The current commit, when it is the newest one of the current branch on a remote and nothing but `before`
+ * (what was already lying around) is left out of it. Undefined otherwise. Another branch holding the commit
+ * isn't enough: a pull request would still be at an older one. It asks only what this computer knows of the
+ * remote, and never fetches.
+ */
+export async function pushedCommit(top: string, before: ReadonlySet<string> = new Set(), options: SnapshotOptions = {}): Promise<string | undefined> {
+	const deadline = Date.now() + (options.timeoutMs ?? COMPARE_TIMEOUT_MS);
+	const git = options.git ?? "git";
+	try {
+		const head = (await runGit(git, ["rev-parse", "HEAD"], top, {}, deadline)).trim();
+		// Fails without a branch, which has no pull request either.
+		const branch = (await runGit(git, ["symbolic-ref", "HEAD"], top, {}, deadline)).trim();
+		const upstream = (await runGit(git, ["for-each-ref", "--format=%(upstream)", branch], top, {}, deadline)).trim();
+		const there = (await runGit(git, ["for-each-ref", "--format=%(refname)", `--points-at=${head}`, "refs/remotes"], top, {}, deadline)).split("\n");
+		if (!there.some(ref => ref !== "" && (ref === upstream || ref.replace(/^refs\/remotes\/[^/]+\//, "refs/heads/") === branch))) return undefined;
+		const left = await unsaved(top, { git, timeoutMs: Math.max(1, deadline - Date.now()) });
+		return left && [...left].every(line => before.has(line)) ? head : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
-/** What the agent's host said about a finished check. Anything it doesn't clearly say is no result. */
-export type Reading = "passed" | "failed" | "timed_out" | "interrupted";
-
-// --- Deciding
-
-/** One run of the check. */
-export interface CheckRun {
-	/** The files when it started and when its result came; undefined when they couldn't be read. */
-	before?: string;
-	after?: string;
-	/** Unset while it runs. */
-	reading?: Reading;
-}
-
-/** What the latest check says about `files`. An older one never stands in for it. */
-export function standing(check: CheckRun | undefined, files: string | undefined): { state: Exclude<FollowState, "following">; reason?: FollowReason } {
-	const unconfirmed = (reason: FollowReason) => ({ state: "unconfirmed" as const, reason });
-	if (!check) return unconfirmed("not_run");
-	if (check.reading !== "passed" && check.reading !== "failed") return unconfirmed(check.reading ?? "interrupted");
-	if (!check.before || !check.after || !files) return unconfirmed("compare_failed");
-	if (check.before !== check.after) return unconfirmed("changed_during");
-	if (check.after !== files) return unconfirmed("outdated");
-	return { state: check.reading };
-}
-
-export interface StopFacts {
-	/** The user aborted the run or pressed Stop. */
-	stopped: boolean;
-	/** The agent carries on by itself: a job, a queued message, an active goal or loop. */
-	continues: boolean;
-	check?: CheckRun;
-	files?: string;
-	/** A reminder is still allowed, and this is a moment one can be given. */
-	mayRemind: boolean;
-}
-
-export type Decision = { action: "wait" } | { action: "remind"; reason: FollowReason } | { action: "record"; state: Exclude<FollowState, "following">; reason?: FollowReason };
-
-/** What to do as the agent stops. The order is the rule. */
-export function decide(facts: StopFacts): Decision {
-	if (facts.stopped) return { action: "record", state: "unconfirmed", reason: "stopped" };
-	if (facts.continues) return { action: "wait" };
-	const found = standing(facts.check, facts.files);
-	// Running the tests again can't help when the files can't be compared.
-	if (found.state === "unconfirmed" && found.reason && found.reason !== "compare_failed" && facts.files && facts.mayRemind) return { action: "remind", reason: found.reason };
-	return { action: "record", ...found };
-}
+// --- The outcome
 
 /** Move `step` to the end: only its latest position counts. */
 export function withStep(steps: readonly FollowStep[], step: FollowStep): FollowStep[] {
@@ -205,7 +190,10 @@ export function withStep(steps: readonly FollowStep[], step: FollowStep): Follow
 
 /** A task left open by a window that closed, crashed or moved on. It never resumes. */
 export function closedFollow(follow: WireFollow | undefined, at: string): WireFollow | undefined {
-	return follow?.state === "following" ? { ...follow, state: "unconfirmed", reason: "window_closed", at } : follow;
+	if (follow?.state !== "following") return follow;
+	// Whatever was still being checked never came to a result here.
+	const outcomes = follow.outcomes?.map(outcome => (outcome.state === "running" ? { ...outcome, state: "open" as const, reason: "interrupted" as const } : outcome));
+	return { ...follow, state: "unconfirmed", reason: "window_closed", at, ...(outcomes ? { outcomes } : {}) };
 }
 
 /**
@@ -219,44 +207,19 @@ export function finishFor(follow: WireFollow | undefined, runAt: number): "hold"
 	return follow.state === "passed" || follow.reason === "stopped" ? "quiet" : "neutral";
 }
 
-// --- What the agent reads
-
-export const OPENING = `Pied Pager is following \`${CHECK}\` for this task. After your last edit, run \`${CHECK}\` as its own command, with no pipe and no extra arguments. If the user says not to, don't run it.`;
-
-const MISSING: Partial<Record<FollowReason, string>> = {
-	outdated: "Files changed after its last result, so that result is out of date.",
-	changed_during: "Files changed while it ran, so that result is out of date.",
-	timed_out: "Its last run timed out, so there is no result.",
-	interrupted: "Its last run was cut off, so there is no result.",
-};
-
-export function reminderText(reason: FollowReason): string {
-	return [
-		`Pied Pager is following \`${CHECK}\` for this task. ${MISSING[reason] ?? "There is no result from it yet."}`,
-		`Run \`${CHECK}\` once now as its own command, with no pipe and no extra arguments, then finish.`,
-		"If the user asked you to stop before this, or it isn't permitted, don't run it.",
-	].join(" ");
-}
-
 // --- Where it can start
 
 export interface FollowTarget {
-	/** The folder the check runs in. */
+	/** The folder the agent works in. */
 	folder: string;
 	/** The top of its Git work tree. */
 	top: string;
 }
 
-export type TargetProblem = "no_test" | "no_git" | "nested" | "unreadable";
+export type TargetProblem = "no_git" | "nested" | "unreadable";
 
-/** Whether `folder` has the check and files that can be compared. */
+/** Whether the files around `folder` can be compared. */
 export async function followTarget(folder: string, options: SnapshotOptions = {}): Promise<FollowTarget | TargetProblem> {
-	let script: unknown;
-	try {
-		script = JSON.parse(await fs.promises.readFile(path.join(folder, "package.json"), "utf8"))?.scripts?.test;
-	} catch {}
-	// `npm init` writes a test script that only says there is none.
-	if (typeof script !== "string" || !script.trim() || /no test specified/i.test(script)) return "no_test";
 	const top = await workTreeOf(folder, options);
 	if (!top) return "no_git";
 	const files = await snapshot(top, options);
@@ -278,9 +241,11 @@ export interface FollowerOptions {
 	session: FollowSession;
 	/** A paired device's Plus is live right now. */
 	plus: () => boolean;
-	/** A reminder is about to be given. */
+	/** The agent is about to be sent back to work. */
 	onReminder?: () => void;
 	snapshot?: (top: string) => Promise<Snapshot | undefined>;
+	unsaved?: (top: string) => Promise<Set<string> | undefined>;
+	pushed?: (top: string, before: ReadonlySet<string> | undefined) => Promise<string | undefined>;
 	now?: () => number;
 }
 
@@ -297,18 +262,26 @@ export interface StopContext {
 interface Task {
 	target: FollowTarget;
 	wire: WireFollow;
+	ledger: Ledger;
 	/** The task's own prompt hasn't shown up in the transcript yet. */
 	expectsPrompt: boolean;
-	/** Something since the start rules a reminder out for good. */
+	/** Something since the start rules out sending the agent back for good. */
 	handsOff: boolean;
 	stopped: boolean;
-	runs: Map<string, CheckRun>;
+	runs: Map<string, { key: string; run: CheckRun }>;
 	/** Background jobs, by id, and the check each one is. */
-	jobs: Map<string, CheckRun>;
-	/** The check that started last. */
-	latest?: CheckRun;
-	/** The files when last looked at. */
+	jobs: Map<string, { key: string; run: CheckRun }>;
+	/** Checks that came to a result before. */
+	resulted: Set<string>;
+	/** The agent was sent back, and hasn't come to a stop since. */
+	sentBack: boolean;
+	ending?: Ending;
+	/** The work when last looked at. */
+	look: Look;
+	/** The files when last readable. */
 	files?: string;
+	/** What Git listed as changed when the task began. */
+	before: Promise<Set<string> | undefined>;
 	/** Looks at the files happen one after the other. */
 	looking: Promise<unknown>;
 }
@@ -321,11 +294,9 @@ export class Follower {
 	/** Counts runs, so a settled one that a new run overtook is dropped. */
 	private run = 0;
 	private readonly now: () => number;
-	private readonly look: (top: string) => Promise<Snapshot | undefined>;
 
 	constructor(private readonly options: FollowerOptions) {
 		this.now = options.now ?? Date.now;
-		this.look = options.snapshot ?? (top => snapshot(top));
 	}
 
 	/** Following a task that is under way. */
@@ -388,32 +359,47 @@ export class Follower {
 		this.run++;
 	}
 
+	/** The agent called the tool that keeps the list. Returns what it reads back. */
+	async plan(input: PlanInput, cwd: string): Promise<string> {
+		const task = this.task;
+		if (!task) return "Nothing is being followed right now, so there is no list to keep. Carry on as usual.";
+		await this.sample(task);
+		const reply = task.ledger.plan(input, cwd, task.look);
+		// A first outcome about the remote needs a look there.
+		if (task.ledger.remote && !task.look.pushed) await this.sample(task);
+		this.publish(task);
+		return reply;
+	}
+
 	/** A bash call is about to run. Resolves once the files as they were are known. */
 	async commandStarted(id: string, command: string, cwd: string): Promise<void> {
 		const task = this.task;
-		if (!task || task.runs.has(id) || !isCheck(command, cwd, task.target.folder)) return;
-		const check: CheckRun = {};
-		task.runs.set(id, check);
-		task.latest = check;
+		const key = task?.runs.has(id) ? undefined : task?.ledger.match(command, cwd);
+		if (!task || key === undefined) return;
+		const run = task.ledger.started(key);
+		task.runs.set(id, { key, run });
 		// Set before looking at the files: an answer that lands meanwhile came after the start.
 		task.wire.afterAnswer = task.wire.steps.includes("answered");
-		check.before = await this.sample(task);
+		this.publish(task);
+		const { files, pushed } = await this.sample(task);
+		run.before = files;
+		run.pushed = pushed;
 	}
 
 	/** A call's result came. Only the first one for a check counts. */
-	async commandEnded(id: string, reading: Reading | { jobId: string }): Promise<void> {
+	async commandEnded(id: string, result: CheckResult | { jobId: string }): Promise<void> {
 		const task = this.task;
-		const check = task?.runs.get(id);
-		if (!task || !check || check.reading) return;
-		if (typeof reading === "object") task.jobs.set(reading.jobId, check);
-		else await this.finish(task, check, reading);
+		const started = task?.runs.get(id);
+		if (!task || !started || started.run.reading) return;
+		if ("jobId" in result) task.jobs.set(result.jobId, started);
+		else await this.finish(task, started, result);
 	}
 
 	/** A background job ended. */
-	async jobEnded(jobId: string, reading: Reading): Promise<void> {
+	async jobEnded(jobId: string, result: CheckResult): Promise<void> {
 		const task = this.task;
-		const check = task?.jobs.get(jobId);
-		if (task && check && !check.reading) await this.finish(task, check, reading);
+		const started = task?.jobs.get(jobId);
+		if (task && started && !started.run.reading) await this.finish(task, started, result);
 	}
 
 	/** The user answered one of the agent's questions. Not a new prompt: the agent asked. */
@@ -423,6 +409,7 @@ export class Follower {
 		// Edits from before the answer come before it.
 		await this.sample(task);
 		task.wire.afterAnswer = false;
+		task.ledger.answered();
 		this.step(task, "answered");
 	}
 
@@ -436,25 +423,30 @@ export class Follower {
 		const task = this.task;
 		if (!task) return;
 		task.stopped = true;
-		if (idle) this.record(task, "unconfirmed", "stopped");
+		if (idle) this.record(task);
 	}
 
-	/** The agent is about to stop. Returns the reminder to continue it with, at most once per task. */
+	/** The agent is about to stop. Returns what to send it back to work with, if anything. */
 	async stopping(context: StopContext): Promise<string | undefined> {
 		const task = this.task;
 		if (!task) return undefined;
-		const files = await this.sample(task);
-		if (this.task !== task) return undefined;
-		const mayRemind = !task.wire.steps.includes("reminded") && !task.handsOff && !context.otherOwner && !context.errored && this.options.plus();
-		const decision = decide({ stopped: task.stopped, continues: context.continues, check: task.latest, files, mayRemind });
-		if (decision.action !== "remind") return undefined;
-		// Saved before the agent hears it: a crash from here on must not remind twice.
+		task.sentBack = false;
+		task.ending = undefined;
+		await this.sample(task);
+		if (this.task !== task || task.stopped || task.handsOff || context.continues || context.otherOwner || context.errored || !this.options.plus()) return undefined;
+		const next = task.ledger.next(task.look);
+		if (next.action === "settle") {
+			task.ending = next.ending;
+			return undefined;
+		}
+		// Saved before the agent hears it: a crash from here on must not send it back twice.
 		if (!this.step(task, "reminded")) {
 			task.handsOff = true;
 			return undefined;
 		}
+		task.sentBack = true;
 		this.options.onReminder?.();
-		return reminderText(decision.reason);
+		return next.text;
 	}
 
 	/** The run settled. Records the outcome, unless the agent carries on. False when a new run overtook it. */
@@ -463,42 +455,56 @@ export class Follower {
 		if (!task) return true;
 		const run = this.run;
 		if (context.aborted) task.stopped = true;
-		const files = task.stopped || context.continues ? undefined : await this.sample(task);
+		if (!task.stopped && context.continues) return true;
+		if (!task.stopped) await this.sample(task);
 		if (this.run !== run) return false;
 		if (this.task !== task) return true;
-		const decision = decide({ stopped: task.stopped, continues: context.continues, check: task.latest, files, mayRemind: false });
-		if (decision.action === "record") this.record(task, decision.state, decision.reason);
+		// Sent back, and the agent's host let it stop all the same: its own limit is reached.
+		if (task.sentBack) task.ending = "budget";
+		this.record(task);
 		return true;
 	}
 
 	// --- inside
 
 	private begin(target: FollowTarget, expectsPrompt: boolean): Task {
-		const wire: WireFollow = { followId: uuidv7(), state: "following", steps: [], afterAnswer: false, at: this.at() };
-		const task: Task = { target, wire, expectsPrompt, handsOff: false, stopped: false, runs: new Map(), jobs: new Map(), looking: Promise.resolve() };
+		const wire: WireFollow = { followId: uuidv7(), state: "following", steps: [], afterAnswer: false, at: this.at(), outcomes: [] };
+		const before = (this.options.unsaved ?? unsaved)(target.top).catch(() => undefined);
+		const task: Task = { target, wire, ledger: new Ledger(), expectsPrompt, handsOff: false, stopped: false, runs: new Map(), jobs: new Map(), resulted: new Set(), sentBack: false, look: {}, before, looking: before };
 		this.task = task;
 		this.options.session.setFollow({ ...wire });
 		if (!expectsPrompt) void this.sample(task);
 		return task;
 	}
 
-	private async finish(task: Task, check: CheckRun, reading: Reading): Promise<void> {
-		check.reading = reading;
-		check.after = await this.sample(task);
-		if (reading !== "passed" && reading !== "failed") return;
-		const again = task.wire.steps.includes("checked");
-		this.step(task, again ? "rechecked" : "checked");
+	private async finish(task: Task, { key, run }: { key: string; run: CheckRun }, result: CheckResult): Promise<void> {
+		// Claimed at once, so a second delivery of the same result changes nothing.
+		run.reading = result.reading;
+		const { files } = await this.sample(task);
+		task.ledger.ended(key, run, result, files);
+		if (run.reading === "passed" || run.reading === "failed") {
+			// Another check's first result is no rerun.
+			const again = task.resulted.has(key);
+			task.resulted.add(key);
+			this.step(task, again ? "rechecked" : "checked");
+		}
+		else this.publish(task);
 	}
 
-	/** Look at the files, noting a change since the last look. Undefined when they couldn't be read. */
-	private sample(task: Task): Promise<string | undefined> {
+	/** Look at the work, noting a change to the files since the last look. */
+	private sample(task: Task): Promise<Look> {
 		const looked = task.looking.then(async () => {
-			const seen = await this.look(task.target.top).catch(() => undefined);
+			const seen = await (this.options.snapshot ?? snapshot)(task.target.top).catch(() => undefined);
 			// A repository the agent added inside this one hides its edits, so there's nothing to vouch for.
 			const files = seen?.nested ? undefined : seen?.tree;
-			if (files && task.files && files !== task.files) this.step(task, "changed");
-			if (files) task.files = files;
-			return files;
+			const pushed = task.ledger.remote ? await (this.options.pushed ?? pushedCommit)(task.target.top, await task.before).catch(() => undefined) : undefined;
+			const look: Look = { files, pushed };
+			task.look = look;
+			// Compared with the last readable look, so a moment Git couldn't read doesn't hide a change.
+			const changed = files !== undefined && task.files !== undefined && files !== task.files;
+			task.files = files ?? task.files;
+			if (changed) this.step(task, "changed");
+			return look;
 		});
 		task.looking = looked;
 		return looked;
@@ -509,15 +515,24 @@ export class Follower {
 		return this.publish(task);
 	}
 
-	private record(task: Task, state: Exclude<FollowState, "following">, reason?: FollowReason): void {
-		task.wire = { ...task.wire, state, ...(reason ? { reason } : {}), at: this.at() };
+	private record(task: Task): void {
+		const verdict = task.stopped ? ({ state: "unconfirmed", reason: "stopped" } as const) : task.ledger.verdict(task.look);
+		task.wire = { ...task.wire, ...verdict, ...(task.ending && verdict.state !== "passed" && !task.stopped ? { ending: task.ending } : {}), at: this.at() };
 		this.publish(task);
 		this.task = undefined;
 	}
 
 	/** Tell the session, unless the task ended meanwhile. */
 	private publish(task: Task): boolean {
-		return this.task === task && this.options.session.setFollow(structuredClone(task.wire));
+		if (this.task !== task) return false;
+		const { ledger, wire } = task;
+		return this.options.session.setFollow(
+			structuredClone({
+				...wire,
+				outcomes: ledger.wire(task.look, wire.state === "following"),
+				...(ledger.continuations > 0 ? { continued: ledger.continuations } : {}),
+			}),
+		);
 	}
 
 	private at(): string {

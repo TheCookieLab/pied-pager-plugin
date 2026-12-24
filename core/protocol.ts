@@ -258,31 +258,53 @@ export interface WireSession {
 	follow?: WireFollow;
 }
 
-/** `following` until the run settles, then what the tests said about the files as they were left. */
+/**
+ * `following` until the run settles, then how the checks stood on the files as they were left: every one
+ * `passed`, one `failed`, or neither (`unconfirmed`).
+ */
 export type FollowState = "following" | "passed" | "failed" | "unconfirmed";
 
-/** Why the tests are `unconfirmed`. */
+/** Why something is unconfirmed. */
 export type FollowReason =
-	/** They never ran in a form that counts. */
+	/** It never ran in a form that counts. */
 	| "not_run"
 	/** Files changed after the last result. */
 	| "outdated"
-	/** Files changed while they ran. */
+	/** Files changed while it ran. */
 	| "changed_during"
 	| "timed_out"
-	/** They were cut off, or what came back wasn't a result. */
+	/** It was cut off, or what came back wasn't a result. */
 	| "interrupted"
 	/** The files couldn't be compared. */
 	| "compare_failed"
+	/** The agent never said what the task has to show. */
+	| "no_plan"
+	/** It is about the remote, and not all of the work is there. */
+	| "unpushed"
+	/** It still runs elsewhere, as CI does. */
+	| "pending"
+	/** Everything left needs something from the user. */
+	| "blocked"
 	/** Someone stopped the run. */
 	| "stopped"
 	| "window_closed";
 
 export type FollowStep = "answered" | "changed" | "checked" | "reminded" | "rechecked";
 
+/** One thing the task has to show, in the agent's words. */
+export interface WireOutcome {
+	/** At most 120 characters. */
+	title: string;
+	state: "open" | "running" | "passed" | "failed" | "blocked";
+	/** Only with `open`. */
+	reason?: FollowReason;
+	/** Only with `blocked`: the least the user would have to do, at most 200 characters. */
+	needs?: string;
+}
+
 /**
- * What Follow through tells a device. Never the command, a folder, an exit code, a job id or a fingerprint.
- * A device that meets a state or reason it doesn't know shows the tests as unconfirmed.
+ * What Follow through tells a device. Never a command, a folder, an exit code, a job id or a fingerprint.
+ * A device that meets a state or reason it doesn't know shows it as unconfirmed.
  */
 export interface WireFollow {
 	followId: string;
@@ -295,6 +317,12 @@ export interface WireFollow {
 	afterAnswer: boolean;
 	/** When `state` was set. */
 	at: string;
+	/** What the task has to show; empty until the agent lists it. Computers before 0.9.0 leave it out: they follow `npm test` alone. */
+	outcomes?: WireOutcome[];
+	/** How many times the agent was sent back to work. */
+	continued?: number;
+	/** Why it wasn't sent back again: nothing new was left to try, or the extra turns ran out. */
+	ending?: "stalled" | "budget";
 }
 
 /** Who sent a turn's prompt. */

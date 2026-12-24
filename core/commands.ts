@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDependency } from "./deps";
-import { CHECK, type Follower, followTarget, type TargetProblem } from "./follow";
+import { MAX_CONTINUATIONS } from "./delivery";
+import { type Follower, followTarget, type TargetProblem } from "./follow";
 import { type Bridge, ipv4Addresses, isTailscaleAddress } from "./hub";
 import { promptPreview, readAudit } from "./prompts";
 import { checkApnsKey, describeFailure } from "./push";
@@ -32,7 +33,7 @@ const SUBCOMMANDS = [
 	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
 	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
 	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
-	{ name: "follow", usage: "follow [off]", description: "Plus: see npm test through the agent's last edit, for one task" },
+	{ name: "follow", usage: "follow [off]", description: "Plus: see one task through until its checks pass, without you saying \"go on\"" },
 	{ name: "log", usage: "log", description: "The last prompts and approvals that came from your devices" },
 	{ name: "update", usage: "update [mode]", description: "Get the latest Pied Pager now; auto, notify or off sets how it updates" },
 	{ name: "help", usage: "help", description: "Show this list" },
@@ -54,7 +55,6 @@ const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID
 const PUSH_GUIDE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../docs/push-setup.md");
 
 const FOLLOW_PROBLEMS: Record<TargetProblem, (folder: string) => string> = {
-	no_test: folder => `🧭 ${folder} has no test script in a package.json, so there's no ${CHECK} to follow. Add one, or open the agent in the folder that has it.`,
 	no_git: folder => `🧭 ${folder} isn't in a Git repository, and Git is how I tell whether files changed after a test run. Run git init there first.`,
 	nested: folder => `🧭 The repository around ${folder} has another one inside it (a submodule, say), and edits in there would slip past me. Follow through works in a repository without them.`,
 	unreadable: folder => `🧭 Git couldn't compare the files around ${folder} within five seconds. Check that git status works and is quick there, then try again.`,
@@ -101,6 +101,8 @@ export interface PagerWindow {
 	running(): boolean;
 	/** Why Follow through can't work here; undefined when it can. */
 	followProblem?: "unlisted" | "old_agent";
+	/** Give the agent the tool it lists a followed task's outcomes with. */
+	offerFollowTool?(): void | Promise<void>;
 }
 
 /** Whether raw terminal input is a press of Esc: plain, or in the kitty keyboard protocol (not its release). */
@@ -117,7 +119,7 @@ export function pagerUsage(version?: string): string {
 		"",
 		"/pager on its own shows the status.",
 		"",
-		"About /pager follow: files your tests write count as a change unless Git ignores them, so ignore coverage and",
+		"About /pager follow: files your checks write count as a change unless Git ignores them, so ignore coverage and",
 		"the like. Ignored files (.env, node_modules) aren't compared, so a change there can leave a pass looking current.",
 	].join("\n");
 }
@@ -836,7 +838,7 @@ export class PagerCommands {
 		);
 	}
 
-	/** Follow `npm test` for one task, stop following it, or say where it stands. */
+	/** Follow one task, stop following it, or say where it stands. */
 	private async follow(action: string | undefined, ctx: { ui: PagerUI; window?: PagerWindow }): Promise<void> {
 		const { ui, window } = ctx;
 		const { follower } = this;
@@ -857,14 +859,14 @@ export class PagerCommands {
 			const where = shortFolder(follower.folder);
 			ui.notify(
 				follower.active
-					? `🧭 Following ${CHECK} in ${where}. If the agent stops without a current result, I'll remind it once. /pager follow off ends it.`
-					: `🧭 Ready to follow ${CHECK} in ${where}, starting with your next prompt. /pager follow off calls it off.`,
+					? `🧭 Following the task in ${where}. If the agent stops short, I'll send it back to what's missing. /pager follow off ends it.`
+					: `🧭 Ready to follow a task in ${where}, starting with your next prompt. /pager follow off calls it off.`,
 				"info",
 			);
 			return;
 		}
 		if (window.followProblem === "old_agent") {
-			ui.notify("🧭 This version of your agent can't be reminded as it stops, so there's nothing to follow with. Update it, restart this window and try again.", "warning");
+			ui.notify("🧭 This version of your agent can't be sent back to work as it stops, so there's nothing to follow with. Update it, restart this window and try again.", "warning");
 			return;
 		}
 		if (!this.state.plusLive()) {
@@ -876,16 +878,20 @@ export class PagerCommands {
 			ui.notify(FOLLOW_PROBLEMS[target](shortFolder(window.cwd)), "warning");
 			return;
 		}
-		const agreed = await ui.confirm(`🧭 Follow ${CHECK} in ${shortFolder(target.folder)}?`, "If the agent stops without a current result, I'll remind it once. That can cost one extra agent turn.");
+		const agreed = await ui.confirm(
+			`🧭 Follow a task in ${shortFolder(target.folder)}?`,
+			`Say what you want done and wander off. The agent picks the checks that prove it, and if it stops before they pass I'll send it back, for as long as that helps. Each time costs an extra agent turn, ${MAX_CONTINUATIONS} at most. It gets no new permissions.`,
+		);
 		if (!agreed) {
 			ui.notify("👍 Not following anything. The agent carries on as usual.", "info");
 			return;
 		}
+		await window.offerFollowTool?.();
 		const running = window.running();
 		follower.start(target, running);
 		ui.notify(
 			running
-				? `🧭 Following ${CHECK} for the task that's under way. Wander off: how it ends shows in Session on your iPhone.`
+				? `🧭 Following the task that's under way. Wander off: how it ends shows in Session on your iPhone.`
 				: `🧭 Ready. Your next prompt is the task I'll follow, and how it ends shows in Session on your iPhone.`,
 			"info",
 		);
@@ -914,7 +920,7 @@ export class PagerCommands {
 			const where = entry.project ? ` → ${promptPreview(entry.project, 40)}` : "";
 			const what = entry.kind === "stop" ? "" : entry.text ? `: ${promptPreview(entry.text, 70)}` : "";
 			// An approval lists the tool and the choice; what the tool was about to do stays in the session.
-			if (entry.kind === "reminder") return `  ${when}  This computer${where} · reminded the agent to run its tests again`;
+			if (entry.kind === "reminder") return `  ${when}  This computer${where} · sent the agent back to finish its task`;
 			if (entry.kind === "approval") return `  ${when}  ${entry.device}${where} · ${promptPreview(entry.tool ?? "a tool", 30)}: ${promptPreview(entry.choice ?? entry.outcome, 50)}`;
 			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
 		});

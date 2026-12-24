@@ -11,6 +11,6 @@ describe("what Pi says about a check", () => {
 		["an abort", true, "Command aborted", "interrupted"],
 		["anything else", true, "Command exited with code 1\nblocked by an extension", "interrupted"],
 	] as const)("%s", (_name, isError, output, reading) => {
-		expect(readBash({ isError, content: text(output) })).toBe(reading);
+		expect(readBash({ isError, content: text(output) })).toEqual(reading === "failed" ? { reading, code: 1, output } : { reading });
 	});
 });

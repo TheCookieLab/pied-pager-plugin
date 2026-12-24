@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type CheckRun, closedFollow, decide, finishFor, Follower, type FollowSession, followTarget, isCheck, OPENING, reminderText, type Snapshot, snapshot, standing, withStep } from "../../../core/follow";
+import { type CheckResult, OPENING, type Reading } from "../../../core/delivery";
+import { closedFollow, finishFor, Follower, type FollowSession, followTarget, pushedCommit, type Snapshot, snapshot, unsaved, withStep } from "../../../core/follow";
 import type { WireFollow } from "../../../core/protocol";
 
 const made: string[] = [];
@@ -142,18 +143,52 @@ describe("the files as one value", () => {
 	});
 });
 
-describe("where it can start", () => {
-	test("needs a real test script, a Git work tree and no repository inside it", async () => {
+describe("whether the work is pushed", () => {
+	test("the branch on the remote has to be at the commit, with nothing new left out", async () => {
 		const dir = repo();
+		expect(await pushedCommit(dir)).toBeUndefined();
+		const remote = path.join(folder(), "remote.git");
+		git(dir, "init", "-q", "--bare", remote);
+		git(dir, "remote", "add", "origin", remote);
+		git(dir, "checkout", "-q", "-B", "work");
+		const head = git(dir, "rev-parse", "HEAD");
+		// On another branch, the pull request for this one is still without it.
+		git(dir, "push", "-q", "origin", "HEAD:other");
+		expect(await pushedCommit(dir)).toBeUndefined();
+		git(dir, "push", "-q", "origin", "work");
+		expect(await pushedCommit(dir)).toBe(head);
+
+		// What was lying around before the task isn't the agent's to push.
+		fs.writeFileSync(path.join(dir, "notes.txt"), "mine");
+		expect(await pushedCommit(dir)).toBeUndefined();
+		const before = await unsaved(dir);
+		expect(await pushedCommit(dir, before)).toBe(head);
+		// The agent's own edit to that file is.
+		fs.writeFileSync(path.join(dir, "notes.txt"), "mine, and more");
+		expect(await pushedCommit(dir, before)).toBeUndefined();
+		fs.writeFileSync(path.join(dir, "notes.txt"), "mine");
+
+		fs.writeFileSync(path.join(dir, "csv.js"), "two\n");
+		git(dir, "commit", "-qam", "edit");
+		expect(await pushedCommit(dir, before)).toBeUndefined();
+		git(dir, "push", "-q", "origin", "HEAD:work");
+		expect(await pushedCommit(dir, before)).toBe(git(dir, "rev-parse", "HEAD"));
+		// A branch that goes by another name there counts through its upstream.
+		git(dir, "checkout", "-q", "-b", "local-name");
+		expect(await pushedCommit(dir, before)).toBeUndefined();
+		git(dir, "branch", "-q", "--set-upstream-to=origin/work");
+		expect(await pushedCommit(dir, before)).toBe(git(dir, "rev-parse", "HEAD"));
+		git(dir, "checkout", "-q", "--detach");
+		expect(await pushedCommit(dir, before)).toBeUndefined();
+	});
+});
+
+describe("where it can start", () => {
+	test("needs a Git work tree with no repository inside it, whatever the language", async () => {
+		const dir = repo();
+		fs.rmSync(path.join(dir, "package.json"));
 		expect(await followTarget(dir)).toEqual({ folder: dir, top: dir });
-
-		fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ scripts: { test: 'echo "Error: no test specified" && exit 1' } }));
-		expect(await followTarget(dir)).toBe("no_test");
-		expect(await followTarget(folder())).toBe("no_test");
-
-		const plain = folder();
-		fs.writeFileSync(path.join(plain, "package.json"), JSON.stringify({ scripts: { test: "x" } }));
-		expect(await followTarget(plain)).toBe("no_git");
+		expect(await followTarget(folder())).toBe("no_git");
 
 		const outer = repo();
 		const inner = path.join(outer, "inner");
@@ -174,72 +209,7 @@ describe("where it can start", () => {
 	});
 });
 
-describe("what counts as the check", () => {
-	const dir = folder();
-	fs.mkdirSync(path.join(dir, "sub dir"));
-	fs.symlinkSync(dir, path.join(dir, "link"));
-
-	test.each(["npm test", "npm t", "npm run test", " npm test ", "npm test 2>&1", `cd ${dir} && npm test`, "cd . && npm test 2>&1", "cd link && npm t", "cd 'sub dir/..' && npm test", 'cd "sub dir/.." && npm test'])("%s counts", command => {
-		expect(isCheck(command, dir, dir)).toBe(true);
-	});
-
-	test.each([
-		"npm test | tail -5",
-		"npm test 2>&1 | tail -5",
-		"npm test -- csv",
-		"npm test --silent",
-		"npm run test:unit",
-		"npm run build",
-		"FAIL=1 npm test",
-		"npm test; true",
-		"npm test || true",
-		"npm test && git commit",
-		"npm test &",
-		"npm test > out.txt",
-		"npm\ntest",
-		"echo npm test",
-		"cd $HOME && npm test",
-		"cd 'sub dir' && npm test",
-		"cd nowhere && npm test",
-		"cd .; npm test",
-		"yarn test",
-	])("%s doesn't", command => {
-		expect(isCheck(command, dir, dir)).toBe(false);
-	});
-
-	test("the same command somewhere else doesn't", () => {
-		expect(isCheck("npm test", path.join(dir, "sub dir"), dir)).toBe(false);
-	});
-});
-
-describe("deciding", () => {
-	const pass: CheckRun = { before: "a", after: "a", reading: "passed" };
-	const base = { stopped: false, continues: false, check: pass, files: "a", mayRemind: true };
-
-	test("a result stands only while all three looks at the files agree", () => {
-		expect(standing(pass, "a")).toEqual({ state: "passed" });
-		expect(standing({ ...pass, reading: "failed" }, "a")).toEqual({ state: "failed" });
-		expect(standing(pass, "b")).toEqual({ state: "unconfirmed", reason: "outdated" });
-		expect(standing({ ...pass, after: "b" }, "b")).toEqual({ state: "unconfirmed", reason: "changed_during" });
-		expect(standing({ ...pass, before: undefined }, "a")).toEqual({ state: "unconfirmed", reason: "compare_failed" });
-		expect(standing(pass, undefined)).toEqual({ state: "unconfirmed", reason: "compare_failed" });
-		expect(standing({ before: "a", after: "a", reading: "timed_out" }, "a")).toEqual({ state: "unconfirmed", reason: "timed_out" });
-		expect(standing({ before: "a" }, "a")).toEqual({ state: "unconfirmed", reason: "interrupted" });
-		expect(standing(undefined, "a")).toEqual({ state: "unconfirmed", reason: "not_run" });
-	});
-
-	test("stop, then carrying on, then the result, then the reminder", () => {
-		expect(decide({ ...base, stopped: true, continues: true })).toEqual({ action: "record", state: "unconfirmed", reason: "stopped" });
-		expect(decide({ ...base, continues: true, files: "b" })).toEqual({ action: "wait" });
-		expect(decide(base)).toEqual({ action: "record", state: "passed" });
-		expect(decide({ ...base, check: { ...pass, reading: "failed" } })).toEqual({ action: "record", state: "failed" });
-		expect(decide({ ...base, files: "b" })).toEqual({ action: "remind", reason: "outdated" });
-		expect(decide({ ...base, check: { ...pass, reading: "failed" }, files: "b" })).toEqual({ action: "remind", reason: "outdated" });
-		expect(decide({ ...base, check: undefined })).toEqual({ action: "remind", reason: "not_run" });
-		expect(decide({ ...base, files: "b", mayRemind: false })).toEqual({ action: "record", state: "unconfirmed", reason: "outdated" });
-		expect(decide({ ...base, files: undefined })).toEqual({ action: "record", state: "unconfirmed", reason: "compare_failed" });
-	});
-
+describe("the outcome", () => {
 	test("steps keep the latest position of each word", () => {
 		expect(withStep(["answered", "changed", "checked"], "changed")).toEqual(["answered", "checked", "changed"]);
 	});
@@ -258,6 +228,8 @@ describe("deciding", () => {
 		expect(finishFor(wire("passed"), Date.parse(at) + 1)).toBe("ordinary");
 		expect(closedFollow(wire("following"), at)).toEqual(wire("unconfirmed", "window_closed"));
 		expect(closedFollow(wire("passed"), "later")).toEqual(wire("passed"));
+		const checking = { ...wire("following"), outcomes: [{ title: "Tests pass", state: "passed" as const }, { title: "It builds", state: "running" as const }] };
+		expect(closedFollow(checking, at)?.outcomes).toEqual([{ title: "Tests pass", state: "passed" }, { title: "It builds", state: "open", reason: "interrupted" }]);
 	});
 });
 
@@ -266,7 +238,7 @@ describe("one task", () => {
 	const CALM = { continues: false, otherOwner: false };
 
 	function following(options: { running?: boolean; saves?: () => boolean; plus?: () => boolean } = {}) {
-		const world: { files: string | undefined; wire?: WireFollow; nested: boolean; reminders: number; history: string[] } = { files: "a", nested: false, reminders: 0, history: [] };
+		const world: { files: string | undefined; pushed?: string; wire?: WireFollow; nested: boolean; reminders: number; history: string[] } = { files: "a", nested: false, reminders: 0, history: [] };
 		const session: FollowSession = {
 			follow: () => world.wire,
 			setFollow: wire => {
@@ -276,7 +248,7 @@ describe("one task", () => {
 			},
 		};
 		const look = async (): Promise<Snapshot | undefined> => (world.files ? { tree: world.files, nested: world.nested } : undefined);
-		const follower = new Follower({ session, plus: options.plus ?? (() => true), onReminder: () => world.reminders++, snapshot: look });
+		const follower = new Follower({ session, plus: options.plus ?? (() => true), onReminder: () => world.reminders++, snapshot: look, unsaved: async () => new Set(), pushed: async () => world.pushed });
 		follower.start({ folder: dir, top: dir }, options.running ?? false);
 		let calls = 0;
 		return {
@@ -289,18 +261,21 @@ describe("one task", () => {
 				follower.prompted();
 				return text;
 			},
-			check: async (reading: "passed" | "failed" | "timed_out" | "interrupted" = "passed", command = "npm test") => {
+			/** The agent lists what the task has to show. */
+			list: (...checks: string[]) => follower.plan({ outcomes: checks.map((check, index) => ({ id: `o${index}`, outcome: `Outcome ${index}`, check })) }, dir),
+			check: async (reading: Reading = "passed", command = "npm test", output = "") => {
 				const id = `call-${++calls}`;
 				await follower.commandStarted(id, command, dir);
-				await follower.commandEnded(id, reading);
+				await follower.commandEnded(id, reading === "failed" ? { reading, code: 1, output } : { reading });
 			},
 		};
 	}
 
 	test("waits for the next prompt, opens it once, and a current pass is the outcome", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		expect(world.wire).toBeUndefined();
 		expect(await begin()).toBe(OPENING);
+		await list("npm test");
 		expect(await follower.opening()).toBeUndefined();
 		expect(world.wire?.state).toBe("following");
 		world.files = "b";
@@ -312,24 +287,38 @@ describe("one task", () => {
 		expect(follower.active).toBe(false);
 	});
 
-	test("a late edit gets one reminder, and the recheck settles it", async () => {
-		const { world, follower, begin, check } = following();
+	test("a second check's first result is no rerun", async () => {
+		const { world, begin, check, list } = following();
 		await begin();
+		await list("npm test", "npm run build");
+		await check();
+		await check("passed", "npm run build");
+		expect(world.wire?.steps).toEqual(["checked"]);
+		await check();
+		expect(world.wire?.steps).toEqual(["checked", "rechecked"]);
+	});
+
+	test("a late edit sends the agent back, and the recheck settles it", async () => {
+		const { world, follower, begin, check, list } = following();
+		await begin();
+		await list("npm test");
 		await follower.answered();
 		world.files = "b";
 		await check();
 		world.files = "c";
-		expect(await follower.stopping(CALM)).toBe(reminderText("outdated"));
+		expect(await follower.stopping(CALM)).toContain("`npm test` is out of date");
 		await check();
 		expect(await follower.stopping(CALM)).toBeUndefined();
 		await follower.settled({ aborted: false, continues: false });
 		expect(world.wire).toMatchObject({ state: "passed", steps: ["answered", "checked", "changed", "reminded", "rechecked"], afterAnswer: true });
+		expect(world.wire).toMatchObject({ continued: 1, outcomes: [{ title: "Outcome 0", state: "passed" }] });
 		expect(world.reminders).toBe(1);
 	});
 
 	test("a repository added inside during the task leaves nothing to vouch for", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		world.nested = true;
 		await check();
 		expect(await follower.stopping(CALM)).toBeUndefined();
@@ -338,30 +327,80 @@ describe("one task", () => {
 		expect(world.reminders).toBe(0);
 	});
 
-	test("a second miss is recorded, not reminded", async () => {
-		const { world, follower, begin, check } = following();
+	test("sent back with nothing to show for it, the task settles as stalled", async () => {
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		await check();
 		world.files = "b";
 		expect(await follower.stopping(CALM)).toBeDefined();
 		expect(await follower.stopping(CALM)).toBeUndefined();
 		await follower.settled({ aborted: false, continues: false });
-		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "outdated" });
+		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "outdated", ending: "stalled", continued: 1 });
 		expect(world.reminders).toBe(1);
 	});
 
-	test("a current failure is never reminded", async () => {
-		const { world, follower, begin, check } = following();
+	test("two checks, a real failure, a repair and a late edit, over several turns", async () => {
+		const { world, follower, begin, check, list } = following();
 		await begin();
-		await check("failed");
+		await list("make test", "make build");
+		await check("passed", "make test");
+		await check("failed", "make build", "undefined symbol");
+		expect(world.wire?.outcomes?.map(({ state }) => state)).toEqual(["passed", "failed"]);
+		expect(await follower.stopping(CALM)).toContain("`make build` fails (exit 1)");
+		world.files = "b";
+		await check("passed", "make build");
+		expect(world.wire?.outcomes?.[0]).toEqual({ title: "Outcome 0", state: "open", reason: "outdated" });
+		expect(await follower.stopping(CALM)).toContain("`make test` is out of date");
+		await check("passed", "make test");
 		expect(await follower.stopping(CALM)).toBeUndefined();
 		await follower.settled({ aborted: false, continues: false });
-		expect(world.wire).toMatchObject({ state: "failed", steps: ["checked"] });
+		expect(world.wire).toMatchObject({ state: "passed", continued: 2 });
+		expect(world.wire?.ending).toBeUndefined();
+	});
+
+	test("the same failure isn't chased twice", async () => {
+		const { world, follower, begin, check, list } = following();
+		await begin();
+		await list("npm test");
+		await check("failed", "npm test", "1 failed");
+		expect(await follower.stopping(CALM)).toBeDefined();
+		await check("failed", "npm test", "1 failed");
+		expect(await follower.stopping(CALM)).toBeUndefined();
+		await follower.settled({ aborted: false, continues: false });
+		expect(world.wire).toMatchObject({ state: "failed", ending: "stalled" });
+	});
+
+	test("an agent whose own limit lets it stop says the turns ran out", async () => {
+		const { world, follower, begin } = following();
+		await begin();
+		expect(await follower.stopping(CALM)).toBeDefined();
+		await follower.settled({ aborted: false, continues: false });
+		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "no_plan", ending: "budget" });
+	});
+
+	test("a pull request's CI counts only for what was pushed before it was asked", async () => {
+		const { world, follower, begin, check, list } = following();
+		await begin();
+		await list("gh pr checks");
+		await check("passed", "gh pr checks");
+		expect(await follower.stopping(CALM)).toContain("not everything here is committed and pushed");
+		world.pushed = "c1";
+		expect(await follower.stopping(CALM)).toContain("out of date");
+		await check("passed", "gh pr checks");
+		await follower.settled({ aborted: false, continues: false });
+		expect(world.wire?.state).toBe("passed");
+	});
+
+	test("with nothing followed, the list says so", async () => {
+		const { follower } = following();
+		expect(await follower.plan({}, dir)).toContain("Nothing is being followed");
 	});
 
 	test("the latest check counts, even when it gave no result", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		await check();
 		await check("timed_out");
 		await follower.settled({ aborted: false, continues: false });
@@ -369,24 +408,26 @@ describe("one task", () => {
 	});
 
 	test("a background check is matched by its job, once", async () => {
-		const { world, follower, begin } = following();
+		const { world, follower, begin, list } = following();
 		await begin();
+		await list("npm test");
 		await follower.commandStarted("c", "npm test", dir);
 		await follower.commandEnded("c", { jobId: "j" });
 		await follower.settled({ aborted: false, continues: true });
 		expect(world.wire?.state).toBe("following");
-		await follower.jobEnded("other", "failed");
-		await follower.jobEnded("j", "passed");
-		await follower.jobEnded("j", "failed");
+		await follower.jobEnded("other", { reading: "failed" });
+		await follower.jobEnded("j", { reading: "passed" });
+		await follower.jobEnded("j", { reading: "failed" });
 		await follower.settled({ aborted: false, continues: false });
 		expect(world.wire).toMatchObject({ state: "passed", steps: ["checked"] });
 	});
 
 	test("a call that isn't the check leaves it missing", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		await check("passed", "npm test | tail -5");
-		expect(await follower.stopping(CALM)).toBe(reminderText("not_run"));
+		expect(await follower.stopping(CALM)).toContain("`npm test` has no result yet");
 		await follower.settled({ aborted: false, continues: false });
 		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "not_run" });
 	});
@@ -398,8 +439,9 @@ describe("one task", () => {
 		["an error", () => {}, { ...CALM, errored: true }],
 		["a job that carries on", () => {}, { ...CALM, continues: true }],
 	] as const)("%s means no reminder", async (_name, happen, context) => {
-		const { world, follower, begin } = following();
+		const { world, follower, begin, list } = following();
 		await begin();
+		await list("npm test");
 		happen(follower);
 		expect(await follower.stopping(context)).toBeUndefined();
 		expect(world.reminders).toBe(0);
@@ -445,8 +487,9 @@ describe("one task", () => {
 	});
 
 	test("the next prompt clears an outcome, and a settled run that a new one overtook records nothing", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		await check();
 		const settling = follower.settled({ aborted: false, continues: false });
 		follower.runStarted();
@@ -459,8 +502,9 @@ describe("one task", () => {
 	});
 
 	test("files that can't be read are unconfirmed, without a reminder", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		world.files = undefined;
 		await check();
 		expect(await follower.stopping(CALM)).toBeUndefined();
@@ -469,7 +513,7 @@ describe("one task", () => {
 	});
 
 	test("off ends it without an outcome", async () => {
-		const { world, follower, begin } = following();
+		const { world, follower, begin, list } = following();
 		expect(follower.off()).toBe(true);
 		expect(await begin()).toBeUndefined();
 		expect(follower.off()).toBe(false);
@@ -479,12 +523,14 @@ describe("one task", () => {
 	});
 
 	test("only these keys leave the computer", async () => {
-		const { world, follower, begin, check } = following();
+		const { world, follower, begin, check, list } = following();
 		await begin();
+		await list("npm test");
 		await check();
 		world.files = "b";
 		await follower.settled({ aborted: false, continues: false });
-		expect(Object.keys(world.wire!).sort()).toEqual(["afterAnswer", "at", "followId", "reason", "state", "steps"]);
-		expect(JSON.stringify(world.wire)).not.toContain(dir);
+		expect(Object.keys(world.wire!).sort()).toEqual(["afterAnswer", "at", "followId", "outcomes", "reason", "state", "steps"]);
+		expect(world.wire!.outcomes).toEqual([{ title: "Outcome 0", state: "open", reason: "outdated" }]);
+		for (const kept of [dir, "npm"]) expect(JSON.stringify(world.wire)).not.toContain(kept);
 	});
 });

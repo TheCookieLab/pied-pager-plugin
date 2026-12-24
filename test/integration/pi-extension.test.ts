@@ -33,7 +33,7 @@ test("the Pi extension registers ask and /pager, starts lazily, and shuts down c
 	};
 	try {
 		piedPager(pi as never);
-		expect(tools.map(tool => tool.name)).toEqual(["ask"]);
+		expect(tools.map(tool => tool.name)).toEqual(["ask", "follow_through"]);
 		expect([...commands.keys()]).toEqual(["pager"]);
 		expect([...handlers.keys()].sort()).toEqual([
 			"agent_before_settle",

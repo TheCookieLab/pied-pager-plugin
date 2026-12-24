@@ -10,7 +10,7 @@ import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/comman
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
-import { piWindow, trackFollow } from "./follow";
+import { piWindow, registerFollowTool, trackFollow } from "./follow";
 import { piSummarizer, trackSessions } from "./sessions";
 import { piPagerUI } from "./ui";
 
@@ -44,6 +44,8 @@ export default function piedPager(pi: ExtensionAPI): void {
 		}),
 	);
 
+	registerFollowTool(pi, runtime);
+
 	pi.registerCommand("pager", {
 		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
 		getArgumentCompletions: prefix => pagerCompletions(prefix, handle?.current()?.state.devices() ?? []),
@@ -51,7 +53,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 			const current = runtime();
 			try {
 				const { commands } = await current.ready;
-				await commands.run(args, { ui: piPagerUI(ctx), window: piWindow(ctx) });
+				await commands.run(args, { ui: piPagerUI(ctx), window: piWindow(pi, ctx) });
 			} catch (error) {
 				ctx.ui.notify(current.failureText() ?? snagMessage(error), "error");
 			}

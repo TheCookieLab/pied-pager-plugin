@@ -230,8 +230,8 @@ async function protocolChecks(base: string, book: RequestBook, device: SimDevice
 }
 
 /**
- * Follow through as the device sees it, with a real Git project and a stand-in for the agent: a late edit that
- * one reminder puts right, then a recheck that fails after an answer.
+ * Follow through as the device sees it, with a real Git project and a stand-in for the agent: a late edit it is
+ * sent back for, then a recheck that keeps failing after an answer.
  */
 async function followChecks(base: string, state: HostState, sessions: SessionTracker, clock: { ahead: number }, device: SimDevice, sender: RecordingSender): Promise<Check[]> {
 	const checks: Check[] = [];
@@ -258,8 +258,9 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 	const npmTest = async (reading: "passed" | "failed") => {
 		const id = `call-${++calls}`;
 		await follower.commandStarted(id, "npm test", work);
-		await follower.commandEnded(id, reading);
+		await follower.commandEnded(id, reading === "failed" ? { reading, code: 1, output: "1 failed" } : { reading });
 	};
+	const list = () => follower.plan({ outcomes: [{ id: "import", outcome: "Files still import", check: "npm test" }] }, work);
 	const begin = async (words: string) => {
 		follower.start(target, false);
 		await follower.opening();
@@ -267,6 +268,7 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 		follower.runStarted();
 		follower.prompted();
 		sessions.runStart();
+		await list();
 	};
 	const stopping = () => follower.stopping({ continues: false, otherOwner: false });
 	const settle = async () => {
@@ -290,8 +292,8 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 	const second = await stopping();
 	await settle();
 	const passed = await outcome();
-	checks.push(check("a late edit gets one reminder", reminder !== undefined && second === undefined));
-	checks.push(check("the rerun's pass reaches the device", passed?.state === "passed" && passed.steps.join() === "checked,changed,reminded,rechecked", JSON.stringify(passed)));
+	checks.push(check("a late edit sends the agent back once", reminder !== undefined && second === undefined));
+	checks.push(check("the rerun's pass reaches the device", passed?.state === "passed" && passed.steps.join() === "checked,changed,reminded,rechecked" && passed.outcomes?.[0]?.state === "passed", JSON.stringify(passed)));
 	await sleep(100);
 	checks.push(check("a pass sends no banner", finishes() === 0, `${finishes()} sent`));
 
@@ -300,10 +302,12 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 	await follower.answered();
 	edit("// a bug\n");
 	await npmTest("failed");
-	const nagged = await stopping();
+	const sentBack = await stopping();
+	await npmTest("failed");
+	const again = await stopping();
 	await settle();
 	const failed = await outcome();
-	checks.push(check("a failing recheck reaches the device as a failure after the answer", failed?.state === "failed" && failed.afterAnswer && nagged === undefined, JSON.stringify(failed)));
+	checks.push(check("a failing recheck reaches the device as a failure after the answer", failed?.state === "failed" && failed.afterAnswer && failed.ending === "stalled" && sentBack !== undefined && again === undefined, JSON.stringify(failed)));
 	await until(() => (finishes() > 0 ? true : undefined));
 	checks.push(check("a failing recheck sends one banner", finishes() === 1, `${finishes()} sent`));
 	return checks;
@@ -313,7 +317,7 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[], state: HostState): Check[] {
 	const questions = sent.filter(push => push.kind === "question");
 	const text = JSON.stringify(sent);
-	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper", "csv-import", "Quoted commas", "npm test"];
+	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper", "csv-import", "Quoted commas", "npm test", "Files still import"];
 	const leaked = secrets.filter(secret => text.includes(secret));
 	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId", "sessionRef"]);
 	const extra = [...new Set(sent.flatMap(push => Object.keys(push)).filter(key => !allowed.has(key)))];

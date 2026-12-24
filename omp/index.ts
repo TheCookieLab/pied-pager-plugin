@@ -13,7 +13,7 @@ import { startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { passApprovals, passesApprovals } from "./approvals";
 import { createAskTool } from "./ask";
-import { ompWindow, trackFollow } from "./follow";
+import { ompWindow, registerFollowTool, trackFollow } from "./follow";
 import { ompSummarizer, trackSessions } from "./sessions";
 import { ompPagerUI } from "./ui";
 
@@ -85,13 +85,15 @@ export default function piedPager(pi: ExtensionAPI): void {
 		},
 	});
 
+	registerFollowTool(pi, runtime);
+
 	pi.registerCommand("pager", {
 		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
 		getArgumentCompletions: prefix => pagerCompletions(prefix, runtime.current()?.state.devices() ?? []),
 		handler: async (args, ctx) => {
 			try {
 				const { commands } = await runtime.ready;
-				await commands.run(args, { ui: ompPagerUI(ctx), window: ompWindow(ctx) });
+				await commands.run(args, { ui: ompPagerUI(ctx), window: ompWindow(pi, ctx) });
 			} catch (error) {
 				ctx.ui.notify(runtime.failureText() ?? snagMessage(error), "error");
 			}

@@ -435,13 +435,12 @@ describe("/pager", () => {
 });
 
 describe("/pager follow", () => {
-	async function followSetup(options: { problem?: PagerWindow["followProblem"]; plus?: boolean; answer?: boolean; script?: string; running?: boolean } = {}) {
+	async function followSetup(options: { problem?: PagerWindow["followProblem"]; plus?: boolean; answer?: boolean; git?: boolean; running?: boolean } = {}) {
 		const state = await testState();
 		const plusUntil = new Date(Date.now() + 60_000).toISOString();
 		state.addDevice({ deviceId: "3f2a91c0-1111-4111-8111-111111111111", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString(), ...((options.plus ?? true) ? { plusUntil } : {}) });
 		const cwd = fs.realpathSync(tempHome());
-		execFileSync("git", ["init", "-q"], { cwd });
-		fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ scripts: { test: options.script ?? "bun test" } }));
+		if (options.git ?? true) execFileSync("git", ["init", "-q"], { cwd });
 		let wire: WireFollow | undefined;
 		const session = { follow: () => wire, setFollow: (follow: WireFollow | undefined) => ((wire = follow), true) };
 		const follower = new Follower({ session, plus: () => state.plusLive() });
@@ -449,18 +448,20 @@ describe("/pager follow", () => {
 		const notes: string[] = [];
 		const asked: string[] = [];
 		const ui = { notify: (text: string) => void notes.push(text), setPanel: () => {}, confirm: async (title: string, message: string) => (asked.push(`${title}\n${message}`), options.answer ?? true) };
-		const window: PagerWindow = { cwd, running: () => options.running ?? false, followProblem: options.problem };
-		return { cwd, follower, notes, asked, run: (args: string) => commands.run(args, { ui, window }) };
+		let offered = 0;
+		const window: PagerWindow = { cwd, running: () => options.running ?? false, followProblem: options.problem, offerFollowTool: () => void offered++ };
+		return { offered: () => offered, cwd, follower, notes, asked, run: (args: string) => commands.run(args, { ui, window }) };
 	}
 
-	test("asks first, naming the check and the folder, then waits for the next prompt", async () => {
-		const { cwd, follower, notes, asked, run } = await followSetup();
+	test("asks first, naming the folder and the cost, then waits for the next prompt", async () => {
+		const { cwd, follower, notes, asked, run, offered } = await followSetup();
 		await run("follow");
-		expect(asked).toEqual([`🧭 Follow npm test in ${cwd}?\nIf the agent stops without a current result, I'll remind it once. That can cost one extra agent turn.`]);
+		expect(offered()).toBe(1);
+		expect(asked).toEqual([`🧭 Follow a task in ${cwd}?\nSay what you want done and wander off. The agent picks the checks that prove it, and if it stops before they pass I'll send it back, for as long as that helps. Each time costs an extra agent turn, 20 at most. It gets no new permissions.`]);
 		expect(follower.folder).toBe(cwd);
 		expect(follower.active).toBe(false);
 		await run("follow");
-		expect(notes.at(-1)).toContain("Ready to follow npm test");
+		expect(notes.at(-1)).toContain("Ready to follow a task");
 		expect(asked).toHaveLength(1);
 		await run("follow off");
 		expect(notes.at(-1)).toStartWith("👋");
@@ -474,13 +475,13 @@ describe("/pager follow", () => {
 		await run("follow");
 		expect(follower.active).toBe(true);
 		await run("follow");
-		expect(notes.at(-1)).toStartWith("🧭 Following npm test");
+		expect(notes.at(-1)).toStartWith("🧭 Following the task");
 	});
 
 	test.each([
 		["a no", { answer: false }, "👍 Not following anything", 1],
 		["no Plus", { plus: false }, "is part of Plus", 0],
-		["no test script", { script: 'echo "Error: no test specified" && exit 1' }, "has no test script", 0],
+		["no Git", { git: false }, "Git", 0],
 		["a window devices don't list", { problem: "unlisted" as const }, "needs an agent window", 0],
 		["an agent without the hook", { problem: "old_agent" as const }, "Update it", 0],
 	])("%s starts nothing and says what to do", async (_name, options, says, dialogs) => {
@@ -496,7 +497,7 @@ describe("/pager follow", () => {
 		appendAudit(state.home, { at: new Date().toISOString(), kind: "reminder", deviceId: "", device: "", sessionId: "s", project: "proj", outcome: "reminded" });
 		const { ctx, notes } = fakeUi();
 		await new PagerCommands(state, new RequestBook({ hostId: "h", hostName: "Test Mac" }), fakeBridge(), FAST_TIMING).run("log", ctx);
-		expect(notes[0]!.text).toContain("This computer → proj · reminded the agent to run its tests again");
+		expect(notes[0]!.text).toContain("This computer → proj · sent the agent back to finish its task");
 		expect(notes[0]!.text).not.toContain("npm");
 	});
 });

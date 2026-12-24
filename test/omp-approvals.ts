@@ -5,6 +5,7 @@
  * RPC and ACP hosts show an approval.
  */
 import { type ApprovalMode, ApprovalBroker, type ApprovalOutcome, extensionAnswerable, requestApproval, requiresApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { Type } from "typebox";
 
 type Handler = (event: never, ctx: never) => unknown;
 
@@ -117,6 +118,7 @@ export function ompWindow(options: WindowOptions = {}) {
 
 	const pi = {
 		pi: { settings: {} },
+		typebox: { Type },
 		registerTool() {},
 		registerCommand() {},
 		on: (event: string, handler: Handler) => void handlers.set(event, [...(handlers.get(event) ?? []), handler]),

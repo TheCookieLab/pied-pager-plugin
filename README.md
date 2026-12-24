@@ -91,8 +91,8 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
-| `/pager follow` | Plus: sees `npm test` through the agent's last edit, for one task ([more](#follow-through)). `off` ends it. |
-| `/pager log` | The last prompts that came from your devices, any that were refused, the approvals answered from a device, and Follow through's reminders. |
+| `/pager follow` | Plus: sees one task through until its checks pass ([more](#follow-through)). `off` ends it. |
+| `/pager log` | The last prompts that came from your devices, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
@@ -133,20 +133,24 @@ Your devices also list every OMP and Pi window's session, with what it's doing (
 
 ### Follow through
 
-Agents often edit once more after a green test run, then stop. `/pager follow` watches `npm test` for one task, so the last result is about the files as the agent leaves them. Part of Pied Pager Plus; the app tells this computer how long yours lasts.
+Say what you want done, and leave. `/pager follow` sees one task through: the agent works out what done means, picks the checks that prove it, and if it stops before they pass it's sent back to exactly what's missing. Part of Pied Pager Plus; the app tells this computer how long yours lasts.
 
-Run it before your prompt (or while the agent works) and confirm. Then:
+Run it before your prompt (or while the agent works) and confirm. Then ask for the outcome, such as "Fix CSV imports so quoted commas work without breaking older files."
 
-- A pass that is still current when the agent stops stays quiet.
-- A missing or outdated result gets the same agent reminded, once per task. That can cost one extra turn. Nothing is reminded after a failure, a new prompt, a refused permission or Stop, or while a goal or loop has the agent.
-- How it ended shows in Session on your iPhone. A failure or an unconfirmed result also sends the ordinary finish banner.
+- The agent lists each outcome with the command that proves it, from your request, the project's instructions, its tests, build and CI. A project without tests gets a small one, or a script that exercises the feature.
+- Only the real result of that command counts, run as listed and on its own, with no edit since. The agent can't report a pass itself, trade a check that has run for an easier one or drop an outcome you didn't take out.
+- It goes back to work while there's something new to try. The same failure on the same files, or on four versions of them, ends it, and so do 20 extra turns (Oh My Pi stops at 8 in a row). Each costs a turn of your agent.
+- It's never sent back after Stop, a new prompt or a refused permission, or while a goal or loop has the agent. A question it asks you comes to your devices as usual, and your answer carries the task on.
+- It gets no new permissions. It commits, pushes or opens a pull request only if you asked for that. If you did, CI counts once the work is pushed to its own branch, and CI that's still running keeps the task open.
 
-What counts is a plain `npm test` (or `npm t`, `npm run test`) in the folder you confirmed, run by the agent itself. A pipe such as `npm test | tail` hides a failure, so it doesn't count. The folder needs a `test` script and a Git repository without submodules, because Git is how changes are noticed:
+How it ended shows in Session on your iPhone. A pass stays quiet; anything else also sends the ordinary finish banner.
 
-- Files your tests write look like a change during the run unless Git ignores them. Put coverage and the like in `.gitignore`.
+The folder needs a Git repository without submodules, because Git is how changes are noticed:
+
+- Files your checks write look like a change during the run unless Git ignores them. Put coverage and the like in `.gitignore`.
 - Ignored files aren't compared, so a changed `.env` or `node_modules` can leave a pass looking current.
 
-Commands, folders and file contents stay on this computer. Your devices get the outcome, its reason and the steps ("changed", "checked").
+Commands, output, folders and file contents stay on this computer. Your devices get the agent's sentence for each outcome, how it stands, and what a blocked one needs from you.
 
 ### Prompts from your iPhone
 
@@ -224,7 +228,7 @@ The wire protocol is in [docs/protocol.md](docs/protocol.md): enough to write yo
 
 ### Follow through on a real model
 
-`bun dev/follow-trial.ts omp 10 omp` (or `pi`) gives a real agent ten small tasks in throwaway projects, follows each one and prints how it ended. It uses your own model and sign-in, so it costs real calls.
+`bun dev/follow-trial.ts omp 10 omp` (or `pi`) gives a real agent ten small requests in throwaway projects whose instructions ask for a regression test and a build, follows each one and prints what it listed, ran and how it ended. It uses your own model and sign-in, so it costs real calls.
 
 ### End-to-end tests
 
