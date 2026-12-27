@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { FollowReason, FollowState, WireOutcome } from "./protocol";
+import type { FollowReason, FollowState, FormSchema, WireOutcome } from "./protocol";
 
 /** The tool the agent keeps its list with. */
 export const FOLLOW_TOOL = "follow_through";
@@ -66,7 +66,7 @@ const keyOf = (check: Check): string => `${check.folder}\0${check.command}`;
 const PROVES_NOTHING = /^(?:echo|printf|true|:|ls|pwd|cd|cat|head|tail|sleep|exit|date|which|export|set|git[ \t]+(?:status|log|add|show|branch))(?:[ \t]|$)/;
 
 /** `gh pr checks` or `gh pr view`, wherever it stands in a command, with what follows it. */
-const PULL_REQUEST = /\bgh[ \t]+pr[ \t]+(?:checks|view)\b([^\n)|;&]*)/g;
+const PULL_REQUEST = /\bgh[ \t]+pr[ \t]+(?:checks|view)\b((?:'[^']*'|"[^"]*"|[^\n)|;&'"])*)/g;
 /** Their flags that take a value of their own. */
 const TAKES_VALUE = /^(?:-i|--interval|-q|--jq|-t|--template|--json)$/;
 
@@ -84,6 +84,57 @@ function otherWork(command: string): string | undefined {
 	}
 	return undefined;
 }
+
+/** GitHub's CLI anywhere in a command, so what it says is about the remote. */
+const ASKS_GITHUB = /(?:^|[\s"'`(])gh[ \t]+(?:pr|run|api|issue|release|workflow)\b/;
+/** What may stand in front of a command without changing whether it succeeds. */
+const IN_FRONT = /^(?:[({!][ \t]*|(?:env|command|time|exec|(?:ba|z)?sh[ \t]+-l?c|timeout[ \t]+\S+|[A-Za-z_]\w*=(?:'[^']*'|"[^"]*"|[^\s'"]*))[ \t]+["']?)+/;
+/** Commands of GitHub's CLI that succeed once they could look, whatever they found. */
+const LOOKUP = /^gh[ \t]+(?:pr[ \t]+(?:view|list|status|diff)|issue[ \t]+(?:view|list|status)|run[ \t]+list|api)(?=[ \t]|$)/;
+/** With these `gh pr checks` prints or opens the checks, and no longer fails with them. */
+const ONLY_SHOWS = /[ \t](?:--json|--web|-w)(?=[ \t=]|$)/;
+/** A `--jq` program that fails by itself, which GitHub's CLI passes on. */
+const JQ_FAILS = /[ \t](?:-q|--jq)[ \t=].*\b(?:error[ \t]*\(|halt_error\b)/;
+
+/** `part` with everything it substitutes, as in `$(…)`, replaced by one mark. */
+function outside(part: string): string {
+	let out = "";
+	let depth = 0;
+	let ticked = false;
+	for (let i = 0; i < part.length; i++) {
+		const char = part[i]!;
+		if (depth === 0 && char === "`") {
+			if (!ticked) out += SUBSTITUTED;
+			ticked = !ticked;
+		} else if (ticked) continue;
+		else if (depth === 0 && /[$<]/.test(char) && part[i + 1] === "(") {
+			out += SUBSTITUTED;
+			depth = 1;
+			i++;
+		} else if (depth > 0) depth += char === "(" ? 1 : char === ")" ? -1 : 0;
+		else out += char;
+	}
+	return out;
+}
+const SUBSTITUTED = "\uFFFC";
+/** A test that only asks whether something was printed. */
+const ANY_ANSWER = new RegExp(`^(?:test|\\[\\[?)[ \\t]+(?:-n[ \\t]+)?"?${SUBSTITUTED}"?(?:[ \\t]+\\]\\]?)?$`);
+/** `name=$(…)`, which keeps an answer and judges nothing. */
+const KEEPS_ANSWER = new RegExp(`^[A-Za-z_]\\w*="?${SUBSTITUTED}"?$`);
+
+/** How one command of several uses GitHub's CLI: it only looks something up, it compares what it found, or neither. */
+function lookupUse(part: string): "bare" | "compared" | undefined {
+	const outer = outside(part);
+	const asks = ASKS_GITHUB.test(part);
+	if (asks && KEEPS_ANSWER.test(outer)) return undefined;
+	const command = outer.replace(IN_FRONT, "");
+	if ((LOOKUP.test(command) && !JQ_FAILS.test(part)) || (/^gh[ \t]+pr[ \t]+checks[ \t]/.test(command) && ONLY_SHOWS.test(command))) return "bare";
+	if (asks && ANY_ANSWER.test(command)) return "bare";
+	return (asks || /\$/.test(part)) && /^(?:test|\[\[?|grep|case)[ \t]/.test(command) ? "compared" : undefined;
+}
+
+/** A pull request's state and commit in one comparison, for the agent to copy. */
+export const MERGED_CHECK = `test "$(gh pr view --json state,headRefOid -q '.state + " " + .headRefOid')" = "MERGED $(git rev-parse HEAD)"`;
 
 /**
  * Why a command's exit status wouldn't prove anything, or undefined when it can. A pipe, `;`, `||` or `&` lets
@@ -119,7 +170,12 @@ export function commandProblem(command: string): string | undefined {
 	}
 	if (quote) return "a quote in it is never closed";
 	parts.push(part);
-	if (parts.every(piece => PROVES_NOTHING.test(piece.trim()))) return "it succeeds whether or not the work is right";
+	const pieces = parts.map(piece => piece.trim());
+	if (pieces.every(piece => PROVES_NOTHING.test(piece) || KEEPS_ANSWER.test(outside(piece)))) return "it succeeds whether or not the work is right";
+	const uses = pieces.map(lookupUse);
+	if (uses.includes("bare") && !uses.includes("compared")) {
+		return `looking something up on GitHub succeeds whatever it finds; use a command that exits 0 only in the state you need, such as \`${MERGED_CHECK}\` for a merge, or \`gh pr checks\` (without --json or --web) for CI`;
+	}
 	return otherWork(text);
 }
 
@@ -201,6 +257,8 @@ export function standing(run: CheckRun | undefined, look: Look, remote = false):
 
 // --- The list
 
+const UNSETTLED = `The user has answered a question since you last updated the list. Call \`${FOLLOW_TOOL}\` with what the answer adds, or with \`unchanged: true\` if the list already says it all. An answer takes nothing off by itself: that needs an \`offer\` the user picks.`;
+
 export interface PlannedOutcome {
 	id: string;
 	outcome: string;
@@ -208,26 +266,63 @@ export interface PlannedOutcome {
 	remote?: boolean;
 }
 
+/** A change that makes the task smaller or different, for the user to accept. */
+export interface OfferedChange {
+	id: string;
+	/** What to require instead. Without it the outcome comes off. */
+	outcome?: string;
+	check?: string;
+	remote?: boolean;
+}
+
 /** One call of {@link FOLLOW_TOOL}. */
 export interface PlanInput {
 	outcomes?: PlannedOutcome[];
 	blocked?: Array<{ id: string; reason: string; needs: string }>;
-	withdraw?: string[];
+	offer?: OfferedChange[];
+	/** The user's answers so far change nothing on the list. */
+	unchanged?: boolean;
+}
+
+/** Words as compared between an offer and an option: spacing is the dialog's business. */
+const words = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The options of a question that can stand for a change to the list: one pick out of several, which the user
+ * makes themselves. A preselected one could be sent along unread.
+ */
+export function pickable(schema: FormSchema): string[] {
+	return schema.fields.flatMap(field => (field.kind === "choice" && !field.multi ? field.options.filter(option => !option.disabled && !option.checked).map(option => words(option.label)) : []));
 }
 
 interface Outcome {
 	id: string;
 	title: string;
 	remote: boolean;
-	/** Every one has to pass. More than one when a check that had already run was swapped for another. */
+	/** Every one has to pass. More than one when a check that had already run was swapped for another, none while nothing offered could prove it. */
 	checks: Check[];
+	/** Goes up when what it asks for changes, so an offer made before that is void. */
+	revision: number;
+	/** The user changed what it asks for: only runs that started after this many, of any check, count. */
+	provenAfter?: number;
 	/** What the agent can't get past, and the least that would. */
 	blocked?: { reason: string; needs: string };
+}
+
+/** A change the user can accept by picking the option with exactly its label. */
+interface Offer {
+	label: string;
+	outcome: Outcome;
+	revision: number;
+	/** What to require instead; without it the outcome comes off. */
+	instead?: { title: string; check: Check; remote: boolean };
 }
 
 interface CheckRecord {
 	runs: number;
 	latest?: CheckRun;
+	/** The latest run's place among the runs of every check. */
+	place: number;
 	/** It passed or failed at least once for real. */
 	judged: boolean;
 	/** The versions of the files each failure was seen on. */
@@ -263,15 +358,30 @@ const WHY: Partial<Record<FollowReason, string>> = {
 	pending: "is still running remotely. Wait for it (`gh pr checks --watch`, say), then run the check again.",
 };
 
+/** The check an argument names, or why it can't be one. */
+function readCheck(item: Record<string, unknown>, cwd: string): { check?: Check; remote: boolean; problem?: string } {
+	const command = typeof item.check === "string" ? item.check : "";
+	const problem = commandProblem(command);
+	const check = problem ? undefined : checkOf(command, cwd);
+	const remote = item.remote === true || ASKS_GITHUB.test(command);
+	return check ? { check, remote } : { remote, problem: problem ?? "the folder it changes to doesn't exist" };
+}
+
 /** One task's outcomes, their checks and what came of them. */
 export class Ledger {
 	private outcomes: Outcome[] = [];
 	private readonly records = new Map<string, CheckRecord>();
+	/** Runs of every check so far, in the order they started. */
+	private runs = 0;
 	private readonly told = new Set<string>();
-	/** The user answered a question and the agent hasn't gone back to its list. */
-	private answeredSince = false;
-	/** How many answers came, so each one asks for its own look at the list. */
+	/** Answers the user gave, those the agent has read, and those it has settled with its list. */
 	private answers = 0;
+	private read = 0;
+	private reconciled = 0;
+	/** By outcome id: a newer offer replaces the last one. */
+	private readonly offers = new Map<string, Offer>();
+	/** The offers each open question carries. */
+	private readonly asks = new Map<string, Offer[]>();
 	private continued = 0;
 	private waits = 0;
 
@@ -290,34 +400,74 @@ export class Ledger {
 		return this.continued;
 	}
 
-	/** The user answered one of the agent's questions, which may change what done means. */
-	answered(): void {
+	/** An answer the list doesn't reflect yet, so what done means is open. */
+	private get unsettled(): boolean {
+		return this.planned && this.reconciled < this.answers;
+	}
+
+	/** The agent asks the user something, with these options to pick from. */
+	asked(call: string, options: readonly string[]): void {
+		this.asks.set(call, [...this.offers.values()].filter(offer => options.includes(offer.label)));
+	}
+
+	/** A question closed without an answer. */
+	unanswered(call: string): void {
+		this.asks.delete(call);
+	}
+
+	/**
+	 * The user answered a question of the agent's, which may change what done means. It changes the list itself
+	 * only where they picked an option the question offered for that, while the offer still stands.
+	 */
+	answered(call?: string, picked: readonly string[] = []): void {
+		const asked = call === undefined ? [] : (this.asks.get(call) ?? []);
+		if (call !== undefined) this.asks.delete(call);
+		for (const offer of asked) {
+			const { outcome, instead } = offer;
+			if (this.offers.get(outcome.id) !== offer) continue;
+			// Asked and answered: turning it down is final too, until it's offered again.
+			this.offers.delete(outcome.id);
+			if (!picked.some(label => words(label) === offer.label) || outcome.revision !== offer.revision || !this.outcomes.includes(outcome)) continue;
+			if (!instead) {
+				this.outcomes = this.outcomes.filter(other => other !== outcome);
+				continue;
+			}
+			outcome.title = instead.title;
+			outcome.checks = [instead.check];
+			outcome.remote = instead.remote;
+			outcome.provenAfter = this.runs;
+			outcome.revision++;
+			delete outcome.blocked;
+		}
 		this.answers++;
-		this.answeredSince = this.planned;
+		// Before there is a list, whatever it ends up saying comes after the answer.
+		if (!this.planned) this.reconciled = this.answers;
+	}
+
+	/** The agent starts a new message, so it has read every answer so far. */
+	heard(): void {
+		this.read = this.answers;
 	}
 
 	/** Take the agent's changes to the list. Returns what it should know, then where everything stands. */
 	plan(input: PlanInput, cwd: string, look: Look): string {
+		const refused: string[] = [];
 		const notes: string[] = [];
-		// Only the user can make the job smaller.
-		const mayNarrow = this.answeredSince;
-		for (const id of Array.isArray(input.withdraw) ? input.withdraw : []) {
-			const outcome = this.find(id);
-			if (!outcome) notes.push(`"${clean(id, 60)}" isn't on the list.`);
-			else if (mayNarrow) this.outcomes = this.outcomes.filter(other => other !== outcome);
-			else notes.push(`"${outcome.id}" stays: an outcome comes off only after the user answered a question about it. If it can't be done, mark it blocked.`);
-		}
-		for (const item of list(input.outcomes)) this.put(item, cwd, mayNarrow, notes);
-		for (const item of list(input.blocked)) {
+		const outcomes = list(input.outcomes);
+		const blocked = list(input.blocked);
+		for (const item of outcomes) this.put(item, cwd, notes, refused);
+		for (const item of blocked) {
 			const outcome = this.find(item.id);
 			const reason = clean(item.reason, MAX_NEEDS);
 			const needs = clean(item.needs, MAX_NEEDS);
-			if (!outcome) notes.push(`"${clean(item.id, 60)}" isn't on the list.`);
-			else if (!reason || !needs) notes.push(`"${outcome.id}" isn't marked blocked: say why, and the least the user would have to do.`);
+			if (!outcome) refused.push(`"${clean(item.id, 60)}" isn't on the list.`);
+			else if (!reason || !needs) refused.push(`"${outcome.id}" isn't marked blocked: say why, and the least the user would have to do.`);
 			else outcome.blocked = { reason, needs };
 		}
-		this.answeredSince = false;
-		return [...notes, this.status(look)].join("\n");
+		for (const item of list(input.offer)) this.offer(item, cwd, notes, refused);
+		// Only a word on the list itself settles an answer: not a look at it, an offer or a change that was refused.
+		if (refused.length === 0 && (outcomes.length > 0 || blocked.length > 0 || input.unchanged === true)) this.reconciled = Math.max(this.reconciled, this.read);
+		return [...refused, ...notes, this.status(look)].join("\n");
 	}
 
 	/** The check a command is, if it's on the list. */
@@ -332,6 +482,7 @@ export class Ledger {
 		const record = this.record(key);
 		record.runs++;
 		record.latest = run;
+		record.place = ++this.runs;
 		return run;
 	}
 
@@ -364,7 +515,8 @@ export class Ledger {
 	verdict(look: Look): { state: Exclude<FollowState, "following">; reason?: FollowReason } {
 		if (!this.planned) return { state: "unconfirmed", reason: look.files ? "no_plan" : "compare_failed" };
 		const all = this.outcomes.map(outcome => this.stands(outcome, look));
-		if (all.every(({ state }) => state === "passed")) return { state: "passed" };
+		// Every check passes, but the answer may ask for something none of them shows.
+		if (all.every(({ state }) => state === "passed")) return { state: this.unsettled ? "unconfirmed" : "passed" };
 		if (all.some(({ state }) => state === "failed")) return { state: "failed" };
 		const open = all.find(({ state }) => state === "open");
 		return { state: "unconfirmed", reason: open?.reason ?? "blocked" };
@@ -395,41 +547,64 @@ export class Ledger {
 
 	private record(key: string): CheckRecord {
 		let record = this.records.get(key);
-		if (!record) this.records.set(key, (record = { runs: 0, judged: false, seen: new Map() }));
+		if (!record) this.records.set(key, (record = { runs: 0, place: 0, judged: false, seen: new Map() }));
 		return record;
 	}
 
-	private put(item: Record<string, unknown>, cwd: string, mayNarrow: boolean, notes: string[]): void {
+	private put(item: Record<string, unknown>, cwd: string, notes: string[], refused: string[]): void {
 		const id = clean(item.id, 60);
 		const title = clean(item.outcome, MAX_TITLE);
-		const command = typeof item.check === "string" ? item.check : "";
-		if (!id || !title) return void notes.push("An outcome needs an id and a sentence saying what is true once it's done.");
+		if (!id || !title) return void refused.push("An outcome needs an id and a sentence saying what is true once it's done.");
 		const existing = this.find(id);
-		const problem = commandProblem(command);
-		const check = problem ? undefined : checkOf(command, cwd);
-		if (!check) return void notes.push(`"${id}" ${existing ? "keeps its check" : "isn't listed yet"}. Its command can't prove it: ${problem ?? "the folder it changes to doesn't exist"}.`);
-		const remote = item.remote === true || /^gh[ \t]/.test(check.command);
-		if (!existing) {
-			if (this.outcomes.length >= MAX_OUTCOMES) return void notes.push(`"${id}" isn't listed: ${MAX_OUTCOMES} outcomes is the most. Combine some.`);
-			this.outcomes.push({ id, title, remote, checks: [check] });
-			return;
+		const { check, remote, problem } = readCheck(item, cwd);
+		if (!existing && this.outcomes.length >= MAX_OUTCOMES) return void refused.push(`"${id}" isn't listed: ${MAX_OUTCOMES} outcomes is the most. Combine some.`);
+		if (!check) {
+			// What was asked for stays asked for, whatever becomes of its check.
+			if (!existing) this.outcomes.push({ id, title, remote: false, checks: [], revision: 0 });
+			return void refused.push(`"${id}" ${!existing || existing.checks.length === 0 ? "is listed without a check, so it stays open" : "keeps its check"}. This command can't prove it: ${problem}.`);
 		}
-		if (title !== existing.title) {
-			if (mayNarrow) existing.title = title;
-			else notes.push(`"${id}" keeps its wording, "${existing.title}". List anything new as an outcome of its own.`);
-		}
+		if (!existing) return void this.outcomes.push({ id, title, remote, checks: [check], revision: 0 });
+		if (title !== existing.title) refused.push(`"${id}" keeps its wording, "${existing.title}". List anything new as an outcome of its own; to change this one, \`offer\` it to the user.`);
 		delete existing.blocked;
 		existing.remote ||= remote;
 		if (existing.checks.some(other => keyOf(other) === keyOf(check))) return;
 		// A check that gave a result can't be traded for an easier one, or for one that never goes out of date.
-		const kept = mayNarrow ? [] : existing.checks.filter(other => this.records.get(keyOf(other))?.judged);
+		const kept = existing.checks.filter(other => this.records.get(keyOf(other))?.judged);
 		if (kept.length > 0) notes.push(`"${id}" now needs both: \`${kept.map(other => other.command).join("`, `")}\` has already run, so it still has to pass as well.`);
 		existing.checks = [...kept, check];
+		existing.revision++;
+	}
+
+	/** Prepare a change only the user can make. Nothing changes until they pick it. */
+	private offer(item: Record<string, unknown>, cwd: string, notes: string[], refused: string[]): void {
+		const id = clean(item.id, 60);
+		const outcome = this.find(id);
+		if (!outcome) return void refused.push(`"${id}" isn't on the list.`);
+		const twin = this.outcomes.some(other => other !== outcome && other.title === outcome.title);
+		if (twin) return void refused.push(`"${id}" can't be offered: another outcome has the same words, so the user couldn't tell which one they decide on.`);
+		const title = clean(item.outcome, MAX_TITLE);
+		let instead: Offer["instead"];
+		if (title || item.check !== undefined) {
+			const { check, remote, problem } = readCheck(item, cwd);
+			if (!title || title === outcome.title) return void refused.push(`"${id}" isn't offered: say in new words what would be true instead, so the user sees what changes.`);
+			if (!check) return void refused.push(`"${id}" isn't offered. This command can't prove the change: ${problem}.`);
+			instead = { title, check, remote };
+		}
+		const label = instead ? `Change: ${outcome.title} → ${instead.title}` : `Take out: ${outcome.title}`;
+		this.offers.set(outcome.id, { label, outcome, revision: outcome.revision, ...(instead ? { instead } : {}) });
+		notes.push(`"${id}" changes only if the user picks it. Ask them a single-choice question with an option labelled exactly "${label}", nothing else in that label and not preselected or recommended, beside one that keeps it as it is.`);
 	}
 
 	/** Its first check that isn't settled, or `passed`. */
 	private stands(outcome: Outcome, look: Look): { state: WireOutcome["state"]; reason?: FollowReason; check?: Check } {
-		const all = outcome.checks.map(check => ({ check, ...standing(this.records.get(keyOf(check))?.latest, look, outcome.remote) }));
+		const all = outcome.checks.map(check => {
+			const record = this.records.get(keyOf(check));
+			const stands = standing(record?.latest, look, outcome.remote);
+			// The user changed what it asks for, and a pass from before that was about something else. A failure still stands.
+			const early = stands.state === "passed" && outcome.provenAfter !== undefined && record!.place <= outcome.provenAfter;
+			return { check, ...(early ? ({ state: "open", reason: "not_run" } as const) : stands) };
+		});
+		if (all.length === 0) return outcome.blocked ? { state: "blocked" } : { state: "open", reason: "not_run" };
 		const worst = all.find(({ state }) => state === "failed") ?? all.find(({ state }) => state === "open");
 		if (!worst) return { state: "passed" };
 		return outcome.blocked ? { state: "blocked", check: worst.check } : worst;
@@ -440,11 +615,15 @@ export class Ledger {
 		if (!look.files) return [];
 		if (!this.planned) return [{ signature: "no_plan", text: "" }];
 		const gaps: Gap[] = [];
-		if (this.answeredSince) gaps.push({ signature: `answer ${this.answers}`, text: `The user has answered a question since you last updated the list. Call \`${FOLLOW_TOOL}\` to change what the answer changes, or with no arguments if it changes nothing.` });
+		if (this.unsettled) gaps.push({ signature: `answer ${this.answers}`, text: UNSETTLED });
 		const settled = this.outcomes.filter(outcome => this.stands(outcome, look).state === "passed").length;
 		for (const outcome of this.outcomes) {
 			const { state, reason, check } = this.stands(outcome, look);
-			if ((state !== "failed" && state !== "open") || !check) continue;
+			if (state !== "failed" && state !== "open") continue;
+			if (!check) {
+				gaps.push({ signature: `no_check ${outcome.id}`, text: `${outcome.title.replace(/[.:]+$/, "")}: it has no check yet, because the command you gave can't prove it. List it again under "${outcome.id}" with one that exits 0 only when it's true, or mark it blocked.` });
+				continue;
+			}
 			const record = this.record(keyOf(check));
 			const run = record.latest;
 			const about = `${outcome.title.replace(/[.:]+$/, "")}: \`${check.command}\``;
@@ -474,12 +653,12 @@ export class Ledger {
 		if (!this.planned) return "Nothing is listed yet.";
 		const lines = this.outcomes.map(outcome => {
 			const { state, reason, check } = this.stands(outcome, look);
-			const command = `\`${(check ?? outcome.checks[0]!).command}\``;
+			const command = check || outcome.checks[0] ? `\`${(check ?? outcome.checks[0]!).command}\`` : "no check that can prove it yet";
 			if (state === "blocked") return `- ${outcome.id}: blocked. ${outcome.blocked!.reason}`;
 			if (state === "open") return `- ${outcome.id}: open (${reason!.replaceAll("_", " ")}), ${command}`;
 			return `- ${outcome.id}: ${state}, ${command}`;
 		});
-		return ["Where it stands:", ...lines, "Run each open check exactly as listed, as its own command, after your last edit. Earlier runs of a check you've only just listed don't count."].join("\n");
+		return [...(this.unsettled ? [UNSETTLED] : []), "Where it stands:", ...lines, "Run each open check exactly as listed, as its own command, after your last edit. Earlier runs of a check you've only just listed don't count."].join("\n");
 	}
 }
 
@@ -488,7 +667,7 @@ export class Ledger {
 export const TOOL_DESCRIPTION = [
 	"Keep the list of what has to be true before this followed task is done, each with the command that proves it.",
 	"Pied Pager reads the results of those commands itself, so never report a result here.",
-	"Call it once you understand the task, whenever the list changes, and with no arguments to see where everything stands.",
+	"Call it once you understand the task, whenever the list changes, after every answer from the user, and with no arguments to see where everything stands.",
 ].join(" ");
 
 /** The words for each argument, shared by both agents' schemas. */
@@ -497,11 +676,14 @@ export const TOOL_ARGUMENTS = {
 	id: "Short and stable, such as \"old-files\"",
 	outcome: "What is true once it's done, in plain words for the user, such as \"Older files still import\". It shows on their phone: no commands, paths or secrets.",
 	check: "The exact command that exits 0 only when this is true. One plain command: no pipe, `;`, `||` or `&`. It counts only when you run it as written, on its own.",
-	remote: "The check is about something remote, such as a pull request's CI, so it counts only for work that is pushed. For CI use `gh pr checks`, without a number, on the pull request's own branch.",
+	remote: `The check is about something remote, such as a pull request's CI, so it counts only for work that is pushed. For CI use \`gh pr checks\`, without a number, on the pull request's own branch. A lookup such as \`gh pr view --json state\` succeeds whatever it finds, so compare what it says: \`${MERGED_CHECK}\` for a merge.`,
 	blocked: "Outcomes you can't get past with what you're allowed to do",
 	reason: "What stops you, and what you tried",
 	needs: "The least the user would have to do, in one plain sentence. It shows on their phone.",
-	withdraw: "Ids to drop. Only after the user answered a question that takes them out of the task.",
+	offer: "Outcomes the user may want taken out or changed. Nothing changes yet: you get the exact option to put in your question to them, and only their picking it changes the list. Leave `outcome` and `check` out to offer taking it out.",
+	instead: "What would be true instead, in plain words for the user",
+	insteadCheck: "The command that proves the changed outcome; it has to run after the user's answer",
+	unchanged: "True when you've read the user's answer and it changes nothing on the list",
 } as const;
 
 export const OPENING = [
@@ -509,7 +691,7 @@ export const OPENING = [
 	`1. Work out what done means from the request, the project's own instructions, the code you change, its tests, build scripts and CI configuration. List each required outcome with \`${FOLLOW_TOOL}\`: the behaviour that was asked for, what must keep working, and every check the project requires. If the project has no tests, exercise the behaviour with a small regression test or script that exits non-zero when it's wrong.`,
 	"2. Run each check exactly as you listed it, as its own command. Any change to the files puts earlier results out of date, so finish editing and then run them.",
 	"3. When a check fails, find the cause, fix it and run it again. Try something different each time. Never weaken a check, shrink the task or leave a failure out.",
-	"4. Ask the user only for a decision that is really theirs. If something is out of reach, mark that outcome blocked and finish the rest.",
+	"4. Ask the user only for a decision that is really theirs, and bring the list up to date after each answer. If something is out of reach, mark that outcome blocked and finish the rest.",
 	"5. This gives you no new permissions. Commit, push, open a pull request, merge, publish or deploy only if the request says so. If it does, list the pull request's review and CI as outcomes too.",
 	"When you finish, say briefly what passed, what wasn't covered and anything still open. If the user told you not to run something, don't.",
 ].join("\n");

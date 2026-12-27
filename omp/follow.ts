@@ -4,10 +4,11 @@
  */
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { PagerWindow } from "../core/commands";
-import { type CheckResult, FOLLOW_TOOL, type PlanInput, TOOL_ARGUMENTS, TOOL_DESCRIPTION } from "../core/delivery";
+import { type CheckResult, FOLLOW_TOOL, pickable, type PlanInput, TOOL_ARGUMENTS, TOOL_DESCRIPTION } from "../core/delivery";
 import type { Follower } from "../core/follow";
 import type { RuntimeHandle } from "../core/runtime";
 import { isPrompt, messageText } from "../core/transcript";
+import { type AskResultDetails, type ParsedAsk, parseAsk, readAskHtml } from "./form";
 import { listsSession } from "./sessions";
 
 const MESSAGE_TYPE = "pied-pager-follow";
@@ -32,6 +33,31 @@ export function readBash(result: { isError?: boolean; details?: unknown; content
 	if (typeof details.exitCode === "number" && details.exitCode !== 0) return { reading: "failed", code: details.exitCode, output: messageText(result.content) };
 	if (result.isError || !result.details || details.outputIncomplete || (job.state !== undefined && job.state !== "completed")) return { reading: "interrupted" };
 	return { reading: "passed" };
+}
+
+function readAsk(input: unknown): ParsedAsk | undefined {
+	try {
+		const html = readAskHtml(input);
+		return html === undefined ? undefined : parseAsk(html);
+	} catch {
+		return undefined;
+	}
+}
+
+/** The options an `ask` call lets the user pick a change to the list with. */
+export function askOptions(input: unknown): string[] {
+	const asked = readAsk(input);
+	return asked ? pickable(asked.schema) : [];
+}
+
+/** The options the user picked, or undefined when it wasn't they who answered. */
+export function readAnswer(result: { isError?: boolean; input?: unknown; details?: unknown }): string[] | undefined {
+	const { answers, notes, timedOut } = fields(result.details) as Partial<AskResultDetails> & { notes?: unknown };
+	if (result.isError || !Array.isArray(answers) || answers.length === 0 || timedOut) return undefined;
+	const offered = readAsk(result.input)?.schema.fields ?? [];
+	// Oh My Pi gives a picked option as its label. A note on a question can put a condition on the pick.
+	const noted = new Set((Array.isArray(notes) ? notes : []).map(note => fields(note).name));
+	return answers.filter(({ name }) => !noted.has(name) && offered.some(field => field.kind === "choice" && !field.multi && field.name === name)).map(({ answer }) => answer);
 }
 
 /** The goal or loop that has the agent, if any. A mode this version doesn't know counts as one. */
@@ -85,7 +111,18 @@ export function registerFollowTool(pi: ExtensionAPI, runtime: RuntimeHandle): vo
 			blocked: Type.Optional(
 				Type.Array(Type.Object({ id: Type.String(), reason: Type.String(says(TOOL_ARGUMENTS.reason)), needs: Type.String(says(TOOL_ARGUMENTS.needs)) }), says(TOOL_ARGUMENTS.blocked)),
 			),
-			withdraw: Type.Optional(Type.Array(Type.String(), says(TOOL_ARGUMENTS.withdraw))),
+			offer: Type.Optional(
+				Type.Array(
+					Type.Object({
+						id: Type.String(),
+						outcome: Type.Optional(Type.String(says(TOOL_ARGUMENTS.instead))),
+						check: Type.Optional(Type.String(says(TOOL_ARGUMENTS.insteadCheck))),
+						remote: Type.Optional(Type.Boolean()),
+					}),
+					says(TOOL_ARGUMENTS.offer),
+				),
+			),
+			unchanged: Type.Optional(Type.Boolean(says(TOOL_ARGUMENTS.unchanged))),
 		}),
 		// It only keeps a list, so no approval mode needs to ask about it.
 		approval: "read",
@@ -121,9 +158,11 @@ export function trackFollow(pi: ExtensionAPI, runtime: RuntimeHandle): void {
 		if (!follower) return;
 		if (isPrompt(event.message)) follower.prompted();
 		const message = fields(event.message);
+		if (message.role === "assistant") follower.messaging();
 		if (message.customType === "async-result") await jobs(follower, fields(message.details).jobs, "jobId");
 	});
 	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName === "ask") following(ctx)?.asked(event.toolCallId, askOptions(event.input));
 		if (event.toolName !== "bash") return;
 		const { command, name } = fields(event.input);
 		// A named command is a service, which never finishes.
@@ -134,7 +173,11 @@ export function trackFollow(pi: ExtensionAPI, runtime: RuntimeHandle): void {
 		if (!follower) return;
 		if (event.toolName === "bash") await follower.commandEnded(event.toolCallId, readBash(event));
 		else if (event.toolName === "wait") await jobs(follower, fields(event.details).jobs, "id");
-		else if (event.toolName === "ask" && !event.isError && !fields(event.details).timedOut) await follower.answered();
+		else if (event.toolName === "ask") {
+			const picked = readAnswer(event);
+			if (picked) await follower.answered(event.toolCallId, picked);
+			else follower.unanswered(event.toolCallId);
+		}
 	});
 	pi.on("tool_approval_resolved", (event, ctx) => {
 		if (!event.approved) following(ctx)?.denied();

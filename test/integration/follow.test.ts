@@ -7,7 +7,7 @@ import { type Subprocess, spawn } from "bun";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { WireFollow, WireSession } from "../../core/protocol";
+import type { PendingRequest, WireFollow, WireSession } from "../../core/protocol";
 import { HostState } from "../../core/state";
 import { freePort, hostFetch, TestDevice, tempHome, waitFor } from "../helpers";
 import type { FollowScriptStep } from "./follow-script";
@@ -35,7 +35,7 @@ class Window {
 		readonly baseUrl: string,
 	) {}
 
-	static async start(agent: Agent, script: FollowScriptStep[], options: { plus?: boolean; overlay?: string } = {}): Promise<Window> {
+	static async start(agent: Agent, script: FollowScriptStep[], options: { plus?: boolean; overlay?: string; answer?: string } = {}): Promise<Window> {
 		const temp = tempHome();
 		const home = path.join(temp, "pied-pager");
 		const work = path.join(temp, "work");
@@ -67,7 +67,7 @@ class Window {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
-			env: { ...process.env, HOME: temp, PI_CODING_AGENT_DIR: path.join(temp, "agent"), PI_OFFLINE: "1", PIED_PAGER_HOME: home, PIED_PAGER_RPC_SESSIONS: "1", PIED_PAGER_TEST_SCRIPT: JSON.stringify(script) },
+			env: { ...process.env, HOME: temp, PI_CODING_AGENT_DIR: path.join(temp, "agent"), PI_OFFLINE: "1", PIED_PAGER_HOME: home, PIED_PAGER_RPC_SESSIONS: "1", PIED_PAGER_TEST_SCRIPT: JSON.stringify(script), ...(options.answer ? { PIED_PAGER_TEST_ANSWER: options.answer } : {}) },
 		});
 		const window = new Window(child, work, state, phone, `https://127.0.0.1:${port}`);
 		running.push(window);
@@ -134,6 +134,15 @@ class Window {
 	async session(): Promise<WireSession | undefined> {
 		const { sessions } = (await this.phone.call(this.baseUrl, "GET", "/v1/sessions")).body as { sessions: WireSession[] };
 		return sessions[0];
+	}
+
+	/** The iPhone picks an option of the open question by its words. */
+	async pick(label: string): Promise<void> {
+		const request = await this.poll(async () => ((await this.phone.call(this.baseUrl, "GET", "/v1/requests")).body.requests as PendingRequest[]).find(open => open.state === "open"));
+		const field = request.form.fields[0]!;
+		const value = field.kind === "choice" ? field.options.find(option => option.label === label)?.value : undefined;
+		expect(value).toBeDefined();
+		expect(await this.phone.answer(this.baseUrl, request.requestId, request.revision, { [field.name]: value })).toMatchObject({ status: "accepted" });
 	}
 
 	/** The outcome, once the run settled with one. */
@@ -226,6 +235,42 @@ describe.each(["omp", "pi"] as const)("following a task in a real agent (%s)", a
 		expect(outcome).toMatchObject({ state: "failed", ending: "stalled" });
 		expect(outcome.reason).toBeUndefined();
 		expect(window.reminders()).toBe(1);
+	}, 60_000);
+
+	const BUILD = "node -e 'process.exit(1)'";
+	const TWO: FollowScriptStep = { list: { outcomes: [...LIST.list!.outcomes!, { id: "build", outcome: "The app still builds", check: BUILD }] } };
+	const TAKE_OUT = "Take out: The app still builds";
+
+	async function answering(script: FollowScriptStep[], label: string): Promise<{ window: Window; outcome: WireFollow }> {
+		const window = await Window.start(agent, script, agent === "omp" ? { answer: label } : {});
+		await window.follow();
+		window.prompt("Fix the CSV import");
+		if (agent === "pi") await window.pick(label);
+		return { window, outcome: await window.outcome() };
+	}
+
+	test("an answer that's never taken up leaves the task unconfirmed; saying it changes nothing settles it", async () => {
+		const ask: FollowScriptStep = { ask: { question: "Tabs or spaces?", options: ["Tabs", "Spaces"] } };
+		const ignored = await answering([LIST, CHECK, ask, DONE, DONE], "Tabs");
+		expect(ignored.outcome).toMatchObject({ state: "unconfirmed", ending: "stalled", outcomes: [{ state: "passed" }] });
+		expect(ignored.window.reminders()).toBe(1);
+		const settled = await answering([LIST, CHECK, ask, { list: { unchanged: true } }, DONE], "Tabs");
+		expect(settled.outcome).toMatchObject({ state: "passed" });
+		expect(settled.window.reminders()).toBe(0);
+	}, 90_000);
+
+	test("a failing outcome comes off only when the user picks that", async () => {
+		const script: FollowScriptStep[] = [TWO, CHECK, { bash: [BUILD] }, { list: { offer: [{ id: "build" }] } }, { ask: { question: "The build fails. Go on without it?", options: [TAKE_OUT, "Keep it"] } }, { list: { unchanged: true } }, DONE, DONE];
+		const kept = await answering(script, "Keep it");
+		expect(kept.outcome).toMatchObject({ state: "failed", outcomes: [{ state: "passed" }, { state: "failed" }] });
+		const taken = await answering(script, TAKE_OUT);
+		expect(taken.outcome).toMatchObject({ state: "passed", outcomes: [{ title: "Quoted commas import correctly", state: "passed" }] });
+		expect(taken.outcome.outcomes).toHaveLength(1);
+	}, 90_000);
+
+	test("a pull request lookup isn't taken as a check, even beside one that passes", async () => {
+		const { outcome } = await followed(agent, [{ list: { outcomes: [...LIST.list!.outcomes!, { id: "merge", outcome: "It is merged", check: "gh pr view --json state" }] } }, CHECK, DONE, DONE]);
+		expect(outcome).toMatchObject({ state: "unconfirmed", reason: "not_run", ending: "stalled", outcomes: [{ state: "passed" }, { title: "It is merged", state: "open" }] });
 	}, 60_000);
 
 	test("a piped run doesn't count", async () => {

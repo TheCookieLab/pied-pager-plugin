@@ -5,6 +5,7 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 ## 0.9.0 - 2026-12-24
 
 - `/pager follow` now sees a whole task through, not just `npm test`. Say what you want done; the agent lists what has to be true and the command that proves each part, in any language or build system. If it stops before they pass on the final files, it's sent back to what's missing: a check it skipped, a failure to fix, a result an edit put out of date. It stops when nothing new is left to try, or after 20 extra turns, and says what is still open and what it needs from you.
+- A followed task can't pass by accident. After you answer one of the agent's questions, it has to bring its list up to date first. An outcome comes off the list, or changes, only when you pick the option that says so; no other answer drops a failing one. And looking up a pull request isn't proof that it's merged: the check has to compare its state.
 
 ## 0.8.0 - 2026-12-22
 

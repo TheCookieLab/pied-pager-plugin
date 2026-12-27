@@ -5,11 +5,12 @@
 import { type ExtensionAPI, type ExtensionContext, VERSION } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { PagerWindow } from "../core/commands";
-import { type CheckResult, FOLLOW_TOOL, TOOL_ARGUMENTS, TOOL_DESCRIPTION } from "../core/delivery";
+import { type CheckResult, FOLLOW_TOOL, pickable, TOOL_ARGUMENTS, TOOL_DESCRIPTION } from "../core/delivery";
 import type { Follower } from "../core/follow";
 import type { RuntimeHandle } from "../core/runtime";
 import { isPrompt, messageText } from "../core/transcript";
 import { isNewer } from "../core/update";
+import { argumentsProblem, type AskArgs, buildQuestion, type PiAskDetails } from "./questions";
 import { listsSession } from "./sessions";
 
 const MESSAGE_TYPE = "pied-pager-follow";
@@ -24,6 +25,21 @@ export function readBash(result: { isError: boolean; content: unknown }): CheckR
 	const code = /^Command exited with code ([1-9]\d*)$/.exec(last)?.[1];
 	if (code) return { reading: "failed", code: Number(code), output };
 	return { reading: /^Command timed out after /.test(last) ? "timed_out" : "interrupted" };
+}
+
+/** The options an `ask` call lets the user pick a change to the list with. */
+export function askOptions(input: unknown): string[] {
+	const args = input as AskArgs;
+	return argumentsProblem(args) ? [] : pickable(buildQuestion(args).schema);
+}
+
+/** The options the user picked, or undefined when there was no answer. */
+export function readAnswer(result: { isError: boolean; input: unknown; details?: unknown }): string[] | undefined {
+	const { answers, cancelled } = (result.details ?? {}) as Partial<PiAskDetails>;
+	if (result.isError || cancelled || !answers) return undefined;
+	const args = result.input as AskArgs;
+	if (argumentsProblem(args)) return [];
+	return buildQuestion(args).fields.flatMap(({ id, multi, options }) => (multi ? [] : (options ?? []).filter(option => option.value === answers[id]).map(option => option.label)));
 }
 
 /** The window `/pager` was typed in. */
@@ -56,7 +72,18 @@ const PlanParams = Type.Object({
 			description: TOOL_ARGUMENTS.blocked,
 		}),
 	),
-	withdraw: Type.Optional(Type.Array(Type.String(), { description: TOOL_ARGUMENTS.withdraw })),
+	offer: Type.Optional(
+		Type.Array(
+			Type.Object({
+				id: Type.String(),
+				outcome: Type.Optional(Type.String({ description: TOOL_ARGUMENTS.instead })),
+				check: Type.Optional(Type.String({ description: TOOL_ARGUMENTS.insteadCheck })),
+				remote: Type.Optional(Type.Boolean()),
+			}),
+			{ description: TOOL_ARGUMENTS.offer },
+		),
+	),
+	unchanged: Type.Optional(Type.Boolean({ description: TOOL_ARGUMENTS.unchanged })),
 });
 
 /** The tool the agent lists a followed task's outcomes with. Off until `/pager follow` starts one. */
@@ -88,8 +115,10 @@ export function trackFollow(pi: ExtensionAPI, runtime: () => RuntimeHandle): voi
 	});
 	pi.on("message_start", (event, ctx) => {
 		if (isPrompt(event.message)) following(ctx)?.prompted();
+		else if (event.message.role === "assistant") following(ctx)?.messaging();
 	});
 	pi.on("tool_call", async (event, ctx) => {
+		if (event.toolName === "ask") following(ctx)?.asked(event.toolCallId, askOptions(event.input));
 		if (event.toolName !== "bash") return;
 		const { command } = event.input as { command?: unknown };
 		if (typeof command === "string") await following(ctx)?.commandStarted(event.toolCallId, command, ctx.cwd);
@@ -98,7 +127,11 @@ export function trackFollow(pi: ExtensionAPI, runtime: () => RuntimeHandle): voi
 		const follower = following(ctx);
 		if (!follower) return;
 		if (event.toolName === "bash") await follower.commandEnded(event.toolCallId, readBash(event));
-		else if (event.toolName === "ask" && !event.isError && !(event.details as { cancelled?: boolean } | undefined)?.cancelled) await follower.answered();
+		else if (event.toolName === "ask") {
+			const picked = readAnswer(event);
+			if (picked) await follower.answered(event.toolCallId, picked);
+			else follower.unanswered(event.toolCallId);
+		}
 	});
 	pi.on("agent_before_settle", async (event, ctx) => {
 		const text = await following(ctx)?.stopping({

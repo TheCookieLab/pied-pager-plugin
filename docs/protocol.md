@@ -179,7 +179,7 @@ With the `follow` capability a session may carry `follow`, the task `/pager foll
 `{followId, state, reason?, steps, afterAnswer, at, outcomes?, continued?, ending?}`
 
 - `state`: `following` until the run settles, then `passed` (every outcome's check passed), `failed` (one failed) or `unconfirmed`. It is about the files as they were when the agent stopped.
-- `reason`, only with `unconfirmed`: `not_run`, `outdated` (files changed after the last result), `changed_during`, `timed_out`, `interrupted`, `compare_failed`, `no_plan` (the agent never listed what the task has to show), `unpushed` (a check about the remote, with work not there yet), `pending` (still running elsewhere, as CI does), `blocked` (all that is left needs the user), `stopped` or `window_closed`.
+- `reason`, only with `unconfirmed`, and left out when every check passed but the agent never took up the user's last answer: `not_run`, `outdated` (files changed after the last result), `changed_during`, `timed_out`, `interrupted`, `compare_failed`, `no_plan` (the agent never listed what the task has to show), `unpushed` (a check about the remote, with work not there yet), `pending` (still running elsewhere, as CI does), `blocked` (all that is left needs the user), `stopped` or `window_closed`.
 - `steps`: the latest position of `answered`, `changed`, `checked`, `reminded` and `rechecked`, in order.
 - `afterAnswer`: the last check started after the last accepted answer.
 - `at`: when `state` was set.

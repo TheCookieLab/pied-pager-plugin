@@ -299,7 +299,9 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 
 	await begin("Use semicolons as the separator.");
 	await npmTest("passed");
-	await follower.answered();
+	await follower.answered("separator");
+	follower.messaging();
+	await follower.plan({ unchanged: true }, work);
 	edit("// a bug\n");
 	await npmTest("failed");
 	const sentBack = await stopping();

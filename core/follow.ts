@@ -271,6 +271,8 @@ interface Task {
 	runs: Map<string, { key: string; run: CheckRun }>;
 	/** Background jobs, by id, and the check each one is. */
 	jobs: Map<string, { key: string; run: CheckRun }>;
+	/** Questions answered so far, by call. */
+	answers: Set<string>;
 	/** Checks that came to a result before. */
 	resulted: Set<string>;
 	/** The agent was sent back, and hasn't come to a stop since. */
@@ -402,14 +404,31 @@ export class Follower {
 		if (task && started && !started.run.reading) await this.finish(task, started, result);
 	}
 
-	/** The user answered one of the agent's questions. Not a new prompt: the agent asked. */
-	async answered(): Promise<void> {
+	/** The agent starts a new message: what the user answered before it has reached the agent. */
+	messaging(): void {
+		this.task?.ledger.heard();
+	}
+
+	/** The agent asks the user something, with these options to pick from. */
+	asked(id: string, options: readonly string[]): void {
+		this.task?.ledger.asked(id, options);
+	}
+
+	/** The question closed without an answer of the user's: cancelled, failed or timed out. */
+	unanswered(id: string): void {
+		this.task?.ledger.unanswered(id);
+	}
+
+	/** The user answered one of the agent's questions, picking these options. Not a new prompt: the agent asked. */
+	async answered(id: string, picked: readonly string[] = []): Promise<void> {
 		const task = this.task;
-		if (!task) return;
+		if (!task || task.answers.has(id)) return;
+		// Claimed at once, so the same answer delivered again changes nothing.
+		task.answers.add(id);
 		// Edits from before the answer come before it.
 		await this.sample(task);
 		task.wire.afterAnswer = false;
-		task.ledger.answered();
+		task.ledger.answered(id, picked);
 		this.step(task, "answered");
 	}
 
@@ -470,7 +489,7 @@ export class Follower {
 	private begin(target: FollowTarget, expectsPrompt: boolean): Task {
 		const wire: WireFollow = { followId: uuidv7(), state: "following", steps: [], afterAnswer: false, at: this.at(), outcomes: [] };
 		const before = (this.options.unsaved ?? unsaved)(target.top).catch(() => undefined);
-		const task: Task = { target, wire, ledger: new Ledger(), expectsPrompt, handsOff: false, stopped: false, runs: new Map(), jobs: new Map(), resulted: new Set(), sentBack: false, look: {}, before, looking: before };
+		const task: Task = { target, wire, ledger: new Ledger(), expectsPrompt, handsOff: false, stopped: false, runs: new Map(), jobs: new Map(), answers: new Set(), resulted: new Set(), sentBack: false, look: {}, before, looking: before };
 		this.task = task;
 		this.options.session.setFollow({ ...wire });
 		if (!expectsPrompt) void this.sample(task);

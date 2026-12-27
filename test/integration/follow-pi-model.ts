@@ -8,7 +8,7 @@ export default function (pi: { registerProvider(provider: unknown): void }) {
 	faux.setResponses(
 		Array.from({ length: 30 }, () => () => {
 			const step = next();
-			const calls = toolCalls(step);
+			const calls = toolCalls("pi", step);
 			return calls.length > 0 ? fauxAssistantMessage(calls.map(call => fauxToolCall(call.name, call.arguments as never)), { stopReason: "toolUse" }) : fauxAssistantMessage(step.say ?? "");
 		}),
 	);

@@ -309,7 +309,7 @@ export interface WireOutcome {
 export interface WireFollow {
 	followId: string;
 	state: FollowState;
-	/** Only with `unconfirmed`. */
+	/** Only with `unconfirmed`. Left out when every check passed but the agent never took up the user's last answer. */
 	reason?: FollowReason;
 	/** The latest position of each thing that happened, in order. */
 	steps: FollowStep[];

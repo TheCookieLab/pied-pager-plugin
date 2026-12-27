@@ -138,10 +138,11 @@ Say what you want done, and leave. `/pager follow` sees one task through: the ag
 Run it before your prompt (or while the agent works) and confirm. Then ask for the outcome, such as "Fix CSV imports so quoted commas work without breaking older files."
 
 - The agent lists each outcome with the command that proves it, from your request, the project's instructions, its tests, build and CI. A project without tests gets a small one, or a script that exercises the feature.
-- Only the real result of that command counts, run as listed and on its own, with no edit since. The agent can't report a pass itself, trade a check that has run for an easier one or drop an outcome you didn't take out.
+- Only the real result of that command counts, run as listed and on its own, with no edit since. The agent can't report a pass itself, trade a check that has run for an easier one or drop an outcome you didn't take out. An outcome whose check can't prove it stays open.
 - It goes back to work while there's something new to try. The same failure on the same files, or on four versions of them, ends it, and so do 20 extra turns (Oh My Pi stops at 8 in a row). Each costs a turn of your agent.
+- Your answers count. After one, the agent has to bring its list up to date or say nothing changes; until it does, the task isn't a pass. An outcome comes off, or changes, only when you pick the option that says so ("Take out: The app still builds"). A changed one needs a fresh result. Any other answer leaves every outcome where it was.
 - It's never sent back after Stop, a new prompt or a refused permission, or while a goal or loop has the agent. A question it asks you comes to your devices as usual, and your answer carries the task on.
-- It gets no new permissions. It commits, pushes or opens a pull request only if you asked for that. If you did, CI counts once the work is pushed to its own branch, and CI that's still running keeps the task open.
+- It gets no new permissions. It commits, pushes or opens a pull request only if you asked for that. If you did, CI counts once the work is pushed to its own branch, and CI that's still running keeps the task open. Looking a pull request up proves nothing by itself: for a merge the check has to compare its state, and is best run against your commit too.
 
 How it ended shows in Session on your iPhone. A pass stays quiet; anything else also sends the ordinary finish banner.
 

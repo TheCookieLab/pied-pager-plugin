@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type CheckResult, type CheckRun, checkOf, commandProblem, failurePrint, Ledger, type Look, MAX_CONTINUATIONS, type PlannedOutcome, standing } from "../../../core/delivery";
+import type { FormSchema } from "../../../core/protocol";
+import { type CheckResult, type CheckRun, checkOf, commandProblem, failurePrint, Ledger, type Look, MAX_CONTINUATIONS, MERGED_CHECK, pickable, type PlannedOutcome, standing } from "../../../core/delivery";
 
 const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pied-pager-delivery-")));
 fs.mkdirSync(path.join(dir, "sub dir"));
@@ -20,6 +22,12 @@ describe("a command that can prove something", () => {
 		'test "$(gh pr view --json state -q .state)" = MERGED',
 		"gh pr checks --required --interval 30 --watch 2>&1",
 		"! grep -q TODO csv.js",
+		MERGED_CHECK,
+		'[ "$(gh pr view --json state --jq .state)" = MERGED ]',
+		"state=$(gh pr view --json state -q .state) && test \"$state\" = MERGED",
+		"gh pr view --json state -q 'if .state == \"MERGED\" then .state else error(.state) end'",
+		"grep -q MERGED <(gh pr view --json state)",
+		'gh pr view && test "$(gh pr view --json state -q .state)" = MERGED',
 		"cd app && ./gradlew check &> log",
 	])("%s", command => expect(commandProblem(command)).toBeUndefined());
 
@@ -40,7 +48,30 @@ describe("a command that can prove something", () => {
 		["npm test && gh pr checks -R me/other", "names a pull request"],
 		['test "$(gh pr view 12 --json state -q .state)" = MERGED', "names a pull request"],
 		["gh run watch 991 --exit-status", "older commit"],
+		["gh pr view --json state", "whatever it finds"],
+		["gh pr view", "whatever it finds"],
+		["cd app && gh pr view --json state -q .state 2>&1", "whatever it finds"],
+		["npm test && gh pr view --json state", "whatever it finds"],
+		["GH_PAGER= gh pr view --json state", "whatever it finds"],
+		["bash -c 'gh pr view --json state'", "whatever it finds"],
+		["gh pr list --state merged", "whatever it finds"],
+		["gh api repos/me/app/pulls/3", "whatever it finds"],
+		["gh pr checks --json bucket", "whatever it finds"],
+		['test -n "$(gh pr view --json state -q .state)"', "whatever it finds"],
+		['[ "$(gh pr view --json state)" ]', "whatever it finds"],
+		['echo "$(gh pr view --json state)"', "whether or not"],
+		["state=$(gh pr view --json state)", "whether or not"],
 	])("not %p", (command, why) => expect(commandProblem(command)).toContain(why));
+});
+
+test("the merge check exits 0 only for this commit, merged", () => {
+	const bin = path.join(dir, "bin");
+	fs.mkdirSync(bin);
+	fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\n[ -n "$FOUND" ] || exit 1\necho "$FOUND"\n', { mode: 0o755 });
+	fs.writeFileSync(path.join(bin, "git"), "#!/bin/sh\necho abc123\n", { mode: 0o755 });
+	const exits = (found: string) => spawnSync("bash", ["-c", MERGED_CHECK], { env: { PATH: `${bin}:${process.env.PATH}`, FOUND: found } }).status;
+	expect(exits("MERGED abc123")).toBe(0);
+	for (const found of ["OPEN abc123", "CLOSED abc123", "MERGED 0ld", ""]) expect(exits(found)).toBe(1);
 });
 
 test("the same command in the same folder is the same check, however the folder is reached", () => {
@@ -100,7 +131,13 @@ describe("the list", () => {
 			ledger.ended(key, started, typeof result === "string" ? { reading: result } : result, look.files);
 		};
 		const fail = (command: string, output: string, code = 1) => run(command, { reading: "failed", code, output });
-		return { ledger, look, plan, run, fail, next: () => ledger.next(look), verdict: () => ledger.verdict(look), wire: () => ledger.wire(look, false) };
+		/** The agent asks with these options, and the user picks some of them. */
+		const ask = (options: string[], picked: string[], call = "ask") => {
+			ledger.asked(call, options);
+			ledger.answered(call, picked);
+			ledger.heard();
+		};
+		return { ledger, look, plan, run, fail, ask, next: () => ledger.next(look), verdict: () => ledger.verdict(look), wire: () => ledger.wire(look, false) };
 	}
 
 	test("nothing listed is asked for once, and never passes", () => {
@@ -186,7 +223,6 @@ describe("the list", () => {
 		run("npm test -- --grep easy");
 		expect(verdict()).toEqual({ state: "failed" });
 		expect(wire()[0]!.title).toBe("Quoted commas import correctly");
-		expect(plan({ withdraw: ["quoted"] })).toContain("stays");
 		run("npm test");
 		expect(verdict()).toEqual({ state: "passed" });
 	});
@@ -218,21 +254,177 @@ describe("the list", () => {
 		}
 	});
 
-	test("the user's answer can change the job, and asks for a look at the list", () => {
-		const { ledger, plan, run, next, verdict } = listed(TESTS, BUILD);
+	const TAKE_OUT = "Take out: The app still builds";
+
+	test("an answer keeps the task open until the agent settles it with its list", () => {
+		const { ledger, plan, run, ask, next, verdict } = listed(TESTS, BUILD);
 		run("npm test");
 		run("npm run build");
-		ledger.answered();
+		ask(["Yes", "No"], ["Yes"]);
+		expect(verdict()).toEqual({ state: "unconfirmed" });
 		const sent = next();
-		expect(sent.action === "continue" && sent.text).toContain("answered a question");
-		expect(plan({ withdraw: ["build"] })).not.toContain("stays");
+		expect(sent.action === "continue" && sent.text).toContain("`unchanged: true`");
+		// Looking, offering and being turned down settle nothing.
+		expect(plan({})).toContain("answered a question");
+		plan({ offer: [{ id: "build" }] });
+		plan({ outcomes: [{ ...TESTS, outcome: "Something imports" }] });
+		plan({ outcomes: [TESTS], blocked: [{ id: "nope", reason: "a", needs: "b" }] });
+		plan({ unchanged: true, blocked: [{ id: "build", reason: "", needs: "" }] });
+		expect(verdict()).toEqual({ state: "unconfirmed" });
+		expect(next()).toEqual({ action: "settle", ending: "stalled" });
+		// Neither runs again: an unchanged list keeps its results.
+		expect(plan({ unchanged: true })).not.toContain("answered a question");
 		expect(next()).toEqual({ action: "settle" });
 		expect(verdict()).toEqual({ state: "passed" });
-		expect(plan({ withdraw: ["quoted"] })).toContain("stays");
-		// A second answer asks for another look.
-		ledger.answered();
+		// A second answer asks for another look, and one the agent hasn't read can't be settled.
+		ledger.answered("later");
+		plan({ unchanged: true });
+		expect(verdict()).toEqual({ state: "unconfirmed" });
 		expect(next().action).toBe("continue");
-		expect(next()).toMatchObject({ action: "settle" });
+		ledger.heard();
+		plan({ outcomes: [TESTS] });
+		expect(verdict()).toEqual({ state: "passed" });
+	});
+
+	test("an open answer never hides a failure", () => {
+		const { fail, run, ask, verdict } = listed(TESTS, BUILD);
+		run("npm test");
+		fail("npm run build", "boom");
+		ask(["Yes"], ["Yes"]);
+		expect(verdict()).toEqual({ state: "failed" });
+	});
+
+	test("only the user's pick takes an outcome off, and only that one", () => {
+		const { plan, fail, run, ask, verdict, wire } = listed(TESTS, BUILD);
+		run("npm test");
+		fail("npm run build", "boom");
+		expect(plan({ offer: [{ id: "build" }] })).toContain(`exactly "${TAKE_OUT}"`);
+		expect(wire()).toHaveLength(2);
+		ask([TAKE_OUT, "Keep it"], [TAKE_OUT]);
+		expect(wire()).toEqual([{ title: "Quoted commas import correctly", state: "passed" }]);
+		expect(verdict()).toEqual({ state: "unconfirmed" });
+		plan({ unchanged: true });
+		expect(verdict()).toEqual({ state: "passed" });
+	});
+
+	test.each<[string, (list: ReturnType<typeof listed>) => void]>([
+		["an unrelated question", ({ ask }) => ask(["Tabs", "Spaces"], ["Tabs"])],
+		["the same words typed into another question", ({ ask }) => ask(["Tabs"], [TAKE_OUT])],
+		["the other option", ({ ask }) => ask([TAKE_OUT, "Keep it"], ["Keep it"])],
+		["a question that closed, then answered late", ({ ledger, ask }) => {
+			ledger.asked("closed", [TAKE_OUT]);
+			ledger.unanswered("closed");
+			ledger.answered("closed", [TAKE_OUT]);
+			ask(["Yes"], ["Yes"]);
+		}],
+		["an offer replaced since it was asked", ({ ledger, plan }) => {
+			ledger.asked("old", [TAKE_OUT]);
+			plan({ offer: [{ id: "build", outcome: "The library builds", check: "npm run build:lib" }] });
+			ledger.answered("old", [TAKE_OUT]);
+		}],
+		["an outcome that changed since it was offered", ({ ledger, plan }) => {
+			ledger.asked("old", [TAKE_OUT]);
+			plan({ outcomes: [{ ...BUILD, check: "npm run build -- --all" }] });
+			ledger.answered("old", [TAKE_OUT]);
+		}],
+		["an offer already turned down", ({ ask }) => {
+			ask([TAKE_OUT, "Keep it"], ["Keep it"]);
+			ask([TAKE_OUT, "Keep it"], [TAKE_OUT], "again");
+		}],
+	])("%s changes nothing", (_name, happen) => {
+		const list = listed(TESTS, BUILD);
+		list.run("npm test");
+		list.fail("npm run build", "boom");
+		list.plan({ offer: [{ id: "build" }] });
+		happen(list);
+		list.ledger.heard();
+		list.plan({ unchanged: true });
+		expect(list.wire()[1]).toEqual({ title: "The app still builds", state: "failed" });
+		expect(list.verdict()).toEqual({ state: "failed" });
+	});
+
+	test("a changed outcome needs proof from after the answer, and leaves the others alone", () => {
+		const { plan, run, fail, ask, verdict, wire } = listed(TESTS, BUILD);
+		run("npm test");
+		run("npm run build");
+		const change = { id: "build", outcome: "The library builds", check: "npm run build" };
+		const label = "Change: The app still builds → The library builds";
+		expect(plan({ offer: [change] })).toContain(`exactly "${label}"`);
+		ask([label, "Keep it"], [label]);
+		plan({ unchanged: true });
+		expect(wire()).toEqual([
+			{ title: "Quoted commas import correctly", state: "passed" },
+			{ title: "The library builds", state: "open", reason: "not_run" },
+		]);
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "not_run" });
+		run("npm run build");
+		expect(verdict()).toEqual({ state: "passed" });
+		// A failure from before the change still stands.
+		fail("npm run build", "boom");
+		plan({ offer: [{ ...change, outcome: "Something builds" }] });
+		ask(["Change: The library builds → Something builds"], ["Change: The library builds → Something builds"], "more");
+		expect(wire()[1]).toEqual({ title: "Something builds", state: "failed" });
+	});
+
+	test("a changed outcome isn't proven by another check's pass from before the answer", () => {
+		const { plan, run, ask, verdict, wire } = listed(TESTS, BUILD);
+		run("npm test");
+		const label = "Change: The app still builds → The library works";
+		plan({ offer: [{ id: "build", outcome: "The library works", check: "npm run test:lib" }] });
+		ask([label], [label]);
+		// The new check never ran, so the agent may still pick another: one that passed before the answer.
+		plan({ outcomes: [{ id: "build", outcome: "The library works", check: "npm test" }] });
+		expect(wire()).toEqual([
+			{ title: "Quoted commas import correctly", state: "passed" },
+			{ title: "The library works", state: "open", reason: "not_run" },
+		]);
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "not_run" });
+		run("npm test");
+		expect(verdict()).toEqual({ state: "passed" });
+	});
+
+	test("an offer has to say what changes, and which outcome it means", () => {
+		const { plan } = listed(TESTS, BUILD, { ...BUILD, id: "twin", check: "make" });
+		expect(plan({ offer: [{ id: "nope" }] })).toContain("isn't on the list");
+		expect(plan({ offer: [{ id: "build" }] })).toContain("same words");
+		expect(plan({ offer: [{ id: "quoted", check: "true" }] })).toContain("in new words");
+		expect(plan({ offer: [{ id: "quoted", outcome: "Some commas import", check: "true" }] })).toContain("whether or not");
+	});
+
+	test("an option counts only as one free pick", () => {
+		const field = (multi: boolean, options: Array<{ label: string; checked?: boolean; disabled?: boolean }>) => ({ kind: "choice" as const, name: "f", question: "Q", context: "", multi, select: false, other: true, required: true, options: options.map(option => ({ value: option.label, checked: false, disabled: false, ...option })) });
+		const schema: FormSchema = { context: [], cards: [], fields: [field(false, [{ label: " Take  out: X " }, { label: "preselected", checked: true }, { label: "off", disabled: true }]), field(true, [{ label: "one of many" }])] };
+		expect(pickable(schema)).toEqual(["Take out: X"]);
+	});
+
+	test("an outcome whose check was refused stays open beside one that passes", () => {
+		const { plan, run, next, verdict, wire, look } = listed();
+		look.pushed = "c1";
+		const merged = { id: "merge", outcome: "The pull request is merged", check: "gh pr view --json state" };
+		expect(plan({ outcomes: [TESTS, merged] })).toContain("succeeds whatever it finds");
+		run("npm test");
+		expect(wire().map(({ state }) => state)).toEqual(["passed", "open"]);
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "not_run" });
+		const sent = next();
+		expect(sent.action === "continue" && sent.text).toContain("The pull request is merged: it has no check yet");
+		expect(next()).toEqual({ action: "settle", ending: "stalled" });
+		plan({ outcomes: [{ ...merged, check: MERGED_CHECK }] });
+		run(MERGED_CHECK, { reading: "failed", code: 1 });
+		expect(verdict()).toEqual({ state: "failed" });
+		run(MERGED_CHECK);
+		expect(verdict()).toEqual({ state: "passed" });
+		// Pushed again since: it was merged without this commit.
+		look.pushed = "c2";
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "outdated" });
+		look.pushed = undefined;
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "unpushed" });
+	});
+
+	test("an outcome without a check can be marked blocked", () => {
+		const { plan, verdict, next } = listed({ ...BUILD, check: "echo ok" });
+		expect(plan({ blocked: [{ id: "build", reason: "No Xcode here", needs: "Build it once on a Mac" }] })).toContain("build: blocked");
+		expect(next()).toEqual({ action: "settle" });
+		expect(verdict()).toEqual({ state: "unconfirmed", reason: "blocked" });
 	});
 
 	test("a blocked outcome isn't chased, and says what it needs", () => {
@@ -270,9 +462,10 @@ describe("the list", () => {
 
 	test("devices get the agent's words, cut to size, and never a command", () => {
 		const { plan, wire, fail } = listed();
-		expect(plan({ outcomes: [{ id: "x", outcome: `  Long\n${"word ".repeat(60)}`, check: "make secret-target" }, { ...BUILD, check: "echo ok" }] })).toContain('"build" isn\'t listed yet');
+		expect(plan({ outcomes: [{ id: "x", outcome: `  Long\n${"word ".repeat(60)}`, check: "make secret-target" }, { ...BUILD, check: "echo ok" }] })).toContain('"build" is listed without a check');
 		fail("make secret-target", "boom");
-		expect(wire()).toHaveLength(1);
+		expect(wire()).toHaveLength(2);
+		expect(wire()[1]).toEqual({ title: "The app still builds", state: "open", reason: "not_run" });
 		expect(Object.keys(wire()[0]!)).toEqual(["title", "state"]);
 		expect(wire()[0]!.title.length).toBeLessThanOrEqual(120);
 		expect(JSON.stringify(wire())).not.toContain("secret-target");

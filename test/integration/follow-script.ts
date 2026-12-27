@@ -10,6 +10,8 @@ export interface FollowScriptStep {
 	timeout?: number;
 	/** Oh My Pi's tool that waits for background jobs. */
 	wait?: boolean;
+	/** One question, answered by picking from these options. */
+	ask?: { question: string; options: string[] };
 	say?: string;
 }
 
@@ -18,8 +20,15 @@ export function followScript(): () => FollowScriptStep {
 	return () => steps.shift() ?? { say: "All done." };
 }
 
-export function toolCalls(step: FollowScriptStep): Array<{ name: string; arguments: Record<string, unknown> }> {
+/** `ask` takes a form on Oh My Pi and a list of questions on Pi. */
+function askArguments(agent: "omp" | "pi", { question, options }: NonNullable<FollowScriptStep["ask"]>): Record<string, unknown> {
+	if (agent === "pi") return { questions: [{ id: "pick", question, options: options.map((label, index) => ({ label, value: `v${index}` })) }] };
+	return { html: `<form><fieldset><legend>${question}</legend>${options.map((label, index) => `<label><input type="radio" name="pick" value="v${index}"> ${label}</label>`).join("")}</fieldset></form>` };
+}
+
+export function toolCalls(agent: "omp" | "pi", step: FollowScriptStep): Array<{ name: string; arguments: Record<string, unknown> }> {
 	const calls = (step.bash ?? []).map(command => ({ name: "bash", arguments: { command, ...(step.timeout ? { timeout: step.timeout } : {}) } as Record<string, unknown> }));
 	if (step.list) calls.unshift({ name: "follow_through", arguments: { ...step.list } });
+	if (step.ask) calls.push({ name: "ask", arguments: askArguments(agent, step.ask) });
 	return step.wait ? [...calls, { name: "wait", arguments: {} }] : calls;
 }

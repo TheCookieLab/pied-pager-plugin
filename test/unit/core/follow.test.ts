@@ -302,7 +302,9 @@ describe("one task", () => {
 		const { world, follower, begin, check, list } = following();
 		await begin();
 		await list("npm test");
-		await follower.answered();
+		await follower.answered("q");
+		follower.messaging();
+		await follower.plan({ unchanged: true }, dir);
 		world.files = "b";
 		await check();
 		world.files = "c";
@@ -313,6 +315,78 @@ describe("one task", () => {
 		expect(world.wire).toMatchObject({ state: "passed", steps: ["answered", "checked", "changed", "reminded", "rechecked"], afterAnswer: true });
 		expect(world.wire).toMatchObject({ continued: 1, outcomes: [{ title: "Outcome 0", state: "passed" }] });
 		expect(world.reminders).toBe(1);
+	});
+
+	const END = { aborted: false, continues: false };
+	const alert = (wire: WireFollow | undefined) => finishFor(wire, 0);
+
+	test("an answer the agent never takes up ends unconfirmed, with a banner", async () => {
+		const ask = async (then: (f: Follower) => Promise<unknown>) => {
+			const { world, follower, begin, check, list } = following();
+			await begin();
+			await list("npm test", "npm run build");
+			await check();
+			await check("passed", "npm run build");
+			await follower.answered("q", ["Yes"]);
+			follower.messaging();
+			await then(follower);
+			await follower.settled(END);
+			return world;
+		};
+		const ignored = await ask(async f => {
+			expect(await f.stopping(CALM)).toContain("answered a question");
+			expect(await f.stopping(CALM)).toBeUndefined();
+		});
+		expect(ignored.wire).toMatchObject({ state: "unconfirmed", ending: "stalled", outcomes: [{ state: "passed" }, { state: "passed" }] });
+		expect(ignored.wire?.reason).toBeUndefined();
+		expect(alert(ignored.wire)).toBe("neutral");
+		// The host refuses another turn.
+		const declined = await ask(f => f.stopping(CALM));
+		expect(declined.wire).toMatchObject({ state: "unconfirmed", ending: "budget" });
+		expect(alert(declined.wire)).toBe("neutral");
+		const settled = await ask(async f => {
+			await f.plan({ unchanged: true }, dir);
+			// The same answer delivered twice is one answer.
+			await f.answered("q", ["Yes"]);
+			expect(await f.stopping(CALM)).toBeUndefined();
+		});
+		expect(settled.wire?.state).toBe("passed");
+		expect(alert(settled.wire)).toBe("quiet");
+		const stopped = await ask(async f => f.stop(false));
+		expect(stopped.wire?.reason).toBe("stopped");
+		expect(alert(stopped.wire)).toBe("quiet");
+	});
+
+	test("a failure outlives an unrelated answer; a pick made for it takes it off", async () => {
+		for (const picks of [false, true]) {
+			const { world, follower, begin, check, list } = following();
+			await begin();
+			await list("npm test", "npm run build");
+			await check();
+			await check("failed", "npm run build", "boom");
+			await follower.plan({ offer: [{ id: "o1" }] }, dir);
+			follower.asked("q", ["Take out: Outcome 1", "Keep it"]);
+			await follower.answered("q", [picks ? "Take out: Outcome 1" : "Keep it"]);
+			follower.messaging();
+			await follower.plan({ unchanged: true }, dir);
+			await follower.settled(END);
+			expect(world.wire?.state).toBe(picks ? "passed" : "failed");
+			expect(alert(world.wire)).toBe(picks ? "quiet" : "neutral");
+		}
+	});
+
+	test("a pull request lookup proves no merge, and the banner says something is open", async () => {
+		const { world, follower, begin, check, list } = following();
+		world.pushed = "c1";
+		await begin();
+		await list("npm test", "gh pr view --json state");
+		await check();
+		await check("passed", "gh pr view --json state");
+		expect(await follower.stopping(CALM)).toContain("it has no check yet");
+		expect(await follower.stopping(CALM)).toBeUndefined();
+		await follower.settled(END);
+		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "not_run", outcomes: [{ state: "passed" }, { state: "open" }] });
+		expect(alert(world.wire)).toBe("neutral");
 	});
 
 	test("a repository added inside during the task leaves nothing to vouch for", async () => {
