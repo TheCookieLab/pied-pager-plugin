@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { parseAsk } from "../../../omp/form";
 import { permissionPrompt, permissionQuestion } from "../../../core/permission";
+import { practiceQuestion } from "../../../core/practice";
 import { RELINK_WINDOW_MS, type RemoteAnswer, RequestBook } from "../../../core/requests";
 import type { PairedDevice } from "../../../core/state";
 import { FORM, TestDevice } from "../../helpers";
@@ -128,6 +129,52 @@ describe("request book", () => {
 		const request = publish();
 		request.state = "accepted";
 		expect(book.get(request.requestId)!.state).toBe("open");
+	});
+});
+
+describe("practice questions in the book", () => {
+	const practice = (sessionId: string) =>
+		book.publish({ question: practiceQuestion(), practice: true, toolCallId: "practice", sessionId, project: "Practice", subagent: false, expiresAt: null }, answer => remote.push(answer));
+
+	test("are marked, and no other request is", () => {
+		expect(practice("practice-1")).toMatchObject({ practice: true, revision: 1, state: "open", origin: { project: "Practice" } });
+		expect(publish()).not.toHaveProperty("practice");
+	});
+
+	test("never replace or continue a session's question, even under its session id", () => {
+		const question = publish("s1");
+		const tried = practice("s1");
+		expect(book.open().map(request => request.requestId)).toEqual([question.requestId, tried.requestId]);
+		// A new question in that session replaces the question, not the practice one.
+		const next = publish("s1", FORM.replace("Which database?", "Which cache?"));
+		expect(book.get(question.requestId)!.state).toBe("superseded");
+		expect(book.get(tried.requestId)!.state).toBe("open");
+		// And a cancelled practice question is over: the session's next ask starts fresh.
+		book.close(next.requestId, "accepted");
+		book.close(tried.requestId, "cancelled");
+		const again = practice("s1");
+		expect(again.requestId).not.toBe(tried.requestId);
+		expect(publish("s1").requestId).not.toBe(tried.requestId);
+	});
+
+	test("take one answer: a second device, a late reply and a replay get no second receipt", async () => {
+		const tried = practice("practice-1");
+		const watch = await TestDevice.create("Apple Watch");
+		const pairedWatch: PairedDevice = { deviceId: watch.deviceId, name: watch.name, publicKey: watch.publicKey, pairedAt: "" };
+		const first = await device.submission(tried.requestId, 1, { drink: "tea" }, "key-1");
+		const receipt = await book.submit(first, paired);
+		expect(receipt.status).toBe("accepted");
+		expect(await book.submit(await watch.submission(tried.requestId, 1, { drink: "coffee" }), pairedWatch)).toMatchObject({ status: "rejected", reason: "already_answered" });
+		expect(await book.submit(await device.submission(tried.requestId, 1, { drink: "coffee" }, "key-2"), paired)).toMatchObject({ status: "rejected", reason: "already_answered" });
+		expect(await book.submit(first, paired)).toEqual(receipt);
+		expect(remote.map(answer => answer.data)).toEqual([{ drink: "tea" }]);
+	});
+
+	test("an answer after it expired is turned away", async () => {
+		const tried = practice("practice-1");
+		book.close(tried.requestId, "expired");
+		expect(await book.submit(await device.submission(tried.requestId, 1, { drink: "tea" }), paired)).toMatchObject({ status: "rejected" });
+		expect(remote).toEqual([]);
 	});
 });
 

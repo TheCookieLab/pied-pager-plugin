@@ -30,6 +30,8 @@ export interface PublishInput {
 	question: Question;
 	/** The agent's own approval prompt, when the request is one (see `permission.ts`) rather than a question. */
 	permission?: PermissionPrompt;
+	/** The practice question from `/pager try`: always a request of its own, like a permission prompt. */
+	practice?: boolean;
 	toolCallId: string;
 	sessionId: string;
 	project: string;
@@ -101,7 +103,7 @@ export class RequestBook {
 	 */
 	publish(input: PublishInput, onRemote: (answer: RemoteAnswer) => void, settle?: (answer: RemoteAnswer) => boolean): PendingRequest {
 		const now = this.now();
-		const previous = input.permission ? undefined : this.lastQuestionOfSession(input.sessionId);
+		const previous = input.permission || input.practice ? undefined : this.lastQuestionOfSession(input.sessionId);
 		// One dialog per session at a time: a new ask replaces one still open.
 		if (previous?.request.state === "open") this.close(previous.request.requestId, "superseded");
 		const relink =
@@ -124,6 +126,7 @@ export class RequestBook {
 			toolCallId: input.toolCallId,
 			origin,
 			...(input.permission ? { kind: "permission" as const, permission: input.permission } : {}),
+			...(input.practice ? { practice: true as const } : {}),
 			form: input.question.schema,
 			defaults: input.question.defaults,
 			createdAt: relink ? previous.request.createdAt : new Date(now).toISOString(),
@@ -141,7 +144,7 @@ export class RequestBook {
 	private lastQuestionOfSession(sessionId: string): Entry | undefined {
 		let last: Entry | undefined;
 		for (const entry of this.entries.values()) {
-			if (entry.request.origin.sessionId === sessionId && entry.request.kind === undefined) last = entry;
+			if (entry.request.origin.sessionId === sessionId && entry.request.kind === undefined && !entry.request.practice) last = entry;
 		}
 		return last;
 	}

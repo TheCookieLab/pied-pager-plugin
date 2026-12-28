@@ -348,6 +348,13 @@ function pickFor(requestId: string, count: number): number {
 
 /** The banner for a new question. With `preview` off it says only that a question is waiting. */
 export function questionAlert(request: PendingRequest, preview: boolean, pick = pickFor(request.requestId, TITLES.length)): ApnsAlert {
+	// The practice question's words are Pied Pager's own, so there is nothing of the user's to hold back.
+	if (request.practice)
+		return {
+			title: "🍵 A practice question for you",
+			subtitle: `From /pager try on ${clipName(request.origin.hostName)}`,
+			body: `${headline(request.form)} Tap to answer. Your agent never sees this one.`,
+		};
 	const project = clipName(request.origin.project) || "Your agent";
 	const title = TITLES[pick % TITLES.length]!(project);
 	const subtitle = where(request);

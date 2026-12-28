@@ -2,8 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as net from "node:net";
 import * as tls from "node:tls";
 import { parseAsk } from "../../omp/form";
+import { PagerCommands } from "../../core/commands";
 import { Bridge, ipv4Addresses, isTailscaleAddress, isVirtualInterface, listenPlan } from "../../core/hub";
 import { PAIRING_TRIES } from "../../core/pairing";
+import { PRACTICE_NOTE } from "../../core/practice";
 import { RequestBook } from "../../core/requests";
 import { HostState } from "../../core/state";
 import { FAST_TIMING, FORM, hostFetch, TestDevice, testState, waitFor } from "../helpers";
@@ -233,6 +235,53 @@ describe("hub", () => {
 		// A retry after a lost response still reaches the follower's stored receipt.
 		const retry = await device.answer(base, request.requestId, 1, { db: "sqlite" }, "follower-key");
 		expect(retry).toEqual(receipt);
+	});
+
+	test("/pager try from any window: the practice question reaches a device marked as practice, and one answer counts", async () => {
+		const state = await testState();
+		const leader = await omp(state);
+		const follower = await omp(state);
+		const base = leader.bridge.urls()[0]!;
+		const phone = await pairedDevice(state, base);
+		const watch = await TestDevice.create("Apple Watch");
+		expect((await watch.pair(base, state.config.hostId, state.createPairingCode().code)).status).toBe(200);
+		const stream = await phone.stream(base);
+		cleanup.push(() => stream.close());
+		await stream.next("snapshot");
+
+		// Typed in the window that doesn't serve devices: it travels like any of that window's questions.
+		const commands = new PagerCommands(follower.state, follower.book, follower.bridge, FAST_TIMING);
+		cleanup.push(() => commands.dispose());
+		const notes: string[] = [];
+		const panels = new Map<string, readonly string[]>();
+		const ui = { notify: (text: string) => void notes.push(text), setPanel: (key: string, lines: readonly string[] | undefined) => void (lines ? panels.set(key, lines) : panels.delete(key)) };
+		await commands.run("try", { ui });
+		const event = await stream.next("request");
+		expect(event).toMatchObject({ type: "request", request: { practice: true, state: "open", expiresAt: null, origin: { project: "Practice", subagent: false } } });
+		const request = event.type === "request" ? event.request : expect.unreachable();
+		expect(request.form.fields).toHaveLength(1);
+		// Its background says what it is, so an app from before `practice` explains it too.
+		expect(request.form.context).toEqual([PRACTICE_NOTE]);
+		expect(panels.get("pied-pager-practice")![0]).toContain("Tea or coffee?");
+		// A real question asked meanwhile is untouched by it, and it by the question.
+		const real = follower.ask("s1");
+		await waitFor(() => stream.events.find(sent => sent.type === "request" && sent.request.requestId === real.requestId));
+
+		// Phone and Watch answer at once: exactly one is accepted, and a replay gets the same receipt.
+		const [first, second] = await Promise.all([phone.answer(base, request.requestId, 1, { drink: "tea" }, "phone-key"), watch.answer(base, request.requestId, 1, { drink: "coffee" }, "watch-key")]);
+		expect([first.status, second.status].sort()).toEqual(["accepted", "rejected"]);
+		const [winner, key, word] = first.status === "accepted" ? [phone, "phone-key", "Tea"] : [watch, "watch-key", "Coffee"];
+		await waitFor(() => notes.length === 1);
+		expect(notes[0]).toContain(`${word} it is, answered on ${winner.name}.`);
+		expect(panels.has("pied-pager-practice")).toBe(false);
+		expect(await winner.answer(base, request.requestId, 1, { drink: word.toLowerCase() }, key)).toEqual(first.status === "accepted" ? first : second);
+		expect(await phone.answer(base, request.requestId, 1, { drink: "coffee" })).toMatchObject({ status: "rejected", reason: "already_answered" });
+		expect(notes).toHaveLength(1);
+		// Nothing reached an agent, the real question still waits, and no device gained the right to send prompts.
+		expect(follower.answers).toEqual([]);
+		expect(follower.book.open().map(open => open.requestId)).toEqual([real.requestId]);
+		expect(state.devices().every(device => !device.prompts?.allowed)).toBe(true);
+		expect(stream.badSignatures).toBe(0);
 	});
 
 	test("a leader too old to send a welcome is named, not guessed past", async () => {

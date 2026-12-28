@@ -74,7 +74,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */

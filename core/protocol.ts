@@ -144,6 +144,11 @@ export interface PendingRequest {
 	 */
 	kind?: "permission";
 	permission?: PermissionPrompt;
+	/**
+	 * True for the practice question `/pager try` sends: a question on the usual path that no agent asked and
+	 * no agent reads. A device says so, and keeps it out of its history. Left out of every other request.
+	 */
+	practice?: true;
 	form: FormSchema;
 	/** What the form submits untouched (prefills, preselections, hidden inputs). */
 	defaults: FormData;
@@ -472,6 +477,11 @@ export interface PromptingStatus {
 	allowed: boolean;
 	/** The computer holds this device's prompt key. */
 	keyRegistered: boolean;
+	/**
+	 * What `/pager allow` calls this device on this computer: its name, with the start of its id after it
+	 * (`iPhone (3f2a91c0)`) when another paired device shares the name. Hosts from before `/pager try` send none.
+	 */
+	label?: string;
 }
 
 /** `POST /v1/prompt-key` body: the key that signs this device's prompts, kept behind Face ID. */

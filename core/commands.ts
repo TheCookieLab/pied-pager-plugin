@@ -6,13 +6,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { uuidv7 } from "./crypto";
 import { loadDependency } from "./deps";
 import { MAX_CONTINUATIONS } from "./delivery";
 import { type Follower, followTarget, type TargetProblem } from "./follow";
 import { type Bridge, ipv4Addresses, isTailscaleAddress } from "./hub";
 import { promptPreview, readAudit } from "./prompts";
+import { PRACTICE_PROJECT, practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, practiceWaitingLines, routeOf } from "./practice";
 import { checkApnsKey, describeFailure } from "./push";
-import type { RequestBook } from "./requests";
+import type { RemoteAnswer, RequestBook } from "./requests";
 import { deviceLabel, type HostState, type PairedDevice } from "./state";
 import { type Timing, timing } from "./timing";
 import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type UpdateMode } from "./update";
@@ -20,10 +22,13 @@ import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type U
 const WIDGET = "pied-pager-pair";
 /** The panel `/pager status` and `/pager help` show in, so Esc can put them away. */
 const SHEET = "pied-pager-sheet";
+const PRACTICE = "pied-pager-practice";
+const PRACTICE_CANCELLED = "👋 Practice question put away. /pager try sends another whenever you like.";
 const PAIRING_CANCELLED = "👋 Pairing put away, and that code no longer works. Run /pager pair whenever you're ready for a fresh one.";
 
 const SUBCOMMANDS = [
 	{ name: "pair", usage: "pair [cancel]", description: "Show a QR code to pair your iPhone (and its Watch)" },
+	{ name: "try", usage: "try [cancel]", description: "Send a practice question, to see an answer make the round trip" },
 	{ name: "devices", usage: "devices", description: "See what's paired" },
 	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
 	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
@@ -182,6 +187,9 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 		items = [{ value: "pair cancel", label: "pair cancel", description: "Put the QR code away; its code stops working" }].filter(item =>
 			item.label.slice(5).startsWith(prefix),
 		);
+	} else if (/^try\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^try\s+/, "");
+		items = [{ value: "try cancel", label: "try cancel", description: "Put the practice question away" }].filter(item => item.label.slice(4).startsWith(prefix));
 	} else if (/^push\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^push\s+/, "");
 		items = [
@@ -232,6 +240,17 @@ const PAIRED_LINES = [
 export function pairedMessage(names: string[], pick = Math.random()): string {
 	const list = new Intl.ListFormat("en", { type: "conjunction" }).format(names);
 	return PAIRED_LINES[Math.floor(pick * PAIRED_LINES.length) % PAIRED_LINES.length]!(list);
+}
+
+/**
+ * What to do right after pairing, under the celebration: prove the trip with a practice question, and, for
+ * a device that could prompt but may not yet (`allowLabel`), the one optional command that lets it. Pairing
+ * itself never lets a device prompt, so the command stands on a line of its own, ready to copy.
+ */
+export function pairedNextSteps(allowLabel?: string): string[] {
+	const lines = ["", `Try it: /pager try sends a practice question ("Tea or coffee?") to answer there.`];
+	if (allowLabel) lines.push("", `Optional: to send follow-up prompts from ${allowLabel} too, run`, `  /pager allow ${allowLabel}`);
+	return lines;
 }
 
 function formatTime(iso: string): string {
@@ -286,6 +305,8 @@ export type PagerBridge = Pick<Bridge, "start" | "urls" | "status" | "listen" | 
 
 export class PagerCommands {
 	private stopPairing?: () => void;
+	/** Puts away the practice question that is out, saying nothing. */
+	private stopPractice?: () => void;
 	private closeSheet?: () => void;
 	private stopDebug?: () => void;
 	private readonly timing: Timing;
@@ -313,6 +334,10 @@ export class PagerCommands {
 			case "pair":
 				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPairing(ctx);
 				return this.pair(ctx);
+			case "try":
+			case "practice":
+				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPractice(ctx);
+				return this.practice(ctx);
 			case "devices":
 			case "list":
 				return this.devices(ctx);
@@ -346,8 +371,9 @@ export class PagerCommands {
 				break;
 			case "close":
 			case "hide":
-				// The sheet closed above; an open pairing code goes too.
+				// The sheet closed above; an open pairing code or practice question goes too.
 				if (this.stopPairing) return this.cancelPairing(ctx);
+				if (this.stopPractice) return this.cancelPractice(ctx);
 				if (!sheetWasOpen) ctx.ui.notify("Nothing from /pager is open, so there's nothing to put away.", "info");
 				return;
 			case "help":
@@ -446,10 +472,15 @@ export class PagerCommands {
 		const known = new Map(this.state.devices().map(device => [device.deviceId, device.pairedAt]));
 		const deadline = Date.parse(expiresAt);
 		const timer = setInterval(() => {
-			const added = this.state.devices().filter(device => known.get(device.deviceId) !== device.pairedAt);
+			const devices = this.state.devices();
+			const added = devices.filter(device => known.get(device.deviceId) !== device.pairedAt);
 			if (added.length > 0) {
+				// Only the device that used this panel's code is offered prompting: a companion (the Watch) pairs with a
+				// code its iPhone asked for, and never prompts.
+				const scanned = this.state.pairingCodeIsLive(code) ? undefined : [...added].sort((a, b) => a.pairedAt.localeCompare(b.pairedAt))[0];
 				stop();
-				ctx.ui.notify(pairedMessage(added.map(device => device.name)), "info");
+				const allowLabel = scanned && !scanned.prompts?.allowed ? deviceLabel(scanned, devices) : undefined;
+				ctx.ui.notify([pairedMessage(added.map(device => device.name)), ...pairedNextSteps(allowLabel)].join("\n"), "info");
 			} else if (Date.now() > deadline) {
 				stop();
 				ctx.ui.notify("⌛ The pairing code ran out (they last 10 minutes, to keep strangers out). Run /pager pair for a fresh one whenever you're ready.", "warning");
@@ -480,6 +511,92 @@ export class PagerCommands {
 		}
 		this.stopPairing();
 		ctx.ui.notify(PAIRING_CANCELLED, "info");
+	}
+
+	/**
+	 * `/pager try`: send the practice question to every paired device, on the path an agent's question takes,
+	 * and say what came back. It asks no model and gives no device anything it didn't have.
+	 */
+	private async practice(ctx: { ui: PagerUI }): Promise<void> {
+		await this.bridge.start();
+		const devices = this.state.devices();
+		if (devices.length === 0) {
+			ctx.ui.notify("📱 Nothing is paired yet, so there's nobody to ask. Run /pager pair, scan the code with your iPhone, then /pager try.", "warning");
+			return;
+		}
+		const { urls, warnings } = this.reach();
+		if (urls.length === 0) {
+			ctx.ui.notify(
+				[
+					"📵 Your devices can't reach this computer right now, so a practice question would go nowhere.",
+					"",
+					...(warnings.length > 0 ? warnings : ["The window that serves devices is still starting. Give it a second and try again."]),
+					"",
+					"/pager status shows the details.",
+				].join("\n"),
+				"error",
+			);
+			return;
+		}
+		// A second try replaces the first, which closes as superseded on every device.
+		this.stopPractice?.();
+		const route = routeOf(urls);
+		let settled = false;
+		const finish = (after?: () => void) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			stopEscape?.();
+			unsubscribe();
+			ctx.ui.setPanel(PRACTICE, undefined);
+			if (this.stopPractice === putAway) this.stopPractice = undefined;
+			after?.();
+		};
+		const request = this.book.publish(
+			{ question: practiceQuestion(), practice: true, toolCallId: "practice", sessionId: `practice-${uuidv7()}`, project: PRACTICE_PROJECT, subagent: false, expiresAt: null },
+			(answer: RemoteAnswer) => finish(() => ctx.ui.notify(practiceAnsweredMessage(answer.data, answer.device.name, route), "info")),
+		);
+		const putAway = () => finish(() => this.book.close(request.requestId, "superseded"));
+		this.stopPractice = putAway;
+		// The window's session ended under it (the book closed everything): nothing is left to wait for. An
+		// accepted answer is not this listener's to settle: the book hands it over right after saying so.
+		const unsubscribe = this.book.subscribe(changed => {
+			if (changed.requestId === request.requestId && changed.state !== "open" && changed.state !== "accepted") finish();
+		});
+		const timer = setTimeout(() => {
+			finish(() => {
+				this.book.close(request.requestId, "expired");
+				// Read afresh: the network may be what changed while it waited.
+				const now = this.reach();
+				ctx.ui.notify(practiceUnansweredMessage(Math.max(1, Math.round(this.timing.practiceMs / 60_000)), routeOf(now.urls), now.warnings), "warning");
+			});
+		}, this.timing.practiceMs);
+		timer.unref?.();
+		const stopEscape = ctx.ui.onEscape?.(() => {
+			finish(() => {
+				this.book.close(request.requestId, "cancelled");
+				ctx.ui.notify(PRACTICE_CANCELLED, "info");
+			});
+		});
+		ctx.ui.setPanel(
+			PRACTICE,
+			practiceWaitingLines({
+				devices: devices.map(device => deviceLabel(device, devices)),
+				banner: this.state.apns() ? (devices.some(device => device.push) ? "own_key" : "none") : this.relayedDevices().length > 0 ? "relay" : "none",
+				warnings,
+				escape: ctx.ui.onEscape !== undefined,
+			}),
+		);
+	}
+
+	/** `/pager try cancel`: put the practice question away. */
+	private cancelPractice(ctx: { ui: PagerUI }): void {
+		if (!this.stopPractice) {
+			ctx.ui.notify("No practice question is out, so there's nothing to put away. /pager try sends one.", "info");
+			return;
+		}
+		this.stopPractice();
+		ctx.ui.notify(PRACTICE_CANCELLED, "info");
 	}
 
 	private devices(ctx: { ui: PagerUI }): void {
@@ -1100,6 +1217,7 @@ export class PagerCommands {
 
 	dispose(): void {
 		this.stopPairing?.();
+		this.stopPractice?.();
 		this.closeSheet?.();
 		// A debug run must not outlive the window's session: it would keep asking into a closed book.
 		this.stopDebug?.();

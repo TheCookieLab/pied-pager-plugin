@@ -20,12 +20,19 @@ This plugin is open source under the [MIT licence](LICENSE). The iPhone and Watc
 2. Give your phone a way to reach this computer: Tailscale on both, or `/pager listen lan` to use your home network (see [Reaching this computer](#reaching-this-computer)).
 3. Type `/pager pair`. A QR code appears above the prompt.
 4. Open Pied Pager on your iPhone, tap **Pair a computer**, and scan it. Your Apple Watch comes along through the phone.
+5. Type `/pager try`. A practice question, "Tea or coffee?", shows up on your iPhone and Watch. Pick one, and the terminal says so:
+
+```
+☕ Coffee it is, answered on David's iPhone. That's the whole trip: this computer asked, your answer came back, and it counted once.
+```
 
 That's it. The next time your agent asks you something, the question is in the app too, free to answer. With notifications allowed and Pied Pager Plus (or its 14-day preview), your phone also buzzes while the app is closed. When you answer there, the terminal says so:
 
 ```
 📟 Answered on David's iPhone. Carrying on!
 ```
+
+Want to send follow-up prompts from the iPhone as well? That's a separate, optional step: pairing never grants it. The terminal shows the command for it once you've paired (see [Prompts from your iPhone](#prompts-from-your-iphone)).
 
 ## How it's built
 
@@ -91,6 +98,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | Command | What it does |
 | - | - |
 | `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. Not pairing after all? Press Esc or run `/pager pair cancel`: the QR code goes away and its code stops working. |
+| `/pager try` | Sends a practice question ("Tea or coffee?") to your paired devices, the same way a real one travels, to show that it gets there and your answer gets back. No agent asks it and none sees your answer; it stays out of your work and your history. The first answer counts, once. Esc or `/pager try cancel` puts it away, and it puts itself away after 5 minutes, with what to check. Free, like answering any question in the open app. |
 | `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
 | `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
 | `/pager status` | Shows where devices can reach this computer, and whether push banners are on. It sits above the editor until you press Esc, run `/pager close` or run another `/pager`, so it doesn't stay in your transcript. |
@@ -208,7 +216,9 @@ Tailscale is the recommended way, because it also works away from home. Either w
 | 📵 Your phone can't reach this computer yet | Run `/pager status`: the ⚠️ lines under it say why. |
 | The app says it couldn't reach a home-network address | Is the phone on the same Wi-Fi, and is Local Network on for Pied Pager (Settings › Privacy & Security › Local Network)? On Linux, a firewall may hold the port shut: `sudo ufw allow 47474/tcp`. Some guest networks keep devices apart; Tailscale gets around that. |
 | ⌛ The pairing code ran out | Codes last 10 minutes. `/pager pair` makes a fresh one. |
-| The phone pairs but never gets questions | Is the phone on Tailscale (or the same network)? Is the window that served it still open? Another window takes over when it closes. |
+| The phone pairs but never gets questions | Run `/pager try`: it sends a practice question and, if no answer comes back, says what to check. Is the phone on Tailscale (or the same network)? Is the window that served it still open? Another window takes over when it closes. |
+| The practice question shows in the app, but no banner rang | Banners need notifications allowed in the app (Computers › Notifications), and, with the app closed, Pied Pager Plus or its free preview. The open app shows every question for free. |
+| It works at home but not when you're out | Your home network stops at the door. Turn Tailscale on on this computer and the phone, run `/pager listen tailscale`, then `/pager try` with the phone on cellular. Pied Pager never switches networks for you. |
 | 📟 pager off, in the status bar | Pied Pager couldn't start. `/pager status` says why. Questions still work in the terminal. |
 
 ## Push banners

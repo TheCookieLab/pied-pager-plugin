@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { permissionPrompt } from "../../../core/permission";
+import { practiceQuestion } from "../../../core/practice";
 import { approvalAlert, badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
 import { FORM, testState, waitFor } from "../../helpers";
 import { openPreview, PREVIEW_SEALED_LENGTH } from "../../../core/preview";
@@ -45,6 +46,23 @@ describe("banner copy", () => {
 		expect(questionAlert(request({}, `<form><label>Name? <input type="text" name="n"></label></form>`), true).body).toBe("Name?");
 		// Every title is branded and names the project.
 		for (let pick = 0; pick < 5; pick++) expect(questionAlert(request(), true, pick).title).toContain("pied-pager");
+	});
+
+	test("a practice question says so, since its words are Pied Pager's own", () => {
+		const practice = practiceQuestion();
+		const asked = request({ practice: true, form: practice.schema, defaults: practice.defaults, origin: { hostId: "h", hostName: "Studio Mac", sessionId: "practice-1", project: "Practice", subagent: false } });
+		// The same with previews off: there is nothing of the user's in it to hold back.
+		for (const preview of [true, false]) {
+			expect(questionAlert(asked, preview)).toEqual({
+				title: "🍵 A practice question for you",
+				subtitle: "From /pager try on Studio Mac",
+				body: "Tea or coffee? Tap to answer. Your agent never sees this one.",
+			});
+		}
+		// Through the relay it is a question like any other: a kind, a badge and opaque ids.
+		const relayed = relayRequest({ ...questionMessage(asked, 1, true), hostId: "h" });
+		expect(Object.keys(relayed).sort()).toEqual(Object.keys(relayRequest({ ...questionMessage(request(), 1, true), hostId: "h" })).sort());
+		expect(JSON.stringify(relayed)).not.toMatch(/practice|tea|coffee/i);
 	});
 
 	test("keeps the question private when previews are off, and says when a helper agent asks", () => {

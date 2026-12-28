@@ -114,20 +114,20 @@ describe("prompts from devices", () => {
 		const stream = await phone.device.stream(base);
 		cleanup.push(() => stream.close());
 		const snapshot = await stream.next("snapshot");
-		expect(snapshot.type === "snapshot" && snapshot.prompting).toEqual({ on: false, allowed: false, keyRegistered: false });
+		expect(snapshot.type === "snapshot" && snapshot.prompting).toEqual({ on: false, allowed: false, keyRegistered: false, label: "Test iPhone" });
 
 		// Pairing alone can't prompt.
 		expect((await phone.prompt("s-follow", "Run the tests")).body).toMatchObject({ status: "rejected", reason: "prompts_off" });
 		const registered = await phone.register();
 		expect(registered.signed).toBe(true);
-		expect(registered.body).toEqual({ on: false, allowed: false, keyRegistered: true });
+		expect(registered.body).toEqual({ on: false, allowed: false, keyRegistered: true, label: "Test iPhone" });
 		state.updateConfig({ prompts: true });
 		expect((await phone.prompt("s-follow", "Run the tests")).body).toMatchObject({ status: "rejected", reason: "device_not_allowed" });
 
 		// `/pager allow` in any window reaches the device's stream.
 		state.allowPrompts("Test iPhone", true);
 		const granted = await waitFor(() => stream.events.find(event => event.type === "prompting" && event.prompting.allowed), 5000);
-		expect(granted).toEqual({ type: "prompting", prompting: { on: true, allowed: true, keyRegistered: true } });
+		expect(granted).toEqual({ type: "prompting", prompting: { on: true, allowed: true, keyRegistered: true, label: "Test iPhone" } });
 
 		const submission = await phone.submission("s-follow", "Run the tests, then fix what fails");
 		const sent = await phone.device.call(base, "POST", "/v1/prompts", JSON.stringify(submission));
@@ -296,10 +296,10 @@ describe("prompts from devices", () => {
 		await phone.register();
 		state.allowPrompts("Test iPhone", true);
 		// The same key again changes nothing.
-		expect((await phone.register()).body).toEqual({ on: true, allowed: true, keyRegistered: true });
+		expect((await phone.register()).body).toEqual({ on: true, allowed: true, keyRegistered: true, label: "Test iPhone" });
 		const other = await generateKeyPair();
 		const swapped = await phone.register(await Signer.from(other), other.publicKey);
-		expect(swapped.body).toEqual({ on: true, allowed: false, keyRegistered: true });
+		expect(swapped.body).toEqual({ on: true, allowed: false, keyRegistered: true, label: "Test iPhone" });
 		// A key the device can't prove it holds is refused.
 		expect((await phone.register(phone.key, other.publicKey)).status).toBe(400);
 
@@ -351,5 +351,33 @@ describe("prompts from devices", () => {
 		expect(label).toStartWith("iPhone 17 Pro (");
 		expect(state.allowPrompts(label, true).changed.map(device => device.deviceId)).toEqual([phone.device.deviceId]);
 		expect((await twin.prompt("s-1", "hi")).body).toMatchObject({ reason: "device_not_allowed" });
+	});
+
+	test("each device is told the label /pager allow knows it by, and when a twin changes it", async () => {
+		const state = await testState({ prompts: true });
+		const window = await agentWindow(state, "s-1");
+		const base = window.bridge.urls()[0]!;
+		const phone = await promptingDevice(state, base, "iPhone");
+		const stream = await phone.device.stream(base);
+		cleanup.push(() => stream.close());
+		const snapshot = await stream.next("snapshot");
+		// Alone, its name is enough.
+		expect(snapshot.type === "snapshot" && snapshot.prompting?.label).toBe("iPhone");
+
+		// A second "iPhone" pairs: the first one's command would now fit both, so its label grows an id start.
+		const twin = await promptingDevice(state, base, "iPhone");
+		const relabelled = await waitFor(() => stream.events.find(event => event.type === "prompting" && event.prompting.label !== "iPhone"), 5000);
+		const label = relabelled?.type === "prompting" ? relabelled.prompting.label! : "";
+		expect(label).toBe(deviceLabel(state.device(phone.device.deviceId)!, state.devices()));
+		expect(label).toStartWith("iPhone (");
+		// The label the device was told picks it and leaves its twin alone.
+		expect(state.allowPrompts(label, true).changed.map(device => device.deviceId)).toEqual([phone.device.deviceId]);
+		expect((await twin.register()).body).toMatchObject({ allowed: false });
+		// So does the form the app writes for a host that sends no label: the name and the first 8 of the id,
+		// whenever those 8 tell the two apart (the app's ids are random; these test ids start with the time).
+		const fallback = `iPhone (${twin.device.deviceId.slice(0, 8)})`;
+		const picked = state.allowPrompts(fallback, true);
+		if (phone.device.deviceId.startsWith(twin.device.deviceId.slice(0, 8))) expect(picked.ambiguous.length).toBe(2);
+		else expect(picked.changed.map(device => device.deviceId)).toEqual([twin.device.deviceId]);
 	});
 });

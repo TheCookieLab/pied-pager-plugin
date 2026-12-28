@@ -22,7 +22,7 @@ import {
 	type StopSubmission,
 	stopSigningString,
 } from "./protocol";
-import type { HostState, PairedDevice } from "./state";
+import { deviceLabel, type HostState, type PairedDevice } from "./state";
 
 /** A prompt or stop signed further than this from the computer's clock is refused. */
 export const PROMPT_FRESH_MS = 5 * 60 * 1000;
@@ -36,7 +36,12 @@ const KEY = /^[A-Za-z0-9_-]{8,128}$/;
 
 /** What a device may do here right now. */
 export function promptingStatus(state: HostState, device: PairedDevice): PromptingStatus {
-	return { on: state.promptsOn(), allowed: device.prompts?.allowed === true, keyRegistered: typeof device.prompts?.key === "string" };
+	return {
+		on: state.promptsOn(),
+		allowed: device.prompts?.allowed === true,
+		keyRegistered: typeof device.prompts?.key === "string",
+		label: deviceLabel(device, state.devices()),
+	};
 }
 
 /** A prompt key the device proved it holds, or undefined. */

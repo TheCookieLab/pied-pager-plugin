@@ -71,7 +71,7 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -98,6 +98,7 @@ The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the 
 - A run that finishes pages the registered devices whose `finished` is true, once: `apns-priority: 10`, `apns-collapse-id` = `fin-` and the hashed session id, `aps.badge` as above, `aps.thread-id` = `sessionId`, no category, and `pp: {sessionId, hostId}` so a tap opens the session. The title is the project "has an update" and the body the first sentence of the agent's last reply, or "Tap to see where it stands." with `pushPreview` off. The banner never says the work succeeded.
 - When open questions close, one quiet `{aps: {badge}}` at priority 5 follows a short burst of closes.
 - A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
+- The practice question (`practice: true`, below) pages like a question, with a banner of its own: "🍵 A practice question for you", the computer it came from and "Tea or coffee?", whatever `pushPreview` says, since none of it is the user's. Through the relay it is a `question` like any other.
 - An approval prompt pages only devices registered with `approvals: true`, and only those count it on their badge. Its banner may name the project and the tool; the prompt's detail lines are never in a push. Through the relay it is a `question` like any other: a kind, a badge and opaque ids, with a sealed preview for a device that sent a preview key.
 
 A run counts as finished when it settles after `finishBannerSeconds` or more (`config.json`, 30 by default, 0 for never), unless it was stopped from a device, the session is waiting on a question, or another run starts within 5 seconds. A run that continues by itself keeps its first start. A session that paged with a question in the last 5 seconds doesn't page again for finishing. Windows other than the leader hand their finishes to it over the agent socket.
@@ -126,12 +127,14 @@ A `PendingRequest` carries:
 - `toolCallId`;
 - `origin {hostId, hostName, sessionId, project, subagent}`;
 - `form` (fields, cards and context) and `defaults`. On OMP the form is parsed from the `ask` HTML with OMP's own parser. On Pi each question becomes a choice field (`select` false; the recommended option is the one `checked`; option descriptions are appended to the field's `context` as `• Label: description` lines) or a one-line text field, there are no cards, and the optional title is the form's only `context` line. A choice field's `select` is true for a `<select>`: a single select always checks an option (its first enabled one when the form marks none), so that check is not a recommendation, and an option whose value is empty is a "choose one" placeholder;
+- `practice: true` on the practice question `/pager try` sends, and on nothing else. It is a question like any other (one choice field, a `context` line that says what it is, the usual answer and receipt), with a session id of its own (`practice-…`) that is no session's, the project `Practice` and no `expiresAt`: the computer closes it as `expired` after 5 minutes. No agent asked it and none reads the answer. A device labels it as practice and keeps it out of its history and counts; a device that doesn't know the field shows an ordinary question;
 - `createdAt`, `expiresAt` (null when OMP's `ask.timeout` is 0, and always null on Pi) and `state`;
 - `closedAt` and `acceptedBy` once it is closed.
 
 Lifecycle:
 
 - One open question per session. A new `ask` supersedes the open one. (Approval prompts are requests of their own; see [Approvals](#approvals).)
+- A practice question never supersedes or continues anything, and a session's questions leave it alone. A second `/pager try` supersedes the first.
 - If the same session asks again within 15 minutes of a cancelled or interrupted ask, it continues that request. The same form keeps its revision, so a draft on the phone still fits. A changed form gets the next revision.
 - Answering in the terminal closes the request as `accepted` with `acceptedBy {kind: "local", timedOut}`. A device answer closes the terminal dialog, and the model gets the same result text the terminal answer would have produced (on OMP, exactly what OMP's own `ask` returns; on Pi, the same `User answers:` JSON shape).
 
@@ -223,7 +226,7 @@ Capability `prompts`. A prompt has the full power of one typed at the keyboard: 
 2. The device was allowed at the computer by name: `/pager allow <device>`. A name that fits more than one paired device allows none; the command lists them as `Name (id start)` and that label picks one. `/pager disallow` takes it back. Pairing again drops it.
 3. The device registered a second key, its prompt key, with `POST /v1/prompt-key` `{publicKey, proof}` (the proof is the key's own signature over the prompt key proof string). On iPhone it lives in the Secure Enclave and signs only after Face ID or Touch ID. Registering a different key than the one stored drops the device's allowance, so a swapped key needs `/pager allow` again.
 
-`PromptingStatus` is `{on, allowed, keyRegistered}` for the calling device. `POST /v1/prompt-key` answers with it, the stream's snapshot carries it, and a `prompting` event says when it changes.
+`PromptingStatus` is `{on, allowed, keyRegistered, label}` for the calling device. `POST /v1/prompt-key` answers with it, the stream's snapshot carries it, and a `prompting` event says when it changes. `label` is what `/pager allow` calls the device on this computer: its name, or `Name (id start)` while another paired device shares the name, so the app can show a command that picks this device and no other. Hosts from before `/pager try` send no `label`; the app then writes `Name (first 8 of its id)` itself, which every host takes.
 
 `POST /v1/prompts` takes `{sessionId, text, deliverAs, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature:
 

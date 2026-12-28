@@ -467,6 +467,12 @@ export class HostState {
 		});
 	}
 
+	/** Whether a pairing code still waits to be used: false once a device paired with it, or it ran out or was cancelled. */
+	pairingCodeIsLive(code: string, now = Date.now()): boolean {
+		const codeHash = sha256Hex(`${this.config.hostId}:${normalizeCode(code)}`);
+		return this.liveOffers(now).some(offer => offer.codeHash === codeHash);
+	}
+
 	private liveOffers(now: number): PairingOfferRecord[] {
 		const offers = readJson<{ offers?: PairingOfferRecord[] }>(this.file("pairing.json"))?.offers ?? [];
 		return offers.filter(offer => Date.parse(offer.expiresAt) > now);

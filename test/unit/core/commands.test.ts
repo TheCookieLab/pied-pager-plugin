@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairingUrl, sinceDay } from "../../../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairedNextSteps, pairingUrl, sinceDay } from "../../../core/commands";
 import type { PagerBridge, PagerWindow } from "../../../core/commands";
 import { Follower } from "../../../core/follow";
 import { appendAudit } from "../../../core/prompts";
@@ -10,7 +10,8 @@ import type { WireFollow } from "../../../core/protocol";
 import { RequestBook } from "../../../core/requests";
 import type { HostState } from "../../../core/state";
 import { ompPagerUI } from "../../../omp/ui";
-import { FAST_TIMING, tempHome, testState, waitFor } from "../../helpers";
+import { practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, routeFix, routeOf } from "../../../core/practice";
+import { FAST_TIMING, tempHome, TestDevice, testState, waitFor } from "../../helpers";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -341,7 +342,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "follow ", "log", "update ", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "follow ", "log", "update ", "help"]);
 		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
 		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
 		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
@@ -351,6 +352,7 @@ describe("/pager", () => {
 		expect(pagerCompletions("push ", devices)!.map(item => item.value)).toEqual(["push setup ", "push test"]);
 		expect(pagerCompletions("push t", devices)!.map(item => item.value)).toEqual(["push test"]);
 		expect(pagerCompletions("pair c", devices)!.map(item => item.value)).toEqual(["pair cancel"]);
+		expect(pagerCompletions("try ", devices)!.map(item => item.value)).toEqual(["try cancel"]);
 		expect(pagerCompletions("re", devices)!.map(item => item.label)).toEqual(["revoke <name>"]);
 		expect(pagerCompletions("x", devices)).toBeNull();
 		expect(pagerCompletions("revoke ", devices)!.map(item => item.value)).toEqual(["revoke David's iPhone", "revoke Watch"]);
@@ -431,6 +433,226 @@ describe("/pager", () => {
 		urls = [];
 		await commands.run("listen 192.168.1.5", ui.ctx);
 		expect(set).toEqual(["lan", "192.168.1.5", "192.168.1.5"]);
+	});
+});
+
+describe("/pager pair, what comes next", () => {
+	async function pairWith(names: [deviceId: string, name: string][], redeemer: "panel" | "companion" = "panel") {
+		const { state, commands } = await setup();
+		for (const [deviceId, name] of names.slice(1)) state.addDevice({ deviceId, name, publicKey: "k", pairedAt: new Date(Date.now() - 60_000).toISOString() });
+		const ui = fakeUi();
+		await commands.run("pair", ui.ctx);
+		const code = ui.widgets.get("pied-pager-pair")!.find(line => line.startsWith("Or enter code"))!.split(" ")[3]!;
+		const [deviceId, name] = names[0]!;
+		// A companion pairs with a code its iPhone asked the computer for, never the one on the panel.
+		redeem(state, redeemer === "panel" ? code : state.createPairingCode().code, deviceId, name);
+		const note = await waitFor(() => ui.notes.find(found => found.text.includes("Pied Pager is paired with")));
+		return { state, note: note.text.split("\n") };
+	}
+
+	test("the terminal offers the practice question and, apart from it, the one optional command that allows prompts", async () => {
+		const { state, note } = await pairWith([["phone-0001", "David's iPhone"]]);
+		expect(note.slice(1)).toEqual([
+			"",
+			'Try it: /pager try sends a practice question ("Tea or coffee?") to answer there.',
+			"",
+			"Optional: to send follow-up prompts from David's iPhone too, run",
+			"  /pager allow David's iPhone",
+		]);
+		// Pairing gave it nothing more: prompts still take the command.
+		expect(state.devices()[0]!.prompts).toBeUndefined();
+		expect(state.promptsOn()).toBe(false);
+	});
+
+	test("two devices of one name get the label /pager allow can tell apart", async () => {
+		const { note } = await pairWith([
+			["aaaa1111-0000", "iPhone"],
+			["bbbb2222-0000", "iPhone"],
+		]);
+		expect(note.at(-1)).toBe("  /pager allow iPhone (aaaa1111)");
+	});
+
+	test("a Watch that paired through its iPhone is not offered prompts", async () => {
+		const { note } = await pairWith([["watch-0001", "David's Watch"]], "companion");
+		expect(note.join("\n")).toContain("/pager try");
+		expect(note.join("\n")).not.toContain("/pager allow");
+	});
+
+	test("without a device to name, only the practice question is offered", () => {
+		expect(pairedNextSteps()).toEqual(["", 'Try it: /pager try sends a practice question ("Tea or coffee?") to answer there.']);
+	});
+});
+
+describe("/pager try", () => {
+	/** A window with one paired iPhone that can sign answers, and a bridge that says where it listens. */
+	async function practice(urls = ["https://100.101.1.2:47474"], note?: string) {
+		const state = await testState();
+		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
+		const bridge: PagerBridge = { ...fakeBridge(), urls: () => urls, status: () => ({ role: "leader", urls, ...(note ? { note } : {}) }) };
+		const commands = new PagerCommands(state, book, bridge, FAST_TIMING);
+		cleanup.push(() => commands.dispose());
+		const phone = await TestDevice.create("David's iPhone");
+		const pair = (device: TestDevice) => {
+			state.addDevice({ deviceId: device.deviceId, name: device.name, publicKey: device.publicKey, pairedAt: new Date().toISOString() });
+			return state.devices().find(paired => paired.deviceId === device.deviceId)!;
+		};
+		const paired = pair(phone);
+		const ui = fakeUi();
+		const panel = () => ui.widgets.get("pied-pager-practice");
+		return { state, book, commands, phone, paired, pair, ui, panel };
+	}
+
+	test("with nothing paired it points at /pager pair", async () => {
+		const { commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("try", ui.ctx);
+		expect(ui.notes).toEqual([{ text: "📱 Nothing is paired yet, so there's nobody to ask. Run /pager pair, scan the code with your iPhone, then /pager try.", level: "warning" }]);
+		expect(ui.widgets.size).toBe(0);
+	});
+
+	test("when no device can reach this computer it says why, and asks nothing", async () => {
+		const { commands, book, ui } = await practice([], "Tailscale isn't running, so devices can't connect.");
+		await commands.run("try", ui.ctx);
+		expect(ui.notes[0]!.level).toBe("error");
+		expect(ui.notes[0]!.text).toContain("a practice question would go nowhere");
+		expect(ui.notes[0]!.text).toContain("Tailscale isn't running");
+		expect(book.open()).toEqual([]);
+	});
+
+	test("it asks on the usual path, marked as practice, and one accepted answer ends it", async () => {
+		const { commands, book, phone, paired, pair, ui, panel } = await practice();
+		await commands.run("try", ui.ctx);
+		const [request] = book.open();
+		expect(request).toMatchObject({ practice: true, revision: 1, expiresAt: null, origin: { project: "Practice", subagent: false } });
+		expect(request!.kind).toBeUndefined();
+		expect(request!.form.fields).toMatchObject([{ kind: "choice", question: "Tea or coffee?", other: false, options: [{ value: "tea", label: "Tea", checked: false }, { value: "coffee", label: "Coffee", checked: false }] }]);
+		expect(panel()![0]).toBe('🍵 A practice question is on its way to David\'s iPhone: "Tea or coffee?"');
+		expect(panel()!.join("\n")).toContain("Your agent never sees this one");
+		expect(panel()!.join("\n")).toContain("Press Esc or run /pager try cancel");
+		// Notifications aren't on for this phone, so no banner is promised.
+		expect(panel()!.join("\n")).toContain("No banner for this one");
+
+		// An answer that isn't one of the two leaves it open.
+		const wrong = await book.submit(await phone.submission(request!.requestId, 1, { drink: "water" }), paired);
+		expect(wrong).toMatchObject({ status: "rejected", reason: "invalid_answer" });
+		expect(book.open()).toHaveLength(1);
+
+		const answer = await phone.submission(request!.requestId, 1, { drink: "coffee" }, "first");
+		const receipt = await book.submit(answer, paired);
+		expect(receipt).toMatchObject({ status: "accepted", acceptedBy: { kind: "device", deviceName: "David's iPhone" } });
+		expect(panel()).toBeUndefined();
+		expect(ui.inputs.size).toBe(0);
+		expect(ui.notes.map(note => note.text)).toEqual([practiceAnsweredMessage({ drink: "coffee" }, "David's iPhone", "tailscale")]);
+		expect(ui.notes[0]!.text).toStartWith("☕ Coffee it is, answered on David's iPhone.");
+
+		// A repeat of the same send gets the same receipt; a late answer from the Watch is turned away. Neither says a second thing.
+		expect(await book.submit(answer, paired)).toEqual(receipt);
+		const watch = await TestDevice.create("David's Watch");
+		const late = await book.submit(await watch.submission(request!.requestId, 1, { drink: "tea" }), pair(watch));
+		expect(late).toMatchObject({ status: "rejected", reason: "already_answered" });
+		expect(ui.notes).toHaveLength(1);
+		// Nothing about prompting changed along the way.
+		expect(paired.prompts).toBeUndefined();
+	});
+
+	test("it promises a banner only to a phone that turned notifications on", async () => {
+		const { state, commands, paired, ui, panel } = await practice();
+		state.setPush(paired.deviceId, { token: "ab".repeat(32), environment: "production", topic: "com.thecookielab.piedpager", relay: "ppr1.id.secret", updatedAt: "" });
+		await commands.run("try", ui.ctx);
+		expect(panel()!.join("\n")).toContain("A banner rings if Plus or its free preview is on. Either way it's waiting in the app, and answering there is free.");
+		// With this computer's own key, Plus has no say in it.
+		state.saveApns({ teamId: "TEAM123456", keyId: "KEY1234567", privateKey: "key" });
+		await commands.run("try", ui.ctx);
+		expect(panel()!.join("\n")).toContain("A banner is on its way too (this computer sends its own).");
+		expect(panel()!.join("\n")).not.toContain("Plus");
+	});
+
+	test("Esc, /pager try cancel and /pager close each put it away, and it takes no answer after", async () => {
+		const { commands, book, phone, paired, ui, panel } = await practice();
+		await commands.run("try cancel", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("No practice question is out");
+
+		await commands.run("try", ui.ctx);
+		const first = book.open()[0]!;
+		expect(ui.press("\x1b")).toBe(true);
+		expect(panel()).toBeUndefined();
+		expect(ui.notes.pop()!.text).toBe("👋 Practice question put away. /pager try sends another whenever you like.");
+		expect(book.get(first.requestId)!.state).toBe("cancelled");
+		expect(await book.submit(await phone.submission(first.requestId, 1, { drink: "tea" }), paired)).toMatchObject({ status: "rejected", reason: "cancelled" });
+		expect(ui.notes).toEqual([]);
+
+		await commands.run("try", ui.ctx);
+		await commands.run("try cancel", ui.ctx);
+		expect(book.open()).toEqual([]);
+		expect(ui.notes.pop()!.text).toContain("👋 Practice question put away");
+
+		await commands.run("try", ui.ctx);
+		await commands.run("close", ui.ctx);
+		expect(book.open()).toEqual([]);
+		expect(panel()).toBeUndefined();
+	});
+
+	test("trying again replaces the one that is out with a fresh question", async () => {
+		const { commands, book, ui, panel } = await practice();
+		await commands.run("try", ui.ctx);
+		const first = book.open()[0]!;
+		await commands.run("try", ui.ctx);
+		const open = book.open();
+		expect(open).toHaveLength(1);
+		expect(open[0]!.requestId).not.toBe(first.requestId);
+		expect(open[0]!.revision).toBe(1);
+		expect(book.get(first.requestId)!.state).toBe("superseded");
+		expect(panel()).toBeDefined();
+		expect(ui.notes).toEqual([]);
+	});
+
+	test("it never touches the question a session has open", async () => {
+		const { commands, book, ui } = await practice();
+		const asked = book.publish({ question: practiceQuestion(), toolCallId: "t", sessionId: "session-1", project: "api", subagent: false, expiresAt: null }, () => {});
+		await commands.run("try", ui.ctx);
+		await commands.run("try cancel", ui.ctx);
+		expect(book.open().map(request => request.requestId)).toEqual([asked.requestId]);
+	});
+
+	test("unanswered, it expires and says where to look, by what the computer listens on", async () => {
+		const { commands, book, ui, panel } = await practice(["https://192.168.1.5:47474"]);
+		await commands.run("try", ui.ctx);
+		const request = book.open()[0]!;
+		const note = await waitFor(() => ui.notes.find(found => found.text.startsWith("⌛")));
+		expect(note.level).toBe("warning");
+		expect(note.text).toBe(practiceUnansweredMessage(1, "local", []));
+		expect(note.text).toContain("put the phone on the same Wi-Fi");
+		expect(note.text).toContain("answering in the open app is free");
+		expect(book.get(request.requestId)!.state).toBe("expired");
+		expect(panel()).toBeUndefined();
+		expect(ui.inputs.size).toBe(0);
+	});
+
+	test("a closing window takes it down without a word", async () => {
+		const { commands, book, ui, panel } = await practice();
+		await commands.run("try", ui.ctx);
+		book.endAll();
+		expect(panel()).toBeUndefined();
+		expect(ui.notes).toEqual([]);
+		commands.dispose();
+	});
+
+	test("what the answer proved depends on where this computer listens", () => {
+		expect(routeOf(["https://100.101.1.2:47474"])).toBe("tailscale");
+		expect(routeOf(["https://192.168.1.5:47474"])).toBe("local");
+		expect(routeOf(["https://100.101.1.2:47474", "https://192.168.1.5:47474"])).toBe("both");
+		expect(routeOf(["https://127.0.0.1:47474"])).toBe("this_computer");
+		expect(practiceAnsweredMessage({ drink: "tea" }, "Watch", "tailscale")).toBe(
+			"🍵 Tea it is, answered on Watch. That's the whole trip: this computer asked, your answer came back, and it counted once.\n\nReal questions travel the same way. It came over Tailscale, so it works wherever that device has Tailscale on.",
+		);
+		expect(practiceAnsweredMessage({ drink: "tea" }, "Watch", "local")).toContain("/pager listen tailscale");
+		expect(practiceAnsweredMessage({ drink: "tea" }, "Watch", "both")).toContain("once more on cellular");
+		// The fix names the choice and leaves it to the user: nothing here switches networks.
+		for (const route of ["tailscale", "local", "both", "this_computer"] as const) expect(routeFix(route)).toMatch(/Tailscale/);
+		// What the computer already knows is wrong comes first.
+		expect(practiceUnansweredMessage(5, "this_computer", ["Tailscale isn't running, so only this computer can connect."])).toContain(
+			"It never showed in the app      The phone can't reach this computer. Tailscale isn't running, so only this computer can connect.",
+		);
 	});
 });
 
@@ -517,7 +739,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(14);
+		expect(rows.length).toBe(15);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});
