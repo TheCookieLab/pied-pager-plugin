@@ -950,6 +950,17 @@ export class PagerCommands {
 		return `a banner for runs of ${seconds} seconds or more · ${count(wanting, "device")} listening`;
 	}
 
+	/** One line on what a banner says, for `/pager push`. */
+	private previewLine(): string {
+		if (!this.state.config.pushPreview) return 'only that something needs you ("pushPreview" is false in config.json)';
+		if (this.state.apns()) return "the project, this computer and the question's first line";
+		const relayed = this.relayedDevices();
+		const sealed = relayed.filter(device => device.push?.previewKey).length;
+		if (sealed === 0) return "only that something needs you. To read the question right on the banner, turn on Show the question in banners in the app, under Computers › Notifications.";
+		const devices = sealed < relayed.length ? `${sealed} of ${count(relayed.length, "device")}` : count(sealed, "device");
+		return `the project, this computer and the question's first line, sealed so the relay can't read a word · ${devices}`;
+	}
+
 	/** Devices that can be paged through the relay, for computers without a key of their own. */
 	private relayedDevices() {
 		return this.state.devices().filter(device => device.push?.relay);
@@ -979,7 +990,7 @@ export class PagerCommands {
 				),
 			);
 		}
-		if (this.canPush()) lines.push("", `Finished runs: ${this.finishLine()}`);
+		if (this.canPush()) lines.push("", `What banners say: ${this.previewLine()}`, `Finished runs: ${this.finishLine()}`);
 		if (!this.canPush()) {
 			lines.push(
 				"",

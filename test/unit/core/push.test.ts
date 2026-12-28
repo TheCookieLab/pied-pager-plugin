@@ -3,7 +3,8 @@ import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { permissionPrompt } from "../../../core/permission";
 import { approvalAlert, badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
 import { FORM, testState, waitFor } from "../../helpers";
-import { CREDENTIALS, fakeSender, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
+import { openPreview, PREVIEW_SEALED_LENGTH } from "../../../core/preview";
+import { CREDENTIALS, fakeSender, PREVIEW_KEY_B64, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
 
 const FAST = 10;
 /** That many requests open, none of them an approval prompt. */
@@ -311,6 +312,89 @@ describe("push relay", () => {
 			throw new TypeError("fetch failed");
 		}) as unknown as typeof fetch);
 		expect((await down.send({ ...TARGET, relay: RELAY }, badgeMessage(0))).ok).toBe(false);
+	});
+
+	/** Everything someone holding a relay request could read: its plain fields, and the sealed preview's raw bytes. */
+	function readable({ preview, ...plain }: Record<string, unknown>): string {
+		return `${JSON.stringify(plain)}\n${Buffer.from(String(preview ?? ""), "base64url").toString("latin1")}`;
+	}
+
+	test("for a device with a preview key, the question's banner rides along sealed, and the relay still reads none of it", () => {
+		const message = { ...questionMessage(request(), 2, true), hostId: "host" };
+		const relayed = relayRequest(message, PREVIEW_KEY_B64);
+		expect(relayed).toEqual({
+			kind: "question",
+			badge: 2,
+			requestId: request().requestId,
+			hostId: "host",
+			sumBadges: true,
+			threadId: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+			preview: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
+		});
+		expect(relayed.preview).toHaveLength(PREVIEW_SEALED_LENGTH);
+		expect(readable(relayed)).not.toMatch(/database|pied-pager|Studio Mac/);
+		// The device reads exactly what a computer with its own APNs key would have sent.
+		const opened = openPreview(relayed.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "question", id: request().requestId });
+		expect(opened).toEqual(message.payload.aps.alert!);
+		expect(opened!.body).toBe("Which database? (+1 more)");
+	});
+
+	test("finish and test banners are sealed the same way, each for its own banner", () => {
+		const finish = relayRequest({ ...finishedMessage(FINISH, HOST, 1, true), hostId: "host" }, PREVIEW_KEY_B64);
+		expect(readable(finish)).not.toMatch(/pied-pager|Studio Mac|login/);
+		expect(openPreview(finish.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "finished", id: finish.sessionRef as string })).toEqual({
+			title: "pied-pager has an update",
+			subtitle: "On Studio Mac",
+			body: "Fixed the login bug.",
+		});
+		expect(openPreview(finish.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "question", id: finish.sessionRef as string })).toBeUndefined();
+
+		const tested = relayRequest({ ...testMessage("Studio Mac", 1, true), hostId: "host" }, PREVIEW_KEY_B64);
+		expect(readable(tested)).not.toContain("Studio Mac");
+		expect(openPreview(tested.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "test", id: "" })?.subtitle).toBe("From Studio Mac");
+	});
+
+	test("an approval's sealed banner names the tool, never what it is about to do", () => {
+		const prompt = approval();
+		const relayed = relayRequest({ ...questionMessage(prompt, 1, true), hostId: "host" }, PREVIEW_KEY_B64);
+		const opened = openPreview(relayed.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "question", id: prompt.requestId })!;
+		expect(opened.body).toContain("bash");
+		expect(JSON.stringify(opened)).not.toMatch(/rm -rf|Command/);
+	});
+
+	test("nothing is sealed without a key, with previews off, or for a badge", () => {
+		const question = { ...questionMessage(request(), 2, true), hostId: "host" };
+		expect(relayRequest(question)).not.toHaveProperty("preview");
+		expect(relayRequest(question, "not a key")).not.toHaveProperty("preview");
+		expect(relayRequest({ ...questionMessage(request(), 2, false), hostId: "host" }, PREVIEW_KEY_B64)).not.toHaveProperty("preview");
+		expect(relayRequest({ ...finishedMessage(FINISH, HOST, 1, false), hostId: "host" }, PREVIEW_KEY_B64)).not.toHaveProperty("preview");
+		expect(relayRequest({ ...testMessage("Studio Mac", 1), hostId: "host" }, PREVIEW_KEY_B64)).not.toHaveProperty("preview");
+		expect(relayRequest({ ...badgeMessage(1), hostId: "host", preview: true }, PREVIEW_KEY_B64)).toEqual({ kind: "badge", badge: 1, hostId: "host", sumBadges: true });
+	});
+
+	test("the relay client seals with the key of the device it is paging", async () => {
+		const relay = fakeRelay();
+		const question = { ...questionMessage(request(), 1, true), hostId: "host" };
+		await relay.client.send({ ...TARGET, relay: RELAY, previewKey: PREVIEW_KEY_B64 }, question);
+		await relay.client.send({ ...TARGET, relay: RELAY }, question);
+		expect(openPreview(relay.seen[0]!.body.preview, PREVIEW_KEY_B64, { hostId: "host", kind: "question", id: request().requestId })?.title).toContain("pied-pager");
+		expect(relay.seen[1]!.body).not.toHaveProperty("preview");
+	});
+
+	test("pushPreview off on the computer seals nothing, the test banner included", async () => {
+		for (const pushPreview of [true, false]) {
+			const state = await testState();
+			(state.config as { pushPreview: boolean }).pushPreview = pushPreview;
+			state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
+			state.setPush("phone-0001", { ...TARGET, relay: RELAY, previewKey: PREVIEW_KEY_B64 });
+			const fake = fakeSender();
+			const notifier = new PushNotifier(state, fake.factory);
+			cleanup.push(() => notifier.stop());
+			notifier.opened(request(), open(1), true);
+			await notifier.test(open(1));
+			await waitFor(() => fake.sent.length === 2);
+			for (const { target, message } of fake.sent) expect("preview" in relayRequest(message, target.previewKey)).toBe(pushPreview);
+		}
 	});
 
 	test("unpairing a device zeroes this computer's share of its relay badge, and nobody else's", async () => {

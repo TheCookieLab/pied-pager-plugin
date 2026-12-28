@@ -38,6 +38,7 @@ import {
 	type TurnsResponse,
 	type WireSession,
 } from "./protocol";
+import { PREVIEW_KEY } from "./preview";
 import { type DeliveryReport, type OpenCounts, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
 import { type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
@@ -70,7 +71,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -862,9 +863,10 @@ export class Hub {
 		} catch {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const { token, environment, topic, relay, approvals, finished } = registration;
+		const { token, environment, topic, relay, approvals, finished, previewKey } = registration;
 		if (
 			(relay !== undefined && (typeof relay !== "string" || !RELAY_CREDENTIAL.test(relay))) ||
+			(previewKey !== undefined && (typeof previewKey !== "string" || !PREVIEW_KEY.test(previewKey))) ||
 			(finished !== undefined && typeof finished !== "boolean") ||
 			typeof token !== "string" ||
 			!/^([0-9A-Fa-f]{64,200})?$/.test(token) ||
@@ -875,7 +877,7 @@ export class Hub {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
 		const push = token
-			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), ...(approvals === true ? { approvals: true } : {}), finished: finished === true, updatedAt: new Date().toISOString() }
+			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), ...(approvals === true ? { approvals: true } : {}), finished: finished === true, ...(previewKey ? { previewKey } : {}), updatedAt: new Date().toISOString() }
 			: undefined;
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
 		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;

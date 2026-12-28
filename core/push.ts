@@ -6,11 +6,13 @@
  *   "provider token") signed by the `.p8` key.
  * - Otherwise through Pied Pager's push relay, with the credential the app got there. The relay holds
  *   the App Store app's key and checks the subscription. It gets only the badge and opaque ids, never
- *   the question, the project or this computer's name, so relayed banners say just that something waits,
- *   or that a session has an update.
+ *   the question, the project or this computer's name in a form it can read. For a device that sent a
+ *   preview key, the banner's words ride along sealed (`./preview`), and the app's notification extension
+ *   opens them. Without one, relayed banners say just that something waits, or that a session has an update.
  */
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import * as http2 from "node:http2";
+import { clipName, sealPreview } from "./preview";
 import type { PendingRequest } from "./protocol";
 import type { SessionFinish } from "./sessions";
 import type { ApnsCredentials, HostState, PairedDevice, PushRegistration } from "./state";
@@ -64,6 +66,11 @@ export interface ApnsMessage {
 	urgent: boolean;
 	/** The computer sending it. The relay keeps each computer's count and sends the device their sum. */
 	hostId?: string;
+	/**
+	 * The alert's words may go through the relay sealed, for a device that sent a preview key. False when
+	 * `pushPreview` is off: the relay's own words are all that device sees then.
+	 */
+	preview?: boolean;
 }
 
 export type PushResult = { ok: true } | { ok: false; status: number; reason: string };
@@ -212,8 +219,21 @@ function opaque(text: string): string {
 	return createHash("sha256").update(text).digest("base64url").slice(0, 22);
 }
 
-/** The relay's push request for a message: only its kind, the badge and opaque ids. */
-export function relayRequest(message: ApnsMessage): Record<string, unknown> {
+/**
+ * The relay's push request for a message: only its kind, the badge and opaque ids. With the device's
+ * `previewKey`, the alert's words are added sealed, which the relay passes on without being able to read.
+ */
+export function relayRequest(message: ApnsMessage, previewKey?: string): Record<string, unknown> {
+	const request = plainRelayRequest(message);
+	const { alert } = message.payload.aps;
+	const { kind, hostId } = request;
+	if (!previewKey || !message.preview || !alert || typeof hostId !== "string" || (kind !== "question" && kind !== "finished" && kind !== "test")) return request;
+	const id = kind === "question" ? (request.requestId as string) : kind === "finished" ? (request.sessionRef as string) : "";
+	const preview = sealPreview(alert, previewKey, { hostId, kind, id });
+	return preview ? { ...request, preview } : request;
+}
+
+function plainRelayRequest(message: ApnsMessage): Record<string, unknown> {
 	const { aps, pp } = message.payload;
 	// Each computer knows only its own open questions, so the relay adds the counts up per computer.
 	// `sumBadges` tells the relay this plugin names itself on badge-only pushes too, so its counts can be summed.
@@ -247,7 +267,7 @@ export class RelayClient implements PushSender {
 			const res = await this.fetcher(`${this.baseUrl.replace(/\/$/, "")}/v1/pushes`, {
 				method: "POST",
 				headers: { authorization: `Bearer ${target.relay}`, "content-type": "application/json" },
-				body: JSON.stringify(relayRequest(message)),
+				body: JSON.stringify(relayRequest(message, target.previewKey)),
 				signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
 			});
 			if (res.ok) return { ok: true };
@@ -328,11 +348,17 @@ function pickFor(requestId: string, count: number): number {
 
 /** The banner for a new question. With `preview` off it says only that a question is waiting. */
 export function questionAlert(request: PendingRequest, preview: boolean, pick = pickFor(request.requestId, TITLES.length)): ApnsAlert {
-	const project = request.origin.project || "Your agent";
+	const project = clipName(request.origin.project) || "Your agent";
 	const title = TITLES[pick % TITLES.length]!(project);
-	const subtitle = request.origin.subagent ? `A helper agent on ${request.origin.hostName}` : `On ${request.origin.hostName}`;
+	const subtitle = where(request);
 	if (!preview) return { title, subtitle, body: "Something needs your call. Tap to answer from right here." };
 	return { title, subtitle, body: headline(request.form) || "Tap to see what it's asking." };
+}
+
+/** Which computer a request's banner is from, and whether a helper agent asked. */
+function where(request: PendingRequest): string {
+	const hostName = clipName(request.origin.hostName);
+	return request.origin.subagent ? `A helper agent on ${hostName}` : `On ${hostName}`;
 }
 
 /** The same one line the app's list shows for a form (`Wire.Form.headline`), so banner and card agree. */
@@ -354,8 +380,8 @@ function headline(form: PendingRequest["form"]): string {
  * tool is about to do (the command, the paths) is only ever read over the direct connection, in the app.
  */
 export function approvalAlert(request: PendingRequest, preview: boolean): ApnsAlert {
-	const project = request.origin.project || "Your agent";
-	const subtitle = request.origin.subagent ? `A helper agent on ${request.origin.hostName}` : `On ${request.origin.hostName}`;
+	const project = clipName(request.origin.project) || "Your agent";
+	const subtitle = where(request);
 	const tool = oneLine(request.permission?.tool ?? "");
 	const body = preview && tool ? clip(`It wants to use ${tool}. Tap to see exactly what, then make the call.`) : "Something needs your call. Tap to answer from right here.";
 	return { title: `✋ ${project} is waiting for your OK`, subtitle, body };
@@ -375,6 +401,7 @@ export function questionMessage(request: PendingRequest, badge: number, preview:
 		},
 		collapseId: request.requestId,
 		urgent: true,
+		preview,
 	};
 }
 
@@ -388,8 +415,8 @@ export function finishedMessage(finish: SessionFinish, host: { hostId: string; h
 		payload: {
 			aps: {
 				alert: {
-					title: `${finish.project || "Your session"} has an update`,
-					subtitle: `On ${host.hostName}`,
+					title: `${clipName(finish.project) || "Your session"} has an update`,
+					subtitle: `On ${clipName(host.hostName)}`,
 					body: said || "Tap to see where it stands.",
 				},
 				badge,
@@ -401,16 +428,17 @@ export function finishedMessage(finish: SessionFinish, host: { hostId: string; h
 		// A session's later finish replaces its earlier one.
 		collapseId: `fin-${opaque(finish.sessionId)}`,
 		urgent: true,
+		preview,
 	};
 }
 
-export function testMessage(hostName: string, badge: number): ApnsMessage {
+export function testMessage(hostName: string, badge: number, preview = false): ApnsMessage {
 	return {
 		payload: {
 			aps: {
 				alert: {
 					title: "🎵 Testing, testing… 1, 2, 3",
-					subtitle: `From ${hostName}`,
+					subtitle: `From ${clipName(hostName)}`,
 					body: "Pied Pager is piping hot. When your agent has a question, it lands right here.",
 				},
 				badge,
@@ -418,6 +446,7 @@ export function testMessage(hostName: string, badge: number): ApnsMessage {
 			},
 		},
 		urgent: true,
+		preview,
 	};
 }
 
@@ -521,7 +550,7 @@ export class PushNotifier {
 
 	/** Page every registered device with a test banner. */
 	test(open: OpenCounts): Promise<DeliveryReport[]> {
-		return this.deliver(device => testMessage(this.state.config.hostName, badgeFor(device, open)));
+		return this.deliver(device => testMessage(this.state.config.hostName, badgeFor(device, open), this.state.config.pushPreview));
 	}
 
 	/**

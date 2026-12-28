@@ -372,7 +372,7 @@ export interface HostInfo {
 	remoteApprovals: boolean;
 	/**
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
-	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`), `approvals` (exactly when `remoteApprovals` is true). Older
+	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`), `previews` (`POST /v1/push-token` takes a `previewKey`), `approvals` (exactly when `remoteApprovals` is true). Older
 	 * hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
@@ -419,6 +419,11 @@ export interface PushTokenRequest {
 	approvals?: boolean;
 	/** Also page this device when a run finishes. Left out means no: the app is too old to open that banner. */
 	finished?: boolean;
+	/**
+	 * Capability "previews": base64 of 32 random bytes the device made for this pairing. With it, banners sent
+	 * through the relay carry their words sealed for this device. Left out, the computer forgets any key it held.
+	 */
+	previewKey?: string;
 }
 
 export interface PushTokenResponse {

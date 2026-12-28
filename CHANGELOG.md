@@ -5,6 +5,7 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 ## Unreleased
 
 - Someone else on your network can no longer spoil a pairing code by sending wrong ones. Wrong codes now slow down only the device that sends them: ten in a minute, and it waits out the rest of the minute.
+- Banners from the App Store app can show the question. Until now a banner sent through Pied Pager's relay said only that something needs your call, because the relay must never read your questions. Now this computer seals the banner's words (the project, this computer and the question's first line, or a finished run's last words) with a key that only it and your iPhone hold; the relay passes the sealed text along and your iPhone opens it. It needs an app version with **Show the question in banners** (Computers › Notifications), which also turns it off per device. `"pushPreview": false` in `config.json` turns it off for this computer, and `/pager push` shows what banners say. `/pager push test` names this computer in its banner when it works.
 
 ## 0.9.0 - 2026-12-24
 

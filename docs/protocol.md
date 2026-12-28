@@ -10,7 +10,7 @@ How a paired iPhone or Apple Watch talks to the Pied Pager plugin running in Oh 
 - Devices connect directly over HTTPS. By default (`listen: "auto"`) the leader listens on the computer's Tailscale address, and on loopback only when Tailscale is not running. `"lan"` listens on every interface, `"tailscale"` only on Tailscale, `"loopback"` only on this computer, and an IP address on that address. `/pager listen` changes the setting from any window: the leader checks it, and the computer's addresses, every 2 seconds, reopens the device port when the addresses to bind changed, and sends followers `{"type":"urls"}` with where devices reach it now. A new leader reads the setting from disk, not from when its window started.
 - The host serves a self-signed TLS certificate made from its signing key. Devices trust the certificate only when it carries the host key: during pairing they check it against the key fingerprint in the offer, and afterwards against the full key they pinned. The certificate's name, dates and issuer are not checked, so it works on Tailscale and LAN addresses alike. Devices refuse plain HTTP.
 
-State lives in `~/.pied-pager` (0700), or in `~/.omp/pied-pager` on hosts set up before Pi support, or in `$PIED_PAGER_HOME` (this is `<home>` above): `config.json`, `host-key.json` (0600), `devices.json` (0600, with each device's push token and relay credential), `pairing.json` (0600, code hashes only), `agent-token` (0600) and, once push is set up, `apns.json` (0600). `sessions/` (0700) keeps one file per session (0600): its title, state, summary and newest ten turns, deleted 30 days after its last activity, plus `budget.json`, the day's count of summary calls.
+State lives in `~/.pied-pager` (0700), or in `~/.omp/pied-pager` on hosts set up before Pi support, or in `$PIED_PAGER_HOME` (this is `<home>` above): `config.json`, `host-key.json` (0600), `devices.json` (0600, with each device's push token, relay credential and preview key), `pairing.json` (0600, code hashes only), `agent-token` (0600) and, once push is set up, `apns.json` (0600). `sessions/` (0700) keeps one file per session (0600): its title, state, summary and newest ten turns, deleted 30 days after its last activity, plus `budget.json`, the day's count of summary calls.
 
 ## Keys and signatures
 
@@ -70,7 +70,7 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -89,7 +89,7 @@ Comment pings (`: ping`) arrive every 15 seconds.
 
 ## Push
 
-A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, finished?, approvals?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, and whether it wants a banner when a run finishes. An app that shows approval prompts adds `approvals: true`. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
+A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, relay?, finished?, approvals?, previewKey?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, its push relay credential when it has one, and whether it wants a banner when a run finishes. An app that shows approval prompts adds `approvals: true`. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
 
 The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the key in `apns.json`:
 
@@ -97,11 +97,24 @@ The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the 
 - A run that finishes pages the registered devices whose `finished` is true, once: `apns-priority: 10`, `apns-collapse-id` = `fin-` and the hashed session id, `aps.badge` as above, `aps.thread-id` = `sessionId`, no category, and `pp: {sessionId, hostId}` so a tap opens the session. The title is the project "has an update" and the body the first sentence of the agent's last reply, or "Tap to see where it stands." with `pushPreview` off. The banner never says the work succeeded.
 - When open questions close, one quiet `{aps: {badge}}` at priority 5 follows a short burst of closes.
 - A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
-- An approval prompt pages only devices registered with `approvals: true`, and only those count it on their badge. Its banner may name the project and the tool; the prompt's detail lines are never in a push. Through the relay it is a `question` like any other: a kind, a badge and opaque ids.
+- An approval prompt pages only devices registered with `approvals: true`, and only those count it on their badge. Its banner may name the project and the tool; the prompt's detail lines are never in a push. Through the relay it is a `question` like any other: a kind, a badge and opaque ids, with a sealed preview for a device that sent a preview key.
 
 A run counts as finished when it settles after `finishBannerSeconds` or more (`config.json`, 30 by default, 0 for never), unless it was stopped from a device, the session is waiting on a question, or another run starts within 5 seconds. A run that continues by itself keeps its first start. A session that paged with a question in the last 5 seconds doesn't page again for finishing. Windows other than the leader hand their finishes to it over the agent socket.
 
-Without an APNs key the leader sends through the push relay, which gets only `{kind, badge, hostId, sumBadges}` with `requestId` and `threadId` for a question, or `sessionRef` and `threadId` for a finish (`kind: "finished"`). `sessionRef` is the first 22 characters of the base64url SHA-256 of the session id: the banner carries it as `pp: {sessionRef, hostId}`, and the device finds the session by hashing the ids it knows on that computer.
+Without an APNs key the leader sends through the push relay, which gets only `{kind, badge, hostId, sumBadges}` with `requestId` and `threadId` for a question, or `sessionRef` and `threadId` for a finish (`kind: "finished"`), and for a device with a preview key, `preview` (below). `sessionRef` is the first 22 characters of the base64url SHA-256 of the session id: the banner carries it as `pp: {sessionRef, hostId}`, and the device finds the session by hashing the ids it knows on that computer.
+
+### Banner previews
+
+Capability `previews`. The relay must not be able to read a question, so by itself a relayed banner says only that something is waiting. A device that wants the real words adds `previewKey` to its push registration: standard base64 of 32 random bytes it made for this pairing. Anything else is refused with 400. A registration without one makes the computer forget the key it held, which is how a device turns previews off. The key crosses only the direct connection and is kept with the push registration; pairing again drops it.
+
+For such a device, and unless `pushPreview` is off, each relayed question, finish and test banner carries `preview`: the alert a computer with its own key would have sent, sealed.
+
+- Plaintext: UTF-8 JSON `{"v":1,"title":…,"subtitle":…,"body":…}` (`subtitle` may be missing), followed by spaces up to exactly 1,024 bytes. Words too long for that lose the end of `body`. Project and computer names are cut to 60 characters.
+- Cipher: AES-256-GCM with a random 12-byte nonce.
+- Associated data: `PP1-preview\n{hostId}\n{kind}\n{id}`, where `kind` is `question`, `finished` or `test`, and `id` is the `requestId`, the `sessionRef`, or empty for a test. A preview opens only on the banner it was made for.
+- On the wire: base64url without padding of `nonce || ciphertext || tag`, always 1,403 characters.
+
+The relay adds `mutable-content` and passes the text on as `pp.preview` (a test banner gets `pp: {hostId, preview}`). On iPhone and iPad a notification service extension looks up the key for `pp.hostId`, opens the preview and sets the banner's title, subtitle and body; the Watch mirrors the result. If it can't (no key, the phone not unlocked since it started, an app from before previews), the relay's own words show. An approval prompt's preview names the project and the tool, like its banner from a computer with its own key; the prompt's detail lines are never in it.
 
 ## Requests
 

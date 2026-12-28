@@ -63,7 +63,7 @@ Your phone should chime with "🎵 Testing, testing… 1, 2, 3". Then lock it an
 
 ## Good to know
 
-- **What the banner says:** the project, the computer, and the question's first line, the same line the app's list shows. To keep questions off Apple's servers and your lock screen, set `"pushPreview": false` in `config.json` in that same home; banners then just say something needs your call.
+- **What the banner says:** the project, the computer, and the question's first line, the same line the app's list shows. With your own key those words go to Apple as they are; only banners sent through Pied Pager's relay are sealed for your iPhone. To keep questions off Apple's servers and your lock screen, set `"pushPreview": false` in `config.json` in that same home; banners then just say something needs your call.
 - **Badge:** each computer sends the number of questions open on it. With several computers, the app corrects the total when you open it.
 - **Sandbox or production:** the app tells your computer which APNs environment to use from how it was signed, so a Release build installed from Xcode still pages through the sandbox, and TestFlight or App Store builds use production.
 - **Answered elsewhere:** when you answer in the terminal or another device, the badge updates quietly, without a sound.

@@ -86,6 +86,11 @@ export interface PushRegistration {
 	approvals?: boolean;
 	/** The device wants a banner when a run finishes. Apps from before those never say so, and get none. */
 	finished?: boolean;
+	/**
+	 * The key (base64, 32 bytes) the device made for this pairing, so banners that go through the relay can
+	 * carry their words sealed (`./preview`). Only this computer and that device hold it.
+	 */
+	previewKey?: string;
 	updatedAt: string;
 }
 

@@ -123,7 +123,7 @@ If you run Oh My Pi with approvals on (`tools.approvalMode` set to `always-ask`,
 Pied Pager only mirrors. It never adds a prompt, never hides one, and keeps no list of commands: what needs approval is Oh My Pi's call, set in Oh My Pi. In the default mode (`yolo`) nothing asks, so nothing reaches your devices. Prompts Oh My Pi lets only the terminal answer (a provider's safety check, a restricted folder) stay in the terminal.
 
 - Needs Oh My Pi 19.4.3 or newer. Pi has no approval prompts of its own.
-- The prompt's text goes straight to your paired devices, never through Pied Pager's relay; a banner says only that something is waiting (with your own APNs key it may name the project and the tool).
+- The prompt's text goes straight to your paired devices, never through Pied Pager's relay; a banner says only that something is waiting, or names the project and the tool (with your own APNs key, or [sealed](#push-banners) for the App Store app).
 - Each approval answered from a device lands in `/pager log` and `audit.jsonl`: the tool and the choice, never the command.
 - Answering approvals in the app is part of Pied Pager Plus. Without it the prompt simply stays in your terminal.
 
@@ -186,7 +186,7 @@ The rest of the settings live in `config.json` in Pied Pager's home: `~/.pied-pa
 | `port` | `47474` | The device port. Windows coordinate on the next port, on loopback only. |
 | `hostName` | computer name | The name devices show. |
 | `answerWindowSeconds` | `0` | OMP only: used when OMP's `ask.timeout` cannot be read. Pi's `ask` waits for as long as it takes. |
-| `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call. |
+| `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call, and seals nothing for the relay. |
 | `finishBannerSeconds` | `30` | How long a run must take to be worth a banner when it finishes. `0` turns these banners off for this computer. |
 
 Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
@@ -207,7 +207,7 @@ Tailscale is the recommended way, because it also works away from home. Either w
 
 This computer pages your iPhone (and, through it, your Apple Watch) when a question arrives, even with the app closed, and keeps the app badge at the number of open questions. Two ways:
 
-- **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. Relayed banners carry only the badge and opaque ids, never the question, the project or this computer's name, so they say just that something needs your call. What the relay keeps is in the [privacy policy](https://piedpager.com/privacy). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
+- **App Store app:** nothing to set up here. When you allow notifications, the app signs up with Pied Pager's push relay (part of Pied Pager Plus) and hands this computer a relay credential. The relay gets only the badge and opaque ids, never the question, the project or this computer's name in a form it can read. For the banner to show the question anyway, this computer seals the banner's words with a key your iPhone made for this pairing and sent here directly (AES-256-GCM, every sealed banner the same size); the relay passes the sealed text along, and the app opens it on your iPhone. The app's **Show the question in banners** switch (Computers › Notifications) and `pushPreview` here turn that off, and then a relayed banner says just that something needs your call. What the relay keeps is in the [privacy policy](https://piedpager.com/privacy). `PIED_PAGER_RELAY_URL` points the plugin at another relay, such as staging.
 - **Building from source:** this computer talks to Apple Push Notification service directly with your own Apple Developer key, and banners preview the question. Setup takes three steps: see [docs/push-setup.md](docs/push-setup.md). A computer with its own key always uses it.
 
 A session that finishes a run of 30 seconds or more sends a banner too, through the same two ways, and tapping it opens that session. It stays quiet when the session is waiting on a question, when you stopped the run from a device, or when more work starts within 5 seconds. Each device has its own switch: **When a session finishes**, under Computers › Notifications in the app.

@@ -9,7 +9,7 @@ import { ApnsClient, type ApnsMessage, type PushSender } from "../../core/push";
 import { RequestBook } from "../../core/requests";
 import type { HostState } from "../../core/state";
 import { FAST_TIMING, FORM, TestDevice, testState, waitFor } from "../helpers";
-import { CREDENTIALS, fakeSender, RELAY, stateWithDevice, TARGET, TOKEN } from "../push-fixtures";
+import { CREDENTIALS, fakeSender, PREVIEW_KEY_B64, RELAY, stateWithDevice, TARGET, TOKEN } from "../push-fixtures";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -200,6 +200,21 @@ describe("/pager push", () => {
 		expect(fake.sent[0]!.target.relay).toBe(RELAY);
 	});
 
+	test("says what banners say: sealed words for devices with a preview key, and how to get them otherwise", async () => {
+		const { state, pager } = await commands(fakeSender().factory);
+		const ui = fakeUi();
+		state.setPush("phone-0001", { ...TARGET, environment: "production", relay: RELAY });
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("What banners say: only that something needs you. To read the question right on the banner, turn on Show the question in banners");
+		state.setPush("phone-0001", { ...TARGET, environment: "production", relay: RELAY, previewKey: PREVIEW_KEY_B64 });
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("the question's first line, sealed so the relay can't read a word · 1 device");
+		expect(ui.notes.at(-1)!.text).not.toContain(PREVIEW_KEY_B64);
+		state.saveApns(CREDENTIALS);
+		await pager.run("push", ui.ctx);
+		expect(ui.notes.at(-1)!.text).toContain("What banners say: the project, this computer and the question's first line\n");
+	});
+
 	test("says which devices hear about finished runs, and when none can", async () => {
 		const { state, pager } = await commands(fakeSender().factory);
 		const ui = fakeUi();
@@ -241,6 +256,29 @@ describe("push relay through the hub", () => {
 		expect((await device.call(base, "POST", "/v1/push-token", body({ relay: "nope" }))).status).toBe(400);
 		expect((await device.call(base, "POST", "/v1/push-token", body())).body).toEqual({ registered: true, hostReady: false, via: null });
 		expect((await device.call(base, "POST", "/v1/push-token", body({ relay: RELAY }))).body).toEqual({ registered: true, hostReady: true, via: "relay" });
+		expect(state.device(device.deviceId)!.push?.relay).toBe(RELAY);
+	});
+
+	test("the hub says it takes preview keys, keeps a device's key with its registration, and forgets it when the device stops sending one", async () => {
+		const state = await testState();
+		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
+		const bridge = await Bridge.create(state, book, { pushSender: fakeSender().factory, timing: FAST_TIMING });
+		cleanup.push(() => bridge.stop());
+		await bridge.start();
+		const base = bridge.urls()[0]!;
+		const device = await TestDevice.create();
+		const { code } = state.createPairingCode();
+		expect((await device.pair(base, state.config.hostId, code)).status).toBe(200);
+		expect((await device.call(base, "GET", "/v1/host")).body.capabilities).toContain("previews");
+		const body = (extra = {}) => JSON.stringify({ token: TOKEN, environment: "production", topic: "com.thecookielab.piedpager", relay: RELAY, ...extra });
+		for (const previewKey of ["", "short", 7, Buffer.alloc(31).toString("base64"), Buffer.alloc(32).toString("base64url")]) {
+			expect((await device.call(base, "POST", "/v1/push-token", body({ previewKey }))).status).toBe(400);
+		}
+		expect((await device.call(base, "POST", "/v1/push-token", body({ previewKey: PREVIEW_KEY_B64 }))).body).toEqual({ registered: true, hostReady: true, via: "relay" });
+		expect(state.device(device.deviceId)!.push?.previewKey).toBe(PREVIEW_KEY_B64);
+		// An app from before previews, or one with the switch off, sends none.
+		expect((await device.call(base, "POST", "/v1/push-token", body())).status).toBe(200);
+		expect(state.device(device.deviceId)!.push).not.toHaveProperty("previewKey");
 		expect(state.device(device.deviceId)!.push?.relay).toBe(RELAY);
 	});
 });

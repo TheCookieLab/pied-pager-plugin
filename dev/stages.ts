@@ -9,17 +9,19 @@
  * Dev-only: `dev/` is left out of the npm package.
  */
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { uuidv7 } from "../core/crypto";
 import { Follower, followTarget } from "../core/follow";
 import { Bridge } from "../core/hub";
+import { openPreview, PREVIEW_SEALED_LENGTH } from "../core/preview";
 import type { PendingRequest } from "../core/protocol";
 import { type ApnsMessage, describeFailure, finishedMessage, type PushResult, type PushSender, questionMessage, RELAY_CREDENTIAL, RelayClient, relayRequest } from "../core/push";
 import { RequestBook } from "../core/requests";
 import { SessionStore, SessionTracker } from "../core/sessions";
-import { HostState } from "../core/state";
+import { HostState, type PushRegistration } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 import { runScenarios, type ScenarioResult } from "./runner";
 import { type Scenario, SCENARIOS } from "./scenarios";
@@ -44,8 +46,8 @@ function check(name: string, ok: boolean, detail?: string): Check {
 /** Stands in for the relay and records what would have been sent, so the run can check what leaks. */
 class RecordingSender implements PushSender {
 	readonly sent: Record<string, unknown>[] = [];
-	async send(_target: unknown, message: ApnsMessage): Promise<PushResult> {
-		this.sent.push(relayRequest(message));
+	async send(target: PushRegistration, message: ApnsMessage): Promise<PushResult> {
+		this.sent.push(relayRequest(message, target.previewKey));
 		return { ok: true };
 	}
 	close(): void {}
@@ -104,7 +106,9 @@ export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: 
 
 		// Push sign-up, as the app does it once notifications are allowed (the relay stands in here).
 		const credential = `ppr1.${"0".repeat(32)}.${"A".repeat(43)}`;
-		const pushToken = await device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: "ab".repeat(32), environment: "development", topic: "com.thecookielab.piedpager", relay: credential, finished: true }));
+		// The key the app makes for this pairing, so relayed banners can carry their words sealed.
+		const PREVIEW_KEY = randomBytes(32).toString("base64");
+		const pushToken = await device.call(base, "POST", "/v1/push-token", JSON.stringify({ token: "ab".repeat(32), environment: "development", topic: "com.thecookielab.piedpager", relay: credential, finished: true, previewKey: PREVIEW_KEY }));
 		checks.push(check("registers the device for push banners", pushToken.status === 200 && pushToken.body.registered === true && pushToken.signed, JSON.stringify(pushToken.body)));
 
 		await device.listen(base);
@@ -135,7 +139,7 @@ export async function hostStage(options: { scenarios?: Scenario[]; log?: (line: 
 		checks.push(...(await protocolChecks(base, book, device, stranger)));
 		checks.push(...(await followChecks(base, state, sessions, clock, device, sender)));
 		checks.push(check("every event's signature checks out", device.badSignatures === 0, `${device.badSignatures} bad`));
-		checks.push(...privacyChecks(sender.sent, results, state));
+		checks.push(...privacyChecks(sender.sent, results, state, PREVIEW_KEY));
 		return { scenarios: results, checks };
 	} finally {
 		answering = false;
@@ -316,17 +320,27 @@ async function followChecks(base: string, state: HostState, sessions: SessionTra
 }
 
 /** The relay must never learn the question, the answer, the project or the computer's name. */
-function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[], state: HostState): Check[] {
+function privacyChecks(sent: Record<string, unknown>[], results: ScenarioResult[], state: HostState, previewKey: string): Check[] {
 	const questions = sent.filter(push => push.kind === "question");
-	const text = JSON.stringify(sent);
+	// What the relay could read: every plain field, and the raw bytes of each sealed preview.
+	const text = JSON.stringify(sent.map(({ preview: _sealed, ...plain }) => plain)) + sent.map(push => Buffer.from(String(push.preview ?? ""), "base64url").toString("latin1")).join("\n");
+	// What the device reads once it opens them with its key.
+	const opened = questions.map(push => openPreview(String(push.preview ?? ""), previewKey, { hostId: String(push.hostId), kind: "question", id: String(push.requestId) }));
+	const sizes = new Set(sent.filter(push => push.preview !== undefined).map(push => String(push.preview).length));
 	const secrets = [state.config.hostName, "Pied Pager test", "Which database", "SQLite", "piper", "csv-import", "Quoted commas", "npm test", "Files still import"];
 	const leaked = secrets.filter(secret => text.includes(secret));
-	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId", "sessionRef"]);
+	const allowed = new Set(["kind", "badge", "requestId", "hostId", "sumBadges", "threadId", "sessionRef", "preview"]);
 	const extra = [...new Set(sent.flatMap(push => Object.keys(push)).filter(key => !allowed.has(key)))];
 	const answered = results.filter(r => r.outcome.kind !== "skipped").length;
 	return [
 		check("every new question pages the device", questions.length >= answered, `${questions.length} question pushes for ${answered} questions`),
 		check("relayed pushes carry no question, answer, project or computer name", leaked.length === 0 && extra.length === 0, [...leaked, ...extra].join(", ")),
+		check(
+			"each question's banner rides along sealed, and the device's key opens it to the computer's name",
+			questions.length > 0 && opened.every(alert => alert?.subtitle?.includes(state.config.hostName) === true),
+			`${opened.filter(Boolean).length} of ${questions.length} opened`,
+		),
+		check("every sealed banner is the same size", sizes.size === 1 && sizes.has(PREVIEW_SEALED_LENGTH), [...sizes].join(", ")),
 	];
 }
 
@@ -422,6 +436,13 @@ export async function relayStage(baseUrl: string, log: (line: string) => void = 
 		const finish = finishedMessage({ sessionId: uuidv7(), project: "Pied Pager test", said: "" }, { hostId: uuidv7(), hostName: "E2E Mac" }, 0, false);
 		const unpaid = await client.send(target(storeCredential), finish);
 		checks.push(check("won't page for a finish without Plus either", !unpaid.ok && unpaid.status === 402 && unpaid.reason === "subscription_required", note(unpaid)));
+		// A relay from before sealed previews ignores the field and gets as far as asking for Plus.
+		const unsealed = await call(`${relay}/v1/pushes`, {
+			method: "POST",
+			headers: { authorization: `Bearer ${storeCredential}`, "content-type": "application/json" },
+			body: JSON.stringify({ kind: "question", badge: 0, requestId: uuidv7(), hostId: uuidv7(), preview: "not sealed" }),
+		});
+		checks.push(check("knows sealed banner previews, and refuses one that isn't sealed text", unsealed.status === 400 && String(unsealed.body.message).includes("preview"), `HTTP ${unsealed.status} ${unsealed.body.message}`));
 		const signOut = await call(`${relay}/v1/registrations`, { method: "DELETE", headers: { authorization: `Bearer ${storeCredential}` } });
 		checks.push(check("signs a device out", signOut.status === 204, `HTTP ${signOut.status}`));
 		const gone = await client.send(target(storeCredential), questionMessage(sampleRequest(), 1, false));
