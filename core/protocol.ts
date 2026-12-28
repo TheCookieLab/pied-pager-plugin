@@ -332,10 +332,10 @@ export type TurnFrom = { kind: "local" } | { kind: "device"; deviceName: string 
 export interface WireTurn {
 	/** Stable: the id of the session entry that holds the prompt. */
 	turnId: string;
-	/** At most 2,000 characters. */
+	/** At most 2,000 characters in a page of turns, 64,000 when the turn is asked for by itself. */
 	prompt: string;
 	from: TurnFrom;
-	/** The agent's closing reply, at most 4,000 characters; "" while it hasn't replied. */
+	/** The agent's closing reply, at most 4,000 characters in a page (64,000 by itself); "" while it hasn't replied. */
 	reply: string;
 	tools: number;
 	files: number;
@@ -359,6 +359,15 @@ export interface TurnsResponse {
 	more: boolean;
 }
 
+/**
+ * `GET /v1/sessions/{id}/turns/{turnId}` (capability "fullTurns"): one turn with its whole prompt and reply,
+ * for a device that was shown a cut one. Only the window running the session can answer.
+ */
+export interface TurnResponse {
+	sessionId: string;
+	turn: WireTurn;
+}
+
 export interface HostInfo {
 	protocol: number;
 	hostId: string;
@@ -372,7 +381,9 @@ export interface HostInfo {
 	remoteApprovals: boolean;
 	/**
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
-	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`), `previews` (`POST /v1/push-token` takes a `previewKey`), `approvals` (exactly when `remoteApprovals` is true). Older
+	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`),
+	 * `previews` (`POST /v1/push-token` takes a `previewKey`), `fullTurns` (a cut turn can be asked for whole),
+	 * `approvals` (exactly when `remoteApprovals` is true). Older
 	 * hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];

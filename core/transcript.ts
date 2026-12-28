@@ -47,6 +47,8 @@ export interface Turn {
 /** A prompt shown on a device is cut at this many characters, a reply at {@link REPLY_SHOWN}. */
 export const PROMPT_SHOWN = 2000;
 export const REPLY_SHOWN = 4000;
+/** A turn asked for by itself comes whole: its prompt and its reply are each cut only past this many characters. */
+export const FULL_SHOWN = 64_000;
 export const TURNS_PAGE = 10;
 export const SUMMARY_MAX = 200;
 
@@ -158,10 +160,10 @@ function cut(text: string, max: number): { text: string; truncated: boolean } {
 	return { text: `${text.slice(0, max - 1).trimEnd()}…`, truncated: true };
 }
 
-/** A turn as a device sees it: trimmed, with tool work folded into counts. */
-export function wireTurn(turn: Turn, from: TurnFrom = { kind: "local" }): WireTurn {
-	const prompt = cut(turn.prompt, PROMPT_SHOWN);
-	const reply = cut(turn.reply, REPLY_SHOWN);
+/** A turn as a device sees it: trimmed, with tool work folded into counts. `whole` trims at {@link FULL_SHOWN}. */
+export function wireTurn(turn: Turn, from: TurnFrom = { kind: "local" }, whole = false): WireTurn {
+	const prompt = cut(turn.prompt, whole ? FULL_SHOWN : PROMPT_SHOWN);
+	const reply = cut(turn.reply, whole ? FULL_SHOWN : REPLY_SHOWN);
 	return {
 		turnId: turn.id,
 		prompt: prompt.text,
@@ -184,6 +186,12 @@ export function turnsPage(turns: readonly Turn[], before?: string, fromOf?: (tur
 	}
 	const start = Math.max(0, end - TURNS_PAGE);
 	return { turns: turns.slice(start, end).reverse().map(turn => wireTurn(turn, fromOf?.(turn))), more: start > 0 };
+}
+
+/** One turn with its whole prompt and reply, or undefined when the branch has no such turn. */
+export function wholeTurn(turns: readonly Turn[], turnId: string, fromOf?: (turn: Turn) => TurnFrom): WireTurn | undefined {
+	const turn = turns.find(candidate => candidate.id === turnId);
+	return turn && wireTurn(turn, fromOf?.(turn), true);
 }
 
 // ---------------------------------------------------------------------------------------------

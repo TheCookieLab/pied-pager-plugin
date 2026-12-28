@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { activityOf, buildDigest, cleanSummary, fallbackSummary, type TranscriptEntry, turnsOf, turnsPage } from "../../../core/transcript";
+import { activityOf, buildDigest, cleanSummary, fallbackSummary, type TranscriptEntry, turnsOf, turnsPage, wholeTurn } from "../../../core/transcript";
 
 let clock = Date.parse("2026-12-15T10:00:00Z");
 function entry(id: string, role: string, content: unknown, extra: Record<string, unknown> = {}): TranscriptEntry {
@@ -83,6 +83,27 @@ describe("turns", () => {
 		const last = turnsPage(turns, "u3");
 		expect(last.turns.map(turn => turn.turnId)).toEqual(["u2", "u1", "u0"]);
 		expect(last.more).toBe(false);
+	});
+
+	test("a turn asked for by itself comes whole, and is cut only past 64,000 characters", () => {
+		const reply = `## Plan\n\n${"A long answer with `code` in it. ".repeat(400)}`;
+		const turns = turnsOf([
+			entry("u1", "user", "p".repeat(3000)),
+			entry("a1", "assistant", [{ type: "text", text: reply }]),
+			entry("u2", "user", "And the rest?"),
+			entry("a2", "assistant", [{ type: "text", text: "r".repeat(70_000) }]),
+		]);
+		// The page cuts both; the turn by itself has every character.
+		expect(turnsPage(turns).turns[1]).toMatchObject({ turnId: "u1", truncated: true });
+		expect(turnsPage(turns).turns[1]!.reply).toHaveLength(4000);
+		const whole = wholeTurn(turns, "u1", () => ({ kind: "device", deviceName: "iPhone" }))!;
+		expect(whole).toMatchObject({ turnId: "u1", prompt: "p".repeat(3000), reply: reply.trim(), truncated: false, from: { kind: "device", deviceName: "iPhone" } });
+		// Even a whole turn has a ceiling, and says when it hit it.
+		const huge = wholeTurn(turns, "u2")!;
+		expect(huge.reply).toHaveLength(64_000);
+		expect(huge.reply.endsWith("…")).toBe(true);
+		expect(huge).toMatchObject({ prompt: "And the rest?", truncated: true, from: { kind: "local" } });
+		expect(wholeTurn(turns, "nope")).toBeUndefined();
 	});
 });
 

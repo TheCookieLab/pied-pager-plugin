@@ -64,13 +64,14 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | `POST /v1/plus` | signed | `{until}`, see [Follow through](#follow-through) |
 | `GET /v1/sessions` | signed | `{host, sessions: WireSession[]}`, below |
 | `GET /v1/sessions/{id}/turns[?before=turnId]` | signed | `{sessionId, turns: WireTurn[], more}`, ten a page, newest first; `404 unknown_session` |
+| `GET /v1/sessions/{id}/turns/{turnId}` | signed | `{sessionId, turn: WireTurn}`, one turn whole, below; `404 unknown_session` or `unknown_turn` |
 | `POST /v1/prompt-key` | signed | `PromptingStatus`, below |
 | `POST /v1/prompts` | signed, plus the prompt key | `PromptReceipt`, below; `504 no_receipt` when the session's window didn't answer in time |
 | `POST /v1/sessions/{id}/stop` | signed, plus the prompt key | `StopReceipt`, below |
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -184,6 +185,8 @@ A `WireSession` is `{sessionId, agent, title, project, state, status, stateSince
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
 
 A `WireTurn` is `{turnId, prompt, from, reply, tools, files, startedAt, endedAt, truncated}`: one prompt (at most 2,000 characters) and the agent's last words in that turn (at most 4,000), with tool work folded into a count of tool calls and of files written or edited. A prompt that ran a skill shows as it was typed (`/skill:name …`), never the skill's own text. `from` is `{kind: "local"}` (typed at the computer) or `{kind: "device", deviceName}`. `truncated` says the prompt or reply was cut. Turns come from the process running the session, or, once it ended, from the ten its file kept (`more` is then false). Tool output never leaves the computer.
+
+With the `fullTurns` capability, `GET /v1/sessions/{id}/turns/{turnId}` answers one turn whole, for a device that was shown a `truncated` one: the same `WireTurn`, with its prompt and its reply each up to 64,000 characters, and `truncated` true only if even that cut one. Only the window running the session can answer. `404 unknown_turn` means the session has no such turn, it has ended (its file keeps the cut turns only), or its window runs a Pied Pager from before whole turns. Pages stay cut, so a list of turns is light whatever the replies hold.
 
 ### Follow through
 

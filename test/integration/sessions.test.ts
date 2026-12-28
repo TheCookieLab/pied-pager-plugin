@@ -97,7 +97,7 @@ describe("sessions on the hub", () => {
 		const device = await pairedDevice(state, base);
 
 		const host = await device.call(base, "GET", "/v1/host");
-		expect(host.body.capabilities).toEqual(["sessions", "prompts", "follow", "previews"]);
+		expect(host.body.capabilities).toEqual(["sessions", "prompts", "follow", "previews", "fullTurns"]);
 
 		const stream = await device.stream(base);
 		cleanup.push(() => stream.close());
@@ -122,6 +122,26 @@ describe("sessions on the hub", () => {
 		expect(turns.body).toMatchObject({ sessionId: "s-follow", more: false, turns: [{ turnId: "s-follow-u1", prompt: "Rewrite the Plus section", reply: "Rewrote it. Ready for a look.", from: { kind: "local" } }] });
 		expect((await device.call(base, "GET", "/v1/sessions/nope/turns")).status).toBe(404);
 
+		// A reply too long for the page comes cut; asked for by itself, the turn comes whole, from either window.
+		const long = `## What changed\n\n${"- another line of the answer\n".repeat(300)}`.trim();
+		expect(long.length).toBeGreaterThan(4000);
+		for (const [window, id] of [[leader, "s-lead"], [follower, "s-follow"]] as const) {
+			window.run("Explain all of it", long);
+			const page = await device.call(base, "GET", `/v1/sessions/${id}/turns`);
+			expect(page.body.turns[0]).toMatchObject({ turnId: `${id}-u2`, truncated: true });
+			expect(page.body.turns[0].reply).toHaveLength(4000);
+			const whole = await device.call(base, "GET", `/v1/sessions/${id}/turns/${id}-u2`);
+			expect(whole.status).toBe(200);
+			expect(whole.signed).toBe(true);
+			expect(whole.body).toEqual({ sessionId: id, turn: { ...page.body.turns[0], reply: long, truncated: false } });
+			const missing = await device.call(base, "GET", `/v1/sessions/${id}/turns/nope`);
+			expect([missing.status, missing.body.error]).toEqual([404, "unknown_turn"]);
+		}
+		const stranger = await device.call(base, "GET", "/v1/sessions/nope/turns/s-lead-u2");
+		expect([stranger.status, stranger.body.error]).toEqual([404, "unknown_session"]);
+		// Like every other session route, it takes only a paired device's signature.
+		expect((await (await TestDevice.create()).call(base, "GET", "/v1/sessions/s-lead/turns/s-lead-u2")).status).toBe(401);
+
 		// A question puts its session on top as waiting.
 		follower.book.publish({ question: parseAsk(FORM)!, toolCallId: "t", sessionId: "s-follow", project: "proj", subagent: false, expiresAt: null }, () => {});
 		follower.tracker.runStart();
@@ -133,7 +153,11 @@ describe("sessions on the hub", () => {
 		follower.close();
 		await waitFor(() => stream.events.some(event => event.type === "session" && event.session.sessionId === "s-follow" && event.session.state === "ended"));
 		const after = await device.call(base, "GET", "/v1/sessions/s-follow/turns");
-		expect(after.body.turns[0]).toMatchObject({ prompt: "Rewrite the Plus section" });
+		expect(after.body.turns.at(-1)).toMatchObject({ prompt: "Rewrite the Plus section" });
+		// Its file kept the cut turns only, so the whole one went with the window.
+		expect(after.body.turns[0]).toMatchObject({ turnId: "s-follow-u2", truncated: true });
+		const gone = await device.call(base, "GET", "/v1/sessions/s-follow/turns/s-follow-u2");
+		expect([gone.status, gone.body.error]).toEqual([404, "unknown_turn"]);
 		expect(stream.badSignatures).toBe(0);
 	});
 

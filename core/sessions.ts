@@ -13,7 +13,7 @@ import { closedFollow, finishFor } from "./follow";
 import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
 import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireFollow, WireSession, WireTurn } from "./protocol";
 import { withLock } from "./state";
-import { activityOf, buildDigest, cleanSummary, fallbackSummary, SUMMARY_INSTRUCTIONS, type TranscriptEntry, type Turn, turnsOf, turnsPage } from "./transcript";
+import { activityOf, buildDigest, cleanSummary, fallbackSummary, SUMMARY_INSTRUCTIONS, type TranscriptEntry, type Turn, turnsOf, turnsPage, wholeTurn } from "./transcript";
 
 /** Ended sessions stay listed this long after their last activity. */
 export const ENDED_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -503,6 +503,14 @@ export class SessionTracker {
 		if (!live || live.source.sessionId !== sessionId) return undefined;
 		const turns = this.readTurns(live.source);
 		return { sessionId, ...turnsPage(turns, before, this.senderOf(live, turns)) };
+	}
+
+	/** One of this session's turns, whole; undefined when the session isn't this process's or has no such turn. */
+	turn(sessionId: string, turnId: string): WireTurn | undefined {
+		const live = this.live;
+		if (!live || live.source.sessionId !== sessionId) return undefined;
+		const turns = this.readTurns(live.source);
+		return wholeTurn(turns, turnId, this.senderOf(live, turns));
 	}
 
 	/**

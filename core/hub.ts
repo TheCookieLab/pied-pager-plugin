@@ -35,8 +35,10 @@ import {
 	type SessionsResponse,
 	type StopReceipt,
 	type StopSubmission,
+	type TurnResponse,
 	type TurnsResponse,
 	type WireSession,
+	type WireTurn,
 } from "./protocol";
 import { PREVIEW_KEY } from "./preview";
 import { type DeliveryReport, type OpenCounts, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
@@ -57,6 +59,7 @@ const PRUNE_MS = 60 * 60 * 1000;
 /** How long a new leader waits for running processes to claim their saved sessions before calling the rest ended. */
 export const ORPHAN_GRACE_MS = 20_000;
 const TURNS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns$/;
+const TURN_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns\/([^/]{1,200})$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
 /** A stop's answer is kept past the 5 minutes its signature stays fresh, so any retry finds it. */
 const STOP_KEPT_MS = 10 * 60 * 1000;
@@ -71,7 +74,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow", "previews"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -177,6 +180,8 @@ interface Owner {
 	submit(submission: AnswerSubmission, device: PairedDevice): Promise<Receipt>;
 	/** A page of one of its sessions' turns; undefined when it can't say (an older follower, or gone). */
 	turns(sessionId: string, before?: string): Promise<TurnsResponse | undefined>;
+	/** One of its sessions' turns, whole; undefined when it has no such turn or can't say (an older follower, or gone). */
+	turn(sessionId: string, turnId: string): Promise<WireTurn | undefined>;
 	/** Hand a checked prompt to one of its sessions; undefined when it didn't answer in time. */
 	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined>;
 	stop(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<StopReceipt | undefined>;
@@ -224,6 +229,9 @@ type AgentMessage =
 	/** The leader asks a follower for a page of turns; followers before sessions never answer, so it times out. */
 	| { type: "turns"; id: number; sessionId: string; before?: string }
 	| { type: "turns_page"; id: number; page: TurnsResponse | null }
+	/** The leader asks a follower for one whole turn; followers before whole turns never answer, so it times out. */
+	| { type: "turn"; id: number; sessionId: string; turnId: string }
+	| { type: "turn_whole"; id: number; turn: WireTurn | null }
 	/** The leader hands a checked prompt to the follower that runs the session. Followers before prompts never answer. */
 	| { type: "prompt"; id: number; sessionId: string; prompt: DevicePrompt }
 	| { type: "prompt_receipt"; id: number; receipt: PromptReceipt }
@@ -267,6 +275,10 @@ class RemoteOwner implements Owner {
 
 	turns(sessionId: string, before?: string): Promise<TurnsResponse | undefined> {
 		return this.ask<TurnsResponse>(id => ({ type: "turns", id, sessionId, ...(before ? { before } : {}) }), 4000);
+	}
+
+	turn(sessionId: string, turnId: string): Promise<WireTurn | undefined> {
+		return this.ask<WireTurn>(id => ({ type: "turn", id, sessionId, turnId }), 4000);
 	}
 
 	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined> {
@@ -580,6 +592,17 @@ export class Hub {
 		return { sessionId, turns: index >= 0 ? saved.slice(index + 1) : [], more: false };
 	}
 
+	/**
+	 * One turn with its whole prompt and reply, from the process running the session. A session that ended has
+	 * only the cut turns its file kept, so it has none to give: "unknown_turn", as for a turn that isn't there.
+	 */
+	async sessionTurn(sessionId: string, turnId: string): Promise<TurnResponse | "unknown_session" | "unknown_turn"> {
+		const entry = this.sessions.get(sessionId);
+		if (!entry) return "unknown_session";
+		const turn = entry.owner ? await entry.owner.turn(sessionId, turnId) : undefined;
+		return turn ? { sessionId, turn } : "unknown_turn";
+	}
+
 	/** An owner went away: its open requests can no longer be answered, and its receipts are gone with it. */
 	private dropOwner(owner: Owner): void {
 		for (const { session, owner: entryOwner } of [...this.sessions.values()]) {
@@ -650,6 +673,7 @@ export class Hub {
 		else if (message.type === "route" && typeof message.requestId === "string") this.route(message.requestId, owner);
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
+		else if (message.type === "turn_whole") owner.settle(message.id, message.turn ?? undefined);
 		else if (message.type === "prompt_receipt" || message.type === "stop_receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
@@ -699,8 +723,9 @@ export class Hub {
 			"POST /v1/prompts",
 		];
 		const turnsOf = req.method === "GET" ? TURNS_ROUTE.exec(url.pathname) : null;
+		const turnOf = req.method === "GET" ? TURN_ROUTE.exec(url.pathname) : null;
 		const stopOf = req.method === "POST" ? STOP_ROUTE.exec(url.pathname) : null;
-		if (!known.includes(route) && !turnsOf && !stopOf) return this.respond({ error: "not_found" }, time, 404);
+		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -725,6 +750,18 @@ export class Hub {
 			}
 			const page = await this.sessionTurns(sessionId, url.searchParams.get("before") ?? undefined);
 			return page ? this.respond(page, time) : this.respond({ error: "unknown_session" }, time, 404);
+		}
+		if (turnOf) {
+			let sessionId: string;
+			let turnId: string;
+			try {
+				sessionId = decodeURIComponent(turnOf[1]!);
+				turnId = decodeURIComponent(turnOf[2]!);
+			} catch {
+				return this.respond({ error: "bad_request" }, time, 400);
+			}
+			const whole = await this.sessionTurn(sessionId, turnId);
+			return typeof whole === "string" ? this.respond({ error: whole }, time, 404) : this.respond(whole, time);
 		}
 		if (route === "GET /v1/events") {
 			keepOpen();
@@ -1094,6 +1131,7 @@ export class Bridge {
 		this.localOwner = {
 			submit: (submission, device) => this.book.submit(submission, device),
 			turns: async (sessionId, before) => this.tracker?.turns(sessionId, before),
+			turn: async (sessionId, turnId) => this.tracker?.turn(sessionId, turnId),
 			prompt: async (sessionId, prompt) => this.tracker?.prompt(sessionId, prompt),
 			stop: async (sessionId, device) => this.tracker?.stop(sessionId, device),
 		};
@@ -1338,6 +1376,11 @@ export class Bridge {
 				if (message?.type === "turns" && typeof message.sessionId === "string") {
 					const page = this.tracker?.turns(message.sessionId, typeof message.before === "string" ? message.before : undefined) ?? null;
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turns_page", id: message.id, page } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "turn" && typeof message.sessionId === "string" && typeof message.turnId === "string") {
+					const turn = this.tracker?.turn(message.sessionId, message.turnId) ?? null;
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turn_whole", id: message.id, turn } satisfies AgentMessage));
 					return;
 				}
 				if (message?.type === "prompt" && typeof message.sessionId === "string" && message.prompt) {
