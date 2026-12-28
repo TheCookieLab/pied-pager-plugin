@@ -18,8 +18,11 @@ export interface HttpOptions {
 	idleTimeoutSeconds: number;
 	/** Refuse request bodies larger than this (413) before reading them into memory. */
 	maxBodyBytes: number;
-	/** Answer one request. `keepOpen()` lifts the idle timeout for a long-lived response (event streams). */
-	fetch(req: Request, keepOpen: () => void): Response | Promise<Response>;
+	/**
+	 * Answer one request. `keepOpen()` lifts the idle timeout for a long-lived response (event streams);
+	 * `address` is the caller's IP address, from the connection itself.
+	 */
+	fetch(req: Request, keepOpen: () => void, address: string): Response | Promise<Response>;
 }
 
 export interface AgentPeer<D> {
@@ -50,7 +53,7 @@ export async function serveHttp(options: HttpOptions): Promise<Served> {
 			tls: options.tls,
 			idleTimeout: options.idleTimeoutSeconds,
 			maxRequestBodySize: options.maxBodyBytes,
-			fetch: (req, server) => options.fetch(req, () => server.timeout(req, 0)),
+			fetch: (req, server) => options.fetch(req, () => server.timeout(req, 0), server.requestIP(req)?.address ?? ""),
 		});
 		return { stop: () => server.stop(true) };
 	}
@@ -123,7 +126,7 @@ async function nodeHttp(options: HttpOptions): Promise<Served> {
 
 /** The parts of a Node request and response {@link handleNode} uses, so tests can stand in for them. */
 export type NodeRequest = Pick<http.IncomingMessage, "headers" | "method" | "url" | "on"> &
-	AsyncIterable<unknown> & { socket: { setTimeout(ms: number): unknown } };
+	AsyncIterable<unknown> & { socket: { setTimeout(ms: number): unknown; remoteAddress?: string } };
 export type NodeResponse = Pick<
 	http.ServerResponse,
 	"statusCode" | "headersSent" | "destroyed" | "setHeader" | "flushHeaders" | "write" | "end" | "destroy" | "once" | "off"
@@ -152,7 +155,7 @@ export async function handleNode(options: HttpOptions, req: NodeRequest, res: No
 		const request = await toRequest(options, req);
 		let response: Response;
 		try {
-			response = await options.fetch(request, () => req.socket.setTimeout(0));
+			response = await options.fetch(request, () => req.socket.setTimeout(0), req.socket.remoteAddress ?? "");
 		} catch {
 			response = new Response("Internal error", { status: 500 });
 		}

@@ -41,6 +41,7 @@ import {
 import { type DeliveryReport, type OpenCounts, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
 import { type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
+import { PairingThrottle } from "./pairing";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
 import { DEFAULT_TIMING, type Timing, timing } from "./timing";
@@ -297,6 +298,7 @@ export class Hub {
 	/** Who owned recently closed requests, so a device retrying a lost answer reaches the owner's stored receipt. */
 	private readonly closedOwners = new Map<string, { owner: Owner; at: number }>();
 	private readonly clients = new Set<StreamClient>();
+	private readonly pairingThrottle = new PairingThrottle();
 	/** Every listed session: live ones with the process that owns them, ended ones from disk without. */
 	private readonly sessions = new Map<string, { session: WireSession; owner?: Owner }>();
 	readonly sessionStore: SessionStore;
@@ -402,7 +404,7 @@ export class Hub {
 							tls: this.tls,
 							idleTimeoutSeconds: 30,
 							maxBodyBytes: MAX_BODY,
-							fetch: (req, keepOpen) => this.handle(req, keepOpen),
+							fetch: (req, keepOpen, address) => this.handle(req, keepOpen, address),
 						}),
 					);
 					break;
@@ -671,7 +673,7 @@ export class Hub {
 		});
 	}
 
-	private async handle(req: Request, keepOpen: () => void): Promise<Response> {
+	private async handle(req: Request, keepOpen: () => void, address: string): Promise<Response> {
 		const url = new URL(req.url);
 		const requestTime = Number(req.headers.get("x-pp-time"));
 		const time = Number.isFinite(requestTime) ? requestTime : 0;
@@ -682,7 +684,7 @@ export class Hub {
 		if (body.length > MAX_BODY) return this.respond({ error: "too_large" }, time, 413);
 
 		if (route === "GET /v1/host") return this.respond(this.hostInfo(), time);
-		if (route === "POST /v1/pair") return this.pair(body, time);
+		if (route === "POST /v1/pair") return this.pair(body, time, address);
 
 		const known = [
 			"GET /v1/requests",
@@ -907,7 +909,7 @@ export class Hub {
 		};
 	}
 
-	private async pair(body: string, time: number): Promise<Response> {
+	private async pair(body: string, time: number, address: string): Promise<Response> {
 		let pair: Partial<PairRequest>;
 		try {
 			pair = JSON.parse(body);
@@ -925,9 +927,14 @@ export class Hub {
 		) {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
+		const wait = this.pairingThrottle.waitMs(address);
+		if (wait > 0) return this.respond({ error: "too_many_tries" }, time, 429, { "retry-after": String(Math.ceil(wait / 1000)) });
 		const normalized = normalizeCode(code);
-		// The code is spent first, so a bad proof still costs an attempt.
-		if (!this.state.consumePairingCode(normalized)) return this.respond({ error: "bad_code" }, time, 403);
+		// The code is spent first, so a bad proof still uses it up.
+		if (!this.state.consumePairingCode(normalized)) {
+			this.pairingThrottle.missed(address);
+			return this.respond({ error: "bad_code" }, time, 403);
+		}
 		if (!(await verify(publicKey, pairSigningString(this.state.config.hostId, normalized, deviceId), proof))) {
 			return this.respond({ error: "bad_proof" }, time, 403);
 		}

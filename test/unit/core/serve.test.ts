@@ -9,7 +9,7 @@ function fakeRequest(options: { method?: string; chunks?: string[]; fail?: Error
 		headers: { host: "127.0.0.1:1", ...options.headers },
 		method: options.method ?? "GET",
 		url: "/v1/events",
-		socket: { setTimeout: () => {} },
+		socket: { setTimeout: () => {}, remoteAddress: "192.168.1.5" },
 		async *[Symbol.asyncIterator]() {
 			for (const chunk of options.chunks ?? []) yield Buffer.from(chunk);
 			if (options.fail) throw options.fail;
@@ -65,6 +65,16 @@ const options = (fetch: HttpOptions["fetch"]): HttpOptions => ({ hostname: "127.
 const tick = () => new Promise(resolve => setTimeout(resolve, 5));
 
 describe("Node HTTP adapter", () => {
+	test("the handler learns the caller's address from the connection", async () => {
+		let seen = "";
+		const handler = options((_req, _keepOpen, address) => {
+			seen = address;
+			return new Response("ok");
+		});
+		await handleNode(handler, fakeRequest({ headers: { "x-forwarded-for": "10.9.9.9" } }), fakeResponse().node);
+		expect(seen).toBe("192.168.1.5");
+	});
+
 	test("a body over the limit is refused with 413 before the handler sees it, whatever content-length says", async () => {
 		let called = false;
 		const handler = options(() => {

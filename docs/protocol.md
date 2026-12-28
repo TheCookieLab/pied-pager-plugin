@@ -48,7 +48,7 @@ The device then:
 
 A paired iPhone pairs its Apple Watch the same way: it asks `POST /v1/pairing-codes` (signed) for a fresh offer `{hostId, hostName, urls, code, keyFingerprint, keyHash, expiresAt}`, hands it to the watch, and the watch pairs with its own key.
 
-A code works once and expires after 10 minutes. Every wrong code costs every open code one of its 5 attempts. `/pager revoke <name or id>` unpairs a device. Its open event streams get a `revoked` event and close, and its next call gets `401`.
+A code works once and expires after 10 minutes. A wrong code gets `403 bad_code` and leaves open codes alone; an address that sent 10 in a minute gets `429 too_many_tries` with `retry-after` until the minute is over, whatever code it sends next. `/pager revoke <name or id>` unpairs a device. Its open event streams get a `revoked` event and close, and its next call gets `401`.
 
 ## Endpoints
 
@@ -68,7 +68,7 @@ A code works once and expires after 10 minutes. Every wrong code costs every ope
 | `POST /v1/prompts` | signed, plus the prompt key | `PromptReceipt`, below; `504 no_receipt` when the session's window didn't answer in time |
 | `POST /v1/sessions/{id}/stop` | signed, plus the prompt key | `StopReceipt`, below |
 
-Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
+Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
 `HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow"]`, plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 

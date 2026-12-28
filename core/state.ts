@@ -112,13 +112,14 @@ export interface ApnsCredentials {
 interface PairingOfferRecord {
 	codeHash: string;
 	expiresAt: string;
+	/** Versions before 0.10 sharing this folder drop an offer without it. Nothing here counts it down any more. */
 	attemptsLeft: number;
 }
 
 export const DEFAULT_PORT = 47474;
 export const DEFAULT_FINISH_BANNER_SECONDS = 30;
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
-const PAIRING_ATTEMPTS = 5;
+const LEGACY_PAIRING_ATTEMPTS = 5;
 
 /**
  * One home for every harness, so a phone paired once sees questions from Oh My Pi and Pi alike. Hosts
@@ -445,7 +446,7 @@ export class HostState {
 		const expiresAt = new Date(now + PAIRING_TTL_MS).toISOString();
 		withLock(this.home, () => {
 			const offers = this.liveOffers(now);
-			offers.push({ codeHash: sha256Hex(`${this.config.hostId}:${code}`), expiresAt, attemptsLeft: PAIRING_ATTEMPTS });
+			offers.push({ codeHash: sha256Hex(`${this.config.hostId}:${code}`), expiresAt, attemptsLeft: LEGACY_PAIRING_ATTEMPTS });
 			writeJson(this.file("pairing.json"), { offers }, true);
 		});
 		return { code, expiresAt };
@@ -463,23 +464,21 @@ export class HostState {
 
 	private liveOffers(now: number): PairingOfferRecord[] {
 		const offers = readJson<{ offers?: PairingOfferRecord[] }>(this.file("pairing.json"))?.offers ?? [];
-		return offers.filter(offer => Date.parse(offer.expiresAt) > now && offer.attemptsLeft > 0);
+		return offers.filter(offer => Date.parse(offer.expiresAt) > now);
 	}
 
 	/**
-	 * Use up a pairing code. A wrong code costs every open offer an attempt, so guessing burns the
-	 * codes long before it could succeed.
+	 * Use up a pairing code. A wrong code changes nothing here: `PairingThrottle` slows whoever sent it, so
+	 * nobody else on the network can spoil a code that is still waiting to be scanned.
 	 */
 	consumePairingCode(code: string, now = Date.now()): boolean {
 		const codeHash = sha256Hex(`${this.config.hostId}:${normalizeCode(code)}`);
 		return withLock(this.home, () => {
 			const offers = this.liveOffers(now);
 			const match = offers.find(offer => offer.codeHash === codeHash);
-			const remaining = match
-				? offers.filter(offer => offer !== match)
-				: offers.map(offer => ({ ...offer, attemptsLeft: offer.attemptsLeft - 1 })).filter(offer => offer.attemptsLeft > 0);
-			writeJson(this.file("pairing.json"), { offers: remaining }, true);
-			return match !== undefined;
+			if (!match) return false;
+			writeJson(this.file("pairing.json"), { offers: offers.filter(offer => offer !== match) }, true);
+			return true;
 		});
 	}
 }

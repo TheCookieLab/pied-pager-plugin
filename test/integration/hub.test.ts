@@ -3,6 +3,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import { parseAsk } from "../../omp/form";
 import { Bridge, ipv4Addresses, isTailscaleAddress, isVirtualInterface, listenPlan } from "../../core/hub";
+import { PAIRING_TRIES } from "../../core/pairing";
 import { RequestBook } from "../../core/requests";
 import { HostState } from "../../core/state";
 import { FAST_TIMING, FORM, hostFetch, TestDevice, testState, waitFor } from "../helpers";
@@ -171,6 +172,22 @@ describe("hub", () => {
 		});
 		expect(forged.status).toBe(401);
 		expect((await device.call(base, "GET", "/v1/nope")).status).toBe(404);
+	});
+
+	test("wrong codes hold back whoever sends them and leave an open code usable", async () => {
+		const state = await testState();
+		const leader = await omp(state);
+		const base = leader.bridge.urls()[0]!;
+		const { code } = state.createPairingCode();
+		const stranger = await TestDevice.create();
+		for (let miss = 0; miss < PAIRING_TRIES; miss++) expect((await stranger.pair(base, state.config.hostId, "AAAA-AAAA")).status).toBe(403);
+		// Held back whatever it sends, so a right guess after too many wrong ones doesn't pair either.
+		const held = await stranger.pair(base, state.config.hostId, code);
+		expect(held.status).toBe(429);
+		expect(Number(held.headers.get("retry-after"))).toBeGreaterThan(0);
+		expect(((await held.json()) as { error: string }).error).toBe("too_many_tries");
+		expect(leader.state.devices()).toEqual([]);
+		expect(state.consumePairingCode(code)).toBe(true);
 	});
 
 	test("a pairing proof must match the code", async () => {

@@ -68,11 +68,11 @@ describe("host state", () => {
 		expect(state.consumePairingCode(code)).toBe(false);
 	});
 
-	test("wrong codes burn every open offer", async () => {
+	test("wrong codes leave an open offer alone", async () => {
 		const state = await HostState.open(tempHome());
 		const { code } = state.createPairingCode();
-		for (let attempt = 0; attempt < 5; attempt++) expect(state.consumePairingCode("AAAA-AAAA")).toBe(false);
-		expect(state.consumePairingCode(code)).toBe(false);
+		for (let attempt = 0; attempt < 50; attempt++) expect(state.consumePairingCode("AAAA-AAAA")).toBe(false);
+		expect(state.consumePairingCode(code)).toBe(true);
 	});
 
 	test("codes expire", async () => {
