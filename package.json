@@ -1,7 +1,7 @@
 {
   "name": "pied-pager",
   "version": "0.9.0",
-  "description": "Pied Pager plugin for Oh My Pi and Pi: answer the agent's questions from your iPhone and Apple Watch. Unofficial; not affiliated with Oh My Pi or Pi.",
+  "description": "A friendly, private pager for Oh My Pi and Pi: answer your agent's questions from your Apple Watch and iPhone. Unofficial; not affiliated with Oh My Pi or Pi.",
   "type": "module",
   "license": "MIT",
   "author": "TheCookieLab",
@@ -22,7 +22,10 @@
     "coding-agent",
     "iphone",
     "apple-watch",
-    "notifications"
+    "notifications",
+    "ask",
+    "tailscale",
+    "pager"
   ],
   "files": [
     "core/",

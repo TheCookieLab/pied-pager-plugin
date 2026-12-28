@@ -1,6 +1,13 @@
 # Pied Pager plugin for Oh My Pi and Pi
 
-When your coding agent asks you something, the question also reaches the iPhone and Apple Watch you paired with this computer. Answer wherever you are. The first answer wins, and the terminal dialog closes by itself when a device answers.
+When Oh My Pi or Pi has a question, answer from your paired iPhone or Apple Watch. Your computer accepts one reply and closes the question everywhere. You'll see who answered.
+
+- **A joy to use.** A glance tells you who's asking and what. Answer with a tap or your voice, on your wrist or your phone, and get a receipt you can feel.
+- **Oh My Pi's `ask`, whole.** One option, several, typed answers and swipe cards, shown as the model wrote them. The model sees exactly the same tool and gets the same result text. Pi gets an `ask` of its own.
+- **Private by design.** Signed answers go straight to this computer over Tailscale or your home network. No account, no analytics. The push relay never receives question or answer text it can read.
+- **A quick follow-up.** See where a session stands, and send it another prompt from your iPhone once you've allowed that here.
+
+Answering questions is free. Pied Pager Plus adds [Oh My Pi's approval prompts](#approvals-on-your-phone), [Follow through](#follow-through) and alerts while the app is closed.
 
 It works with [Oh My Pi](https://github.com/can1357/oh-my-pi) (OMP) and with [Pi](https://pi.dev), the coding agent OMP grew from. Every OMP and Pi window on the computer shares one set of paired devices, so a phone paired once sees questions from both. Pied Pager is unofficial and not affiliated with either project.
 
@@ -10,10 +17,11 @@ This plugin is open source under the [MIT licence](LICENSE). The iPhone and Watc
 
 1. Install it with one command (see [Install](#install)) and restart your agent:
    `omp plugin install pied-pager` for Oh My Pi, or `pi install npm:pied-pager` for Pi.
-2. Type `/pager pair`. A QR code appears above the prompt.
-3. Open Pied Pager on your iPhone, tap **Pair a computer**, and scan it. Your Apple Watch comes along through the phone.
+2. Give your phone a way to reach this computer: Tailscale on both, or `/pager listen lan` to use your home network (see [Reaching this computer](#reaching-this-computer)).
+3. Type `/pager pair`. A QR code appears above the prompt.
+4. Open Pied Pager on your iPhone, tap **Pair a computer**, and scan it. Your Apple Watch comes along through the phone.
 
-That's it. The next time your agent asks you something, your phone buzzes too, and you'll see this in the terminal when you answer there:
+That's it. The next time your agent asks you something, the question is in the app too, free to answer. With notifications allowed and Pied Pager Plus (or its 14-day preview), your phone also buzzes while the app is closed. When you answer there, the terminal says so:
 
 ```
 📟 Answered on David's iPhone. Carrying on!
