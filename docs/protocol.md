@@ -294,7 +294,7 @@ The window running the session says who did it in its terminal (`📟 iPhone swi
 
 ## Compacting
 
-Capability `compact`. A device that may prompt can have a resting session compact its conversation: the agent summarises the older part with the session's model, as `/compact` does at the keyboard, so the next prompts fit and cost less. No Plus.
+Capability `compact`. A device that may prompt can have a resting session compact its conversation: the agent summarises the older part with the session's model (or the one its settings choose for this), as `/compact` does at the keyboard, so the next prompts fit and cost less. No Plus.
 
 A window that can do this adds `context` to its `ModelsResponse`: `{percent?}`, how full the model's context window is, a whole number from 0 to 100, left out while the agent can't say (Pi, right after a compaction, until the next reply). A window without `context` runs a Pied Pager from before `compact`, and a device offers nothing for its sessions. Only the percentage leaves the computer: no token counts and no cost.
 

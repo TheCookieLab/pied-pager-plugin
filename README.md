@@ -123,7 +123,7 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
   Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
-  Version        0.9.0 · updates install on their own
+  Version        0.10.0 · updates install on their own
   Host key       853ab585b318981b
 ```
 
@@ -209,7 +209,7 @@ A long session fills its model's context, and every prompt after that costs more
 - **Only while it rests.** At the keyboard `/compact` cuts a run short. From the phone a session that's working, or waiting on a question, just says it's busy.
 - **How full it is.** The phone shows the share of the model's context in use, as a percentage. That number is all it gets: no token counts, no cost.
 - **While it compacts.** The session reads "Compacting" on your devices. A prompt you send meanwhile waits and runs right after; holding Stop cancels the compaction and nothing is lost. What you read on the phone stays as it was: compacting changes what the agent keeps in mind, not the conversation.
-- **What it costs.** One summary call to the session's own model, the same one `/compact` makes. A session that's too short to compact says so and makes no call.
+- **What it costs.** One summary call, the same one `/compact` makes: to the session's own model, or the one your agent's settings choose for this. A session that's too short to compact says so and makes no call.
 - **At your desk.** The terminal says `📟 iPhone is compacting this session.`, and `/pager log` lists every compaction and refusal. They count toward the same 10 a minute and 60 an hour as prompts.
 
 ## Reaching this computer
