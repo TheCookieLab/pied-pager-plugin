@@ -397,7 +397,8 @@ describe("one task", () => {
 		// Stands in for GitHub: the branch's pull request is merged, at the commit it's told.
 		const bin = folder();
 		fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\ncase "$*" in *headRefOid*) echo "MERGED $MERGED_AT" ;; *) echo MERGED ;; esac\n', { mode: 0o755 });
-		const reading = (command: string, at: string) => (spawnSync("bash", ["-c", command], { cwd: dir, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, MERGED_AT: at } }).status === 0 ? "passed" : "failed");
+		// A startup file named by BASH_ENV could put the real one back in front.
+		const reading = (command: string, at: string) => (spawnSync("bash", ["-c", command], { cwd: dir, env: { ...process.env, BASH_ENV: "", PATH: `${bin}:${process.env.PATH}`, MERGED_AT: at } }).status === 0 ? "passed" : "failed");
 		const stateOnly = 'test "$(gh pr view --json state -q .state)" = MERGED';
 		const ends = async (command: string, mergedAt: string) => {
 			const { world, follower, begin, check, list } = following();
