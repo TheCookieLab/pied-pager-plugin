@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type CheckResult, OPENING, type Reading } from "../../../core/delivery";
+import { type CheckResult, MERGED_CHECK, OPENING, type Reading } from "../../../core/delivery";
 import { closedFollow, finishFor, Follower, type FollowSession, followTarget, pushedCommit, type Snapshot, snapshot, unsaved, withStep } from "../../../core/follow";
 import type { WireFollow } from "../../../core/protocol";
 
@@ -387,6 +387,33 @@ describe("one task", () => {
 		await follower.settled(END);
 		expect(world.wire).toMatchObject({ state: "unconfirmed", reason: "not_run", outcomes: [{ state: "passed" }, { state: "open" }] });
 		expect(alert(world.wire)).toBe("neutral");
+	});
+
+	test("an older merged pull request on a reused branch name proves nothing about the commit pushed now", async () => {
+		const dir = repo();
+		const older = git(dir, "rev-parse", "HEAD");
+		git(dir, "commit", "-q", "--allow-empty", "-m", "new work");
+		const current = git(dir, "rev-parse", "HEAD");
+		// Stands in for GitHub: the branch's pull request is merged, at the commit it's told.
+		const bin = folder();
+		fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\ncase "$*" in *headRefOid*) echo "MERGED $MERGED_AT" ;; *) echo MERGED ;; esac\n', { mode: 0o755 });
+		const reading = (command: string, at: string) => (spawnSync("bash", ["-c", command], { cwd: dir, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, MERGED_AT: at } }).status === 0 ? "passed" : "failed");
+		const stateOnly = 'test "$(gh pr view --json state -q .state)" = MERGED';
+		const ends = async (command: string, mergedAt: string) => {
+			const { world, follower, begin, check, list } = following();
+			world.pushed = current;
+			await begin();
+			await list("npm test", command);
+			await check();
+			await check(reading(command, mergedAt), command);
+			while (await follower.stopping(CALM));
+			await follower.settled(END);
+			return [world.wire?.state, world.wire?.outcomes?.map(({ state }) => state), alert(world.wire)];
+		};
+		expect(reading(stateOnly, older)).toBe("passed");
+		expect(await ends(stateOnly, older)).toEqual(["unconfirmed", ["passed", "open"], "neutral"]);
+		expect(await ends(MERGED_CHECK, older)).toEqual(["failed", ["passed", "failed"], "neutral"]);
+		expect(await ends(MERGED_CHECK, current)).toEqual(["passed", ["passed", "passed"], "quiet"]);
 	});
 
 	test("a repository added inside during the task leaves nothing to vouch for", async () => {

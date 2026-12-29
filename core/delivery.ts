@@ -96,23 +96,30 @@ const ONLY_SHOWS = /[ \t](?:--json|--web|-w)(?=[ \t=]|$)/;
 /** A `--jq` program that fails by itself, which GitHub's CLI passes on. */
 const JQ_FAILS = /[ \t](?:-q|--jq)[ \t=].*\b(?:error[ \t]*\(|halt_error\b)/;
 
-/** `part` with everything it substitutes, as in `$(…)`, replaced by one mark. */
-function outside(part: string): string {
+/** `part` with everything it substitutes, as in `$(…)`, replaced by one mark and added to `inner`. */
+function outside(part: string, inner: string[] = []): string {
 	let out = "";
 	let depth = 0;
 	let ticked = false;
+	let from = 0;
 	for (let i = 0; i < part.length; i++) {
 		const char = part[i]!;
 		if (depth === 0 && char === "`") {
-			if (!ticked) out += SUBSTITUTED;
+			if (!ticked) {
+				out += SUBSTITUTED;
+				from = i + 1;
+			} else inner.push(part.slice(from, i));
 			ticked = !ticked;
 		} else if (ticked) continue;
 		else if (depth === 0 && /[$<]/.test(char) && part[i + 1] === "(") {
 			out += SUBSTITUTED;
 			depth = 1;
 			i++;
-		} else if (depth > 0) depth += char === "(" ? 1 : char === ")" ? -1 : 0;
-		else out += char;
+			from = i + 1;
+		} else if (depth > 0) {
+			depth += char === "(" ? 1 : char === ")" ? -1 : 0;
+			if (depth === 0) inner.push(part.slice(from, i));
+		} else out += char;
 	}
 	return out;
 }
@@ -131,6 +138,29 @@ function lookupUse(part: string): "bare" | "compared" | undefined {
 	if ((LOOKUP.test(command) && !JQ_FAILS.test(part)) || (/^gh[ \t]+pr[ \t]+checks[ \t]/.test(command) && ONLY_SHOWS.test(command))) return "bare";
 	if (asks && ANY_ANSWER.test(command)) return "bare";
 	return (asks || /\$/.test(part)) && /^(?:test|\[\[?|grep|case)[ \t]/.test(command) ? "compared" : undefined;
+}
+
+/** Reads a pull request of the branch, by itself or from a list. */
+const READS_PULL_REQUEST = /\bgh[ \t]+pr[ \t]+(?:view|list)\b/;
+/** `test "$(…)" = "$(…)"`, where either side may start with the state. */
+const COMPARES_TWO = new RegExp(`^(?:test|\\[\\[?)[ \\t]+"?(?:MERGED[ \\t]+)?${SUBSTITUTED}"?[ \\t]+==?[ \\t]+"?(?:MERGED[ \\t]+)?${SUBSTITUTED}"?(?:[ \\t]+\\]\\]?)?$`);
+
+/** It compares the commit a pull request ends in with the one here. */
+function comparesCommit(part: string): boolean {
+	const inner: string[] = [];
+	if (!COMPARES_TWO.test(outside(part, inner))) return false;
+	const here = inner.findIndex(command => /^git[ \t]+rev-parse[ \t]+(?:--verify[ \t]+)?HEAD$/.test(command.trim()));
+	const there = inner[1 - here]?.trim() ?? "";
+	return here >= 0 && /^gh[ \t]/.test(there) && READS_PULL_REQUEST.test(there) && /\bheadRefOid\b/.test(there) && !/[;|&\n]/.test(there.replace(/'[^']*'|"[^"]*"/g, ""));
+}
+
+/**
+ * A pull request is said to be merged without a look at which commit was. A branch name can be used again, and
+ * GitHub's CLI then finds the older pull request, which is merged whatever happened to the commit here.
+ */
+function mergedWithoutCommit(command: string, parts: string[], uses: Array<ReturnType<typeof lookupUse>>): boolean {
+	if (!READS_PULL_REQUEST.test(command) || !/merged/i.test(command)) return false;
+	return !parts.some(comparesCommit) || !parts.some((part, i) => uses[i] === "compared" && /merged/i.test(part));
 }
 
 /** A pull request's state and commit in one comparison, for the agent to copy. */
@@ -176,7 +206,10 @@ export function commandProblem(command: string): string | undefined {
 	if (uses.includes("bare") && !uses.includes("compared")) {
 		return `looking something up on GitHub succeeds whatever it finds; use a command that exits 0 only in the state you need, such as \`${MERGED_CHECK}\` for a merge, or \`gh pr checks\` (without --json or --web) for CI`;
 	}
-	return otherWork(text);
+	const other = otherWork(text);
+	if (other) return other;
+	if (mergedWithoutCommit(text, pieces, uses)) return `an older pull request from a branch of the same name would pass it too; compare the commit as well as the state, with \`${MERGED_CHECK}\``;
+	return undefined;
 }
 
 // --- Results
@@ -677,7 +710,7 @@ export const TOOL_ARGUMENTS = {
 	id: "Short and stable, such as \"old-files\"",
 	outcome: "What is true once it's done, in plain words for the user, such as \"Older files still import\". It shows on their phone: no commands, paths or secrets.",
 	check: "The exact command that exits 0 only when this is true. One plain command: no pipe, `;`, `||` or `&`. It counts only when you run it as written, on its own.",
-	remote: `The check is about something remote, such as a pull request's CI, so it counts only for work that is pushed. For CI use \`gh pr checks\`, without a number, on the pull request's own branch. A lookup such as \`gh pr view --json state\` succeeds whatever it finds, so compare what it says: \`${MERGED_CHECK}\` for a merge.`,
+	remote: `The check is about something remote, such as a pull request's CI, so it counts only for work that is pushed. For CI use \`gh pr checks\`, without a number, on the pull request's own branch. A lookup such as \`gh pr view --json state\` succeeds whatever it finds, so compare what it says. For a merge that takes the commit too, since a branch name can have an older merged pull request: \`${MERGED_CHECK}\`.`,
 	blocked: "Outcomes you can't get past with what you're allowed to do",
 	reason: "What stops you, and what you tried",
 	needs: "The least the user would have to do, in one plain sentence. It shows on their phone.",

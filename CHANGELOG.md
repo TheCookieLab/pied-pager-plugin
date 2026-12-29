@@ -5,6 +5,7 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 ## Unreleased
 
 - Follow through no longer takes a failing check for a new failure when npm adds its "New version available" notice to the output, so the agent isn't sent back once too often.
+- Follow through no longer takes an older merged pull request for the merge of your current work. On a branch name you've used before, a check that only asks whether the pull request is merged would pass on the old one; now it has to compare the commit too, and the agent is told how.
 
 ## 0.10.0 - 2026-12-28
 

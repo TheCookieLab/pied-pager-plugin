@@ -11,6 +11,8 @@ fs.mkdirSync(path.join(dir, "sub dir"));
 fs.symlinkSync(dir, path.join(dir, "link"));
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+const SAME_COMMIT = 'test "$(gh pr view --json headRefOid -q .headRefOid)" = "$(git rev-parse HEAD)"';
+
 describe("a command that can prove something", () => {
 	test.each([
 		"npm test",
@@ -19,15 +21,17 @@ describe("a command that can prove something", () => {
 		"FAIL=1 make check > out.txt",
 		"node -e 'process.exit(a || b ? 0 : 1); // | ;'",
 		'python -c "\nimport csv\nassert csv"',
-		'test "$(gh pr view --json state -q .state)" = MERGED',
 		"gh pr checks --required --interval 30 --watch 2>&1",
 		"! grep -q TODO csv.js",
 		MERGED_CHECK,
-		'[ "$(gh pr view --json state --jq .state)" = MERGED ]',
-		"state=$(gh pr view --json state -q .state) && test \"$state\" = MERGED",
-		"gh pr view --json state -q 'if .state == \"MERGED\" then .state else error(.state) end'",
-		"grep -q MERGED <(gh pr view --json state)",
-		'gh pr view && test "$(gh pr view --json state -q .state)" = MERGED',
+		`npm test && ${MERGED_CHECK}`,
+		`[ "MERGED $(git rev-parse HEAD)" == "$(gh pr view --json state,headRefOid --jq '.state + " " + .headRefOid')" ]`,
+		`test "$(gh pr view --json state,headRefOid -q 'select(.state == "MERGED") | .headRefOid')" = "$(git rev-parse HEAD)"`,
+		`state=$(gh pr view --json state -q .state) && test "$state" = MERGED && ${SAME_COMMIT}`,
+		// Other states say nothing about a merge, and are taken as before.
+		'test "$(gh pr view --json state -q .state)" = OPEN',
+		'test "$(gh pr view --json reviewDecision -q .reviewDecision)" = APPROVED',
+		"gh pr view --json isDraft -q 'if .isDraft then error(\"draft\") else . end'",
 		"cd app && ./gradlew check &> log",
 	])("%s", command => expect(commandProblem(command)).toBeUndefined());
 
@@ -60,6 +64,21 @@ describe("a command that can prove something", () => {
 		['test -n "$(gh pr view --json state -q .state)"', "whatever it finds"],
 		['[ "$(gh pr view --json state)" ]', "whatever it finds"],
 		['echo "$(gh pr view --json state)"', "whether or not"],
+		['test "$(gh pr view --json state -q .state)" = MERGED', "older pull request"],
+		['[ "$(gh pr view --json state --jq .state)" = MERGED ]', "older pull request"],
+		["state=$(gh pr view --json state -q .state) && test \"$state\" = MERGED", "older pull request"],
+		["gh pr view --json state -q 'if .state == \"MERGED\" then .state else error(.state) end'", "older pull request"],
+		["grep -q MERGED <(gh pr view --json state)", "older pull request"],
+		['gh pr view && test "$(gh pr view --json state -q .state)" = MERGED', "older pull request"],
+		['test "$(gh pr view --json mergedAt -q .mergedAt)" != null', "older pull request"],
+		['test "$(gh pr list --state merged --head me --json number -q length)" = 1', "older pull request"],
+		// Reading the commit isn't comparing it, and one written out goes stale with the next push.
+		["grep -q MERGED <(gh pr view --json state,headRefOid) && git rev-parse HEAD", "older pull request"],
+		[`test "$(gh pr view --json state,headRefOid -q '.state + " " + .headRefOid')" = "MERGED abc123"`, "older pull request"],
+		[`test "$(gh pr view --json state -q .state)" = MERGED && ! ${SAME_COMMIT}`, "older pull request"],
+		[`test "$(gh pr view --json state -q .state)" = MERGED && ${SAME_COMMIT.replace(" = ", " != ")}`, "older pull request"],
+		[`test "$(gh pr view --json state -q .state)" = MERGED && ${SAME_COMMIT.replace(".headRefOid)", ".headRefOid; git rev-parse HEAD)")}`, "older pull request"],
+		[`gh pr list --state merged && ${SAME_COMMIT}`, "older pull request"],
 		["state=$(gh pr view --json state)", "whether or not"],
 	])("not %p", (command, why) => expect(commandProblem(command)).toContain(why));
 });
