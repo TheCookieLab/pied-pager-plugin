@@ -49,7 +49,7 @@ Push needs the `aps-environment` entitlement, which the project turns on by defa
 
 With automatic signing, Xcode turns on Push Notifications for the app's ID the first time it builds with the entitlement.
 
-Still on a free Personal Team? Build with `PIED_PAGER_PUSH_ENTITLEMENTS=` (empty) on the `xcodebuild` command line, or clear the setting in **Build Settings**. The app then signs without push and the badge still works while it runs. Every build you install replaces the last one, so a build made this way turns paging off until you install one with push again.
+Still on a free Personal Team? Build with `PIED_PAGER_PUSH_ENTITLEMENTS=` (empty) and `PIED_PAGER_FACE_ENTITLEMENTS=Config/PiedPagerWatch.entitlements` on the `xcodebuild` command line, or change both settings in **Build Settings**. The app then signs without push and the badge still works while it runs. Every build you install replaces the last one, so a build made this way turns paging off until you install one with push again.
 
 If you update the Oh My Pi plugin, quit and reopen every OMP window (`omp -c` picks each conversation back up). A window started before the update keeps serving the old version to your phone.
 
