@@ -2,6 +2,10 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
+## Unreleased
+
+- Follow through no longer takes a failing check for a new failure when npm adds its "New version available" notice to the output, so the agent isn't sent back once too often.
+
 ## 0.10.0 - 2026-12-28
 
 - Compact a session from your iPhone. A session that's resting can be told to compact from the phone, with Face ID, like a prompt: the agent sums up the older part of the conversation, as `/compact` does at your desk. The phone shows how full the model's context is (a percentage, nothing more), the session reads "Compacting" until it's done, a prompt sent meanwhile runs right after, and holding Stop cancels it. A session that's working is never cut short: it says it's busy. The terminal says who did it (`📟 iPhone is compacting this session.`) and `/pager log` lists it. Works in Oh My Pi and Pi. Needs an app version with Compact on the Model sheet.

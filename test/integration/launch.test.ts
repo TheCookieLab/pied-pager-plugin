@@ -621,7 +621,8 @@ describe.skipIf(!TMUX)("sessions a device starts, in real tmux", () => {
 				expect(name).toMatch(/^pp-shop-api-[0-9a-f]{4}$/);
 
 				// The process list never shows the prompt: tmux got the agent's own arguments and a launch id.
-				const processes = execFileSync("ps", ["-eo", "args"], { encoding: "utf8" });
+				// A busy computer's list can pass Node's default limit of 1 MB.
+				const processes = execFileSync("ps", ["-eo", "args"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 				expect(processes).toContain(socket);
 				expect(processes).not.toContain(text);
 

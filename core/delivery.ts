@@ -214,11 +214,12 @@ export interface CheckRun {
 	failure?: string;
 }
 
-/** A failure's output as one value, without what changes on every run: colours, times and addresses. */
+/** A failure's output as one value, without what changes from run to run: colours, npm's update notices, times and addresses. */
 export function failurePrint(output: string | undefined): string | undefined {
 	if (!output?.trim()) return undefined;
 	const steady = output
 		.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+		.replace(/^npm notice.*$/gm, "")
 		.replace(/\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\S*/g, "")
 		.replace(/\b\d{1,2}:\d\d:\d\d(?:\.\d+)?/g, "")
 		.replace(/duration_ms:?\s*[\d.]+/g, "")

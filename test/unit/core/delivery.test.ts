@@ -85,6 +85,7 @@ test("a failure is known again by its output, apart from times, colours and addr
 	const one = failurePrint("\x1b[31m2 failed\x1b[0m in 1.32s at 0x7f3a, 2026-12-24T10:00:00Z");
 	expect(failurePrint("2 failed in 40 ms at 0x11, 2026-12-25T11:30:09Z")).toBe(one);
 	expect(failurePrint("1 failed in 1.32s at 0x7f3a, 2026-12-24T10:00:00Z")).not.toBe(one);
+	expect(failurePrint("bug\n\nnpm notice\nnpm notice New major version of npm available! 10.9.9 -> 12.2.3\nnpm notice\n\nexit 1")).toBe(failurePrint("bug\n\nexit 1"));
 	expect(failurePrint("  ")).toBeUndefined();
 });
 
