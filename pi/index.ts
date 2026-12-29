@@ -2,11 +2,11 @@
  * Pied Pager adapter for Pi (the pi coding agent).
  *
  * Adds an `ask` tool: questions show in the terminal and on the phones and watches paired with this
- * computer, and the first answer wins. `/pager` pairs, lists and revokes devices. Every Pi and Oh My Pi
+ * computer, and the first answer wins. `/pager` pairs, lists and unpairs devices. Every Pi and Oh My Pi
  * window on the computer shares one set of paired devices.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { answeredOnMessage, pagerCompletions, projectNames, snagMessage } from "../core/commands";
+import { answeredOnMessage, pagerCompletions, projectNames, snagMessage, welcomeMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
@@ -67,6 +67,9 @@ export default function piedPager(pi: ExtensionAPI): void {
 		try {
 			const { bridge, state, updater } = await current.ready;
 			checkForUpdate(updater, ctx);
+			// The first window on a computer with nothing paired says where to begin, once.
+			const welcome = welcomeMessage(state);
+			if (welcome) ctx.ui.notify(welcome, "info");
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.
 			if (state.devices().length > 0) await bridge.start();
 			const status = bridge.status();

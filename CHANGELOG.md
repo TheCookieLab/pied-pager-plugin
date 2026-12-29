@@ -4,6 +4,13 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 
 ## Unreleased
 
+- `/pager status` now lists every setting: what it is now, what it is by default, and what that means, under the command that changes it or its key in `config.json`. A port or name edited in the file says it's waiting for a restart.
+- `/pager reset` puts settings back to their defaults. It lists what would change and asks first; `/pager reset <setting>` does one and `/pager reset all` does them all. Paired devices stay paired, the ones you allowed stay allowed, and this computer keeps its name unless you ask for that by name.
+- `/pager help` groups the commands by what you're doing (start here, your devices, settings, your sessions), and a near miss such as `/pager stauts` is told what it probably meant. Its rows, and the settings in `/pager status`, each fit on one line in a terminal 80 columns wide.
+- `/pager unpair <name>` is the listed name for unpairing a device, to match `/pager pair`. `/pager revoke` still works.
+- The first agent window you open after installing says where to begin: `/pager pair`. Once per computer, and only while nothing is paired.
+- `"pushPreview"` in `config.json` now takes effect at once, in every window, like the other settings.
+- Follow through's note about files Git ignores moved from `/pager help` to the moment you start following a task.
 - Follow through no longer takes a failing check for a new failure when npm adds its "New version available" notice to the output, so the agent isn't sent back once too often.
 - Follow through no longer takes an older merged pull request for the merge of your current work. On a branch name you've used before, a check that only asks whether the pull request is merged would pass on the old one; now it has to compare the commit too, and the agent is told how.
 

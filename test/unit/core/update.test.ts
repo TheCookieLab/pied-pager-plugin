@@ -278,7 +278,9 @@ describe("/pager update", () => {
 		expect(notes.at(-1)!.level).toBe("warning");
 		expect(state.updatesMode()).toBe("notify");
 		await run("status");
-		expect(notes.at(-1)!.text).toMatch(/Version\s+0\.5\.0 · updates are announced/);
+		// The version is one fact and how it updates is a setting, listed with its default.
+		expect(notes.at(-1)!.text).toMatch(/Version\s+0\.5\.0\n/);
+		expect(notes.at(-1)!.text).toMatch(/\/pager update +notify +auto +says when a new version is out/);
 		dispose();
 	});
 });

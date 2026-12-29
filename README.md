@@ -99,21 +99,22 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | - | - |
 | `/pager pair` | Shows a QR code (and a typed code) to pair a phone. Scan it with the iPhone Camera or in Pied Pager. The phone then pairs its Apple Watch too, with the watch's own key. The code expires in 10 minutes. Not pairing after all? Press Esc or run `/pager pair cancel`: the QR code goes away and its code stops working. |
 | `/pager try` | Sends a practice question ("Tea or coffee?") to your paired devices, the same way a real one travels, to show that it gets there and your answer gets back. No agent asks it and none sees your answer; it stays out of your work and your history. The first answer counts, once. Esc or `/pager try cancel` puts it away, and it puts itself away after 5 minutes, with what to check. Free, like answering any question in the open app. |
-| `/pager devices` | Lists paired devices, when they paired, and which get push banners. |
-| `/pager revoke <name or id>` | Unpairs a device. It stops seeing questions at once. |
-| `/pager status` | Shows where devices can reach this computer, and whether push banners are on. It sits above the editor until you press Esc, run `/pager close` or run another `/pager`, so it doesn't stay in your transcript. |
-| `/pager listen` | Shows which network your devices reach this computer on, and the choices. `/pager listen lan` uses your home network, `auto` goes back to Tailscale (see [Reaching this computer](#reaching-this-computer)). Every window follows within seconds, no restart. |
-| `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
-| `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
+| `/pager status` | Shows how things stand: where devices can reach this computer, what's paired, whether push banners are on, and [every setting](#settings) with what it is now and what it is by default. It sits above the editor until you press Esc, run `/pager close` or run another `/pager`, so it doesn't stay in your transcript. |
+| `/pager devices` | Lists paired devices, when they paired, which get push banners and which may send prompts. |
+| `/pager unpair <name or id>` | Unpairs a device. It stops seeing questions at once. (`/pager revoke`, its older name, still works.) |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
+| `/pager listen` | Shows which network your devices reach this computer on, and the choices. `/pager listen lan` uses your home network, `auto` goes back to Tailscale (see [Reaching this computer](#reaching-this-computer)). Every window follows within seconds, no restart. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
+| `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
+| `/pager push` | Shows how banners go out (relay or your own key) and which devices listen. `/pager push setup <AuthKey_KEYID.p8> <TEAMID>` stores your own APNs key; `/pager push test` sends a test banner. |
+| `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
+| `/pager reset` | Puts settings back to their defaults. It lists what would change and asks first; `/pager reset <setting>` does just one, and `/pager reset all` does all of them without asking. Paired devices stay paired, and the ones you allowed stay allowed ([more](#settings)). |
 | `/pager projects` | Lists the folders your iPhone can start a session in: every folder an agent ran in here in the last 90 days ([more](#start-a-session-from-your-iphone)). `/pager projects forget <name>` takes one off the list. |
 | `/pager follow` | Plus: sees one task through until its checks pass ([more](#follow-through)). `off` ends it. |
 | `/pager log` | The last prompts that came from your devices, the sessions they started, ended or compacted, the models they switched, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
-| `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
-| `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
+| `/pager help` | Lists all of the above by what you're doing, with the version you're running. Esc or `/pager close` puts it away, like the status. A near miss (`/pager stauts`) is told what it probably meant. |
 
-Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager projects forget `, the folders on the list; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
+Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager unpair `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager projects forget `, the folders on the list; after `/pager listen `, the choices and this computer's addresses; after `/pager reset `, the settings. The first window you open after installing says where to begin (`/pager pair`), once. `/pager` on its own runs `status`, which looks like this:
 
 ```
 📟 Pied Pager on Studio Mac
@@ -122,9 +123,27 @@ Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager re
   Paired         David's iPhone and Apple Watch Ultra
   Waiting        no questions right now
   Push banners   on (key ABCDE12345) · 1 device listening
-  Summaries      on, written by a small model (OMP's tiny or smol role; on Pi the cheapest one)
-  Version        0.10.0 · updates install on their own
+  Version        0.11.0
   Host key       853ab585b318981b
+
+Settings, shared by every agent window on this computer
+
+                        Now       Default
+  /pager listen         lan       auto      your home Wi-Fi and Tailscale
+  /pager prompts        on        off       David's iPhone may send them
+  /pager summaries      on        on        written by a small model
+  /pager update         auto      auto      new versions install on their own
+
+  Keys in ~/.pied-pager/config.json:
+  summaryModel          ""        ""        a small model is picked for you
+  pushPreview           true      true      banners quote the question
+  finishBannerSeconds   30        30        banner when a longer run finishes
+  port                  47474     47474     where your devices connect
+  answerWindowSeconds   0         0         questions wait as long as it takes
+  launchCommands        not set   not set   finds omp or pi on PATH
+  hostName              "Studio Mac"   the name your devices show
+
+Not at their defaults: listen and prompts. /pager reset puts them back, and asks first.
 ```
 
 Anything that needs your attention shows under it with a ⚠️, along with what to do about it.
@@ -226,18 +245,36 @@ Devices connect straight to the computer, never through a relay. `/pager listen`
 
 The window that serves devices follows a change within seconds, and so does every other window, with no restart. It also notices on its own when Tailscale starts or the computer's address changes. A device keeps the addresses it paired with, so after moving to a network it never paired on, pair it again with `/pager pair`.
 
-The rest of the settings live in `config.json` in Pied Pager's home: `~/.pied-pager`, or `~/.omp/pied-pager` on computers set up before Pi support, or `$PIED_PAGER_HOME`. `/pager listen` saves its choice there too, as `listen`.
+Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
+
+## Settings
+
+Every setting lives in `config.json` in Pied Pager's home (`~/.pied-pager`, or `~/.omp/pied-pager` on computers set up before Pi support, or `$PIED_PAGER_HOME`), and every agent window on the computer shares it. `/pager status` lists them all, each with what it is now, what it is by default and what that means.
+
+Four have a command, which shows the choices and changes the setting for every window at once:
+
+| Command | Default | Saved as |
+| - | - | - |
+| `/pager listen <where>` | `auto` | `listen` |
+| `/pager prompts on\|off` | `off` (`/pager allow` turns it on) | `prompts` |
+| `/pager summaries on\|off` | `on` | `summaries` |
+| `/pager update auto\|notify\|off` | `auto` | `updates` |
+
+The rest are keys you edit in `config.json`:
 
 | Key | Default | Meaning |
 | - | - | - |
-| `port` | `47474` | The device port. Windows coordinate on the next port, on loopback only. |
+| `port` | `47474` | The device port. Windows coordinate on the next port, on loopback only. Devices save it when they pair. |
 | `hostName` | computer name | The name devices show. |
+| `summaryModel` | `""` | The model that writes session summaries, as `provider/id`. Empty picks a small one for you. |
 | `answerWindowSeconds` | `0` | OMP only: used when OMP's `ask.timeout` cannot be read. Pi's `ask` waits for as long as it takes. |
 | `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call, and seals nothing for the relay. |
 | `finishBannerSeconds` | `30` | How long a run must take to be worth a banner when it finishes. `0` turns these banners off for this computer. |
 | `launchCommands` | none | How to start each agent for a session your iPhone starts, as a list of arguments: `{"omp": ["/opt/homebrew/bin/omp"], "pi": ["pi", "--thinking", "high"]}`. Without it, `omp` and `pi` are looked up on `PATH`. |
 
-Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
+A window reads most of these each time it needs them. The name, the port and `answerWindowSeconds` are the exceptions: a window keeps the ones it started with, and `/pager status` says so until you restart it.
+
+`/pager reset` puts settings back to their defaults. On its own it lists what would change and what that means (a device can't prompt while prompts are off; devices paired on another port have to pair again), then asks. `/pager reset <setting>` does one, by the name in the tables above, and `/pager reset all` does every one without asking. Paired devices, the ones you allowed, your APNs key and the folder list are not settings, and stay. The name is left alone too unless you ask for it (`/pager reset hostName`): it was the computer's name on the day Pied Pager first ran, and that can drift with the network.
 
 ## When something's off
 

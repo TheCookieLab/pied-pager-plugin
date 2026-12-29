@@ -527,7 +527,7 @@ export class PushNotifier {
 		clearTimeout(this.badgeTimer);
 		this.badgeTimer = undefined;
 		const approval = request.kind === "permission";
-		const preview = this.state.config.pushPreview;
+		const preview = this.state.pushPreview();
 		void this.deliver(device => {
 			if (!approval || showsApprovals(device)) return questionMessage(request, badgeFor(device, open), preview);
 			// No page for a device that can't show the prompt, but the badge update it was owed still goes.
@@ -540,7 +540,7 @@ export class PushNotifier {
 		if (this.now() - (this.askedAt.get(finish.sessionId) ?? Number.NEGATIVE_INFINITY) < QUESTION_QUIET_MS) return;
 		const { config } = this.state;
 		void this.deliver(
-			device => finishedMessage(finish, config, badgeFor(device, open), config.pushPreview),
+			device => finishedMessage(finish, config, badgeFor(device, open), this.state.pushPreview()),
 			this.state.devices().filter(device => device.push?.finished),
 		);
 	}
@@ -557,7 +557,7 @@ export class PushNotifier {
 
 	/** Page every registered device with a test banner. */
 	test(open: OpenCounts): Promise<DeliveryReport[]> {
-		return this.deliver(device => testMessage(this.state.config.hostName, badgeFor(device, open), this.state.config.pushPreview));
+		return this.deliver(device => testMessage(this.state.config.hostName, badgeFor(device, open), this.state.pushPreview()));
 	}
 
 	/**

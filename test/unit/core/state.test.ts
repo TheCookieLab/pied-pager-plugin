@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { generateKeyPair, keyFingerprint, normalizeCode, pairingCode, Signer, uuidv7, verify } from "../../../core/crypto";
-import { HostState } from "../../../core/state";
+import { defaultSettings, HostState } from "../../../core/state";
 import { tempHome } from "../../helpers";
 
 describe("crypto", () => {
@@ -39,6 +39,38 @@ describe("host state", () => {
 		expect(second.hostKey.publicKey).toBe(first.hostKey.publicKey);
 		expect(second.agentToken).toBe(first.agentToken);
 		expect(fs.statSync(path.join(home, "host-key.json")).mode & 0o777).toBe(0o600);
+	});
+
+	test("settings read fresh from the file, and reset to their defaults for every window", async () => {
+		const home = tempHome();
+		const here = await HostState.open(home);
+		const there = await HostState.open(home);
+		expect(here.settings()).toEqual(defaultSettings());
+		there.updateConfig({ summaries: false, prompts: true, pushPreview: false });
+		const file = path.join(home, "config.json");
+		fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), port: 50123, hostName: "Studio", launchCommands: { pi: ["pi", "--thinking", "high"] }, updates: "sometimes" }));
+		// A window sees what another changed and what was edited by hand; a value that makes no sense reads as the default.
+		expect(here.settings()).toEqual({ ...defaultSettings(), summaries: false, prompts: true, pushPreview: false, port: 50123, hostName: "Studio", launchCommands: { pi: ["pi", "--thinking", "high"] } });
+		expect(here.pushPreview()).toBe(false);
+
+		here.resetSettings(["summaries", "port", "launchCommands"]);
+		expect(there.settings()).toEqual({ ...defaultSettings(), prompts: true, pushPreview: false, hostName: "Studio" });
+		expect(there.launchCommand("pi")).toBeUndefined();
+		// The id, the paired devices and the keys are not settings.
+		expect(JSON.parse(fs.readFileSync(file, "utf8")).hostId).toBe(here.config.hostId);
+		// A running window keeps the port and name it opened with until it restarts.
+		expect(here.config.port).toBe(defaultSettings().port);
+		here.resetSettings(["hostName", "prompts"]);
+		expect(here.config.hostName).toBe(defaultSettings().hostName);
+		expect(here.config.prompts).toBe(false);
+		expect((await HostState.open(home)).config).toEqual({ hostId: here.config.hostId, ...defaultSettings(), pushPreview: false });
+	});
+
+	test("the hello is claimed once per computer", async () => {
+		const home = tempHome();
+		const windows = await Promise.all([HostState.open(home), HostState.open(home), HostState.open(home)]);
+		expect(windows.map(state => state.claimWelcome()).filter(Boolean)).toHaveLength(1);
+		expect((await HostState.open(home)).claimWelcome()).toBe(false);
 	});
 
 	test("only this user can read the home folder and the paired devices", async () => {

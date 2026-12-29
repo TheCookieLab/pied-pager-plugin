@@ -52,7 +52,7 @@ The device then:
 
 A paired iPhone pairs its Apple Watch the same way: it asks `POST /v1/pairing-codes` (signed) for a fresh offer `{hostId, hostName, urls, code, keyFingerprint, keyHash, expiresAt}`, hands it to the watch, and the watch pairs with its own key.
 
-A code works once and expires after 10 minutes. A wrong code gets `403 bad_code` and leaves open codes alone; an address that sent 10 in a minute gets `429 too_many_tries` with `retry-after` until the minute is over, whatever code it sends next. `/pager revoke <name or id>` unpairs a device. Its open event streams get a `revoked` event and close, and its next call gets `401`.
+A code works once and expires after 10 minutes. A wrong code gets `403 bad_code` and leaves open codes alone; an address that sent 10 in a minute gets `429 too_many_tries` with `retry-after` until the minute is over, whatever code it sends next. `/pager unpair <name or id>` unpairs a device. Its open event streams get a `revoked` event and close, and its next call gets `401`.
 
 ## Endpoints
 

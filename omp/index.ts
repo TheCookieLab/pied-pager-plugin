@@ -3,11 +3,11 @@
  *
  * While an `ask` dialog is open in the terminal, the question also goes to the phones and watches
  * paired with this computer; the first answer wins. Oh My Pi's own approval prompts travel the same way.
- * `/pager` pairs, lists and revokes devices.
+ * `/pager` pairs, lists and unpairs devices.
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { askTimeoutMs } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, projectNames, snagMessage } from "../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, projectNames, snagMessage, welcomeMessage } from "../core/commands";
 import { appendAudit } from "../core/prompts";
 import { startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
@@ -108,6 +108,9 @@ export default function piedPager(pi: ExtensionAPI): void {
 			bridge.setApprovals(passesApprovals(ctx));
 			// Look for a new version once the window has settled; never in print or JSON runs.
 			if (ctx.hasUI) checkForUpdate(updater, ctx);
+			// The first window on a computer with nothing paired says where to begin, once.
+			const welcome = ctx.hasUI ? welcomeMessage(state) : undefined;
+			if (welcome) ctx.ui.notify(welcome, "info");
 			// Serve devices only once something is paired; until then `/pager pair` starts the bridge.
 			if (state.devices().length > 0) await bridge.start();
 			const status = bridge.status();

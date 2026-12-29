@@ -1,5 +1,5 @@
 /**
- * `/pager`: pair a phone or watch, list and revoke paired devices, and see whether devices can reach
+ * `/pager`: pair a phone or watch, list and unpair paired devices, change settings, and see whether devices can reach
  * this computer.
  */
 import * as fs from "node:fs";
@@ -10,14 +10,14 @@ import { uuidv7 } from "./crypto";
 import { loadDependency } from "./deps";
 import { MAX_CONTINUATIONS } from "./delivery";
 import { type Follower, followTarget, type TargetProblem } from "./follow";
-import { type Bridge, ipv4Addresses, isTailscaleAddress } from "./hub";
+import { type Bridge, ipv4Addresses, isTailscaleAddress, listenPlan } from "./hub";
 import { LaunchStore, openLaunches, type TerminalHost } from "./launch";
 import { ProjectStore } from "./projects";
 import { promptPreview, readAudit } from "./prompts";
 import { PRACTICE_PROJECT, practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, practiceWaitingLines, routeOf } from "./practice";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RemoteAnswer, RequestBook } from "./requests";
-import { deviceLabel, type HostState, type PairedDevice } from "./state";
+import { defaultSettings, deviceLabel, type HostState, type PairedDevice, RESTART_SETTINGS, type SettingKey, type Settings } from "./state";
 import { type Timing, timing } from "./timing";
 import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type UpdateMode } from "./update";
 
@@ -28,24 +28,68 @@ const PRACTICE = "pied-pager-practice";
 const PRACTICE_CANCELLED = "👋 Practice question put away. /pager try sends another whenever you like.";
 const PAIRING_CANCELLED = "👋 Pairing put away, and that code no longer works. Run /pager pair whenever you're ready for a fresh one.";
 
-const SUBCOMMANDS = [
-	{ name: "pair", usage: "pair [cancel]", description: "Show a QR code to pair your iPhone (and its Watch)" },
-	{ name: "try", usage: "try [cancel]", description: "Send a practice question, to see an answer make the round trip" },
-	{ name: "devices", usage: "devices", description: "See what's paired" },
-	{ name: "revoke", usage: "revoke <name>", description: "Unpair a device (by name or id)" },
-	{ name: "status", usage: "status", description: "Check that your devices can reach this computer" },
-	{ name: "listen", usage: "listen [where]", description: "Choose the network your devices reach this computer on" },
-	{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
-	{ name: "summaries", usage: "summaries [on|off]", description: "The two-line session summaries your devices show" },
-	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
-	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
-	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
-	{ name: "projects", usage: "projects [forget]", description: "The folders your iPhone can start a session in" },
-	{ name: "follow", usage: "follow [off]", description: "Plus: see one task through until its checks pass, without you saying \"go on\"" },
-	{ name: "log", usage: "log", description: "The last prompts and approvals that came from your devices" },
-	{ name: "update", usage: "update [mode]", description: "Get the latest Pied Pager now; auto, notify or off sets how it updates" },
-	{ name: "help", usage: "help", description: "Show this list" },
+/**
+ * `/pager help`, in the order someone meets the commands: get going, then devices, settings and sessions.
+ * A description of 45 characters or fewer keeps its row on one line in a terminal 80 columns wide.
+ */
+const COMMAND_GROUPS = [
+	{
+		title: "Start here",
+		commands: [
+			{ name: "pair", usage: "pair [cancel]", description: "Show a QR code to pair your iPhone and Watch" },
+			{ name: "try", usage: "try [cancel]", description: "Send yourself a practice question to answer" },
+			{ name: "status", usage: "status", description: "Reach, devices, every setting and its default" },
+		],
+	},
+	{
+		title: "Your devices",
+		commands: [
+			{ name: "devices", usage: "devices", description: "What's paired, and what each device may do" },
+			{ name: "unpair", usage: "unpair <name>", description: "Unpair a device (by name or id)" },
+			{ name: "allow", usage: "allow <name>", description: "Let an iPhone send prompts and start sessions" },
+			{ name: "disallow", usage: "disallow <name>", description: "Take that back (the device can still answer)" },
+		],
+	},
+	{
+		title: "Settings",
+		commands: [
+			{ name: "listen", usage: "listen [where]", description: "Which network your devices connect over" },
+			{ name: "prompts", usage: "prompts [on|off]", description: "One switch for prompts from allowed devices" },
+			{ name: "summaries", usage: "summaries [on|off]", description: "Two-line session summaries on your devices" },
+			{ name: "push", usage: "push [setup|test]", description: "Banners and badges, even with the app closed" },
+			{ name: "update", usage: "update [auto|notify|off]", description: "Update now, or choose how updates happen" },
+			{ name: "reset", usage: "reset [setting|all]", description: "Put settings back to their defaults" },
+		],
+	},
+	{
+		title: "Your sessions",
+		commands: [
+			{ name: "projects", usage: "projects [forget]", description: "Folders your iPhone can start a session in" },
+			{ name: "follow", usage: "follow [off]", description: "Plus: keep at a task until its checks pass" },
+			{ name: "log", usage: "log", description: "Recent prompts and approvals from devices" },
+		],
+	},
+	{ title: "", commands: [{ name: "help", usage: "help", description: "Show this list" }] },
 ];
+
+const DEBUG_COMMAND = { name: "debug", usage: "debug", description: "Run the end-to-end tests on your devices" };
+
+/** Other words `/pager` takes for a command, so a good guess lands. Help and Tab list each command once, by its own name. */
+const ALIASES: Record<string, string> = {
+	practice: "try",
+	list: "devices",
+	revoke: "unpair",
+	remove: "unpair",
+	summary: "summaries",
+	project: "projects",
+	upgrade: "update",
+	defaults: "reset",
+	settings: "status",
+	config: "status",
+	hide: "close",
+	"-h": "help",
+	"--help": "help",
+};
 
 /**
  * `/pager debug` (the end-to-end tests) exists only in a source checkout, and only with this set to 1.
@@ -55,8 +99,43 @@ export function debugEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	return env.PIED_PAGER_DEBUG === "1";
 }
 
+/** The groups `/pager help` shows; `/pager debug` joins the last one where it exists. */
+function commandGroups() {
+	if (!debugEnabled()) return COMMAND_GROUPS;
+	const last = COMMAND_GROUPS.at(-1)!;
+	return [...COMMAND_GROUPS.slice(0, -1), { ...last, commands: [DEBUG_COMMAND, ...last.commands] }];
+}
+
 function subcommands() {
-	return debugEnabled() ? [...SUBCOMMANDS.slice(0, -1), { name: "debug", usage: "debug", description: "Run the end-to-end tests on your devices" }, SUBCOMMANDS.at(-1)!] : SUBCOMMANDS;
+	return commandGroups().flatMap(group => group.commands);
+}
+
+/** How far apart two words are, in single-letter edits. */
+function editDistance(a: string, b: string): number {
+	let row = Array.from({ length: b.length + 1 }, (_, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		const next = [i];
+		for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j]! + 1, next[j - 1]! + 1, row[j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
+		row = next;
+	}
+	return row[b.length]!;
+}
+
+/** The command someone most likely meant by `word`: the one it starts, or one a slip of the fingers away. */
+export function closestCommand(word: string): string | undefined {
+	const typed = word.toLowerCase();
+	const names = subcommands().map(sub => sub.name);
+	if (typed.length >= 2) {
+		const started = names.filter(name => name.startsWith(typed));
+		if (started.length === 1) return started[0];
+	}
+	const near = [...names, ...Object.keys(ALIASES).filter(alias => !alias.startsWith("-"))]
+		.map(name => ({ name, distance: editDistance(typed, name) }))
+		.filter(({ name, distance }) => distance <= (name.length >= 4 ? 2 : 1) && distance < typed.length)
+		.sort((a, b) => a.distance - b.distance)[0];
+	if (!near) return undefined;
+	const command = ALIASES[near.name] ?? near.name;
+	return names.includes(command) ? command : undefined;
 }
 
 const PUSH_USAGE = "/pager push setup <path to AuthKey_KEYID.p8> <TEAMID> [KEYID]";
@@ -120,19 +199,51 @@ export function isEscapePress(data: string): boolean {
 
 /** The `/pager help` list, headed with the running version when there is one. */
 export function pagerUsage(version?: string): string {
+	const groups = commandGroups();
+	const width = Math.max(...groups.flatMap(group => group.commands.map(sub => sub.usage.length))) + 2;
 	return [
 		`📟 Pied Pager${version ? ` ${version}` : ""}: answer your agent's questions from your iPhone and Apple Watch.`,
-		"",
-		...subcommands().map(sub => `  /pager ${sub.usage.padEnd(20)}${sub.description}`),
+		...groups.flatMap(group => ["", ...(group.title ? [group.title] : []), ...group.commands.map(sub => `  /pager ${sub.usage.padEnd(width)}${sub.description}`)]),
 		"",
 		"/pager on its own shows the status.",
-		"",
-		"About /pager follow: files your checks write count as a change unless Git ignores them, so ignore coverage and",
-		"the like. Ignored files (.env, node_modules) aren't compared, so a change there can leave a pass looking current.",
 	].join("\n");
 }
 
 export const PAGER_USAGE = pagerUsage();
+
+/** Every setting, in the order `/pager status` lists them: the ones a command changes, then the keys of `config.json`. */
+export const SETTING_KEYS: readonly SettingKey[] = ["listen", "prompts", "summaries", "updates", "summaryModel", "pushPreview", "finishBannerSeconds", "hostName", "port", "answerWindowSeconds", "launchCommands"];
+
+/** The command that shows and changes a setting. The others are edited in `config.json`. */
+const SETTING_COMMANDS: Partial<Record<SettingKey, string>> = { listen: "listen", prompts: "prompts", summaries: "summaries", updates: "update" };
+
+/** A setting's value as you'd type it: the word its command takes, or what goes in `config.json`. */
+function settingValue(key: SettingKey, value: Settings[SettingKey]): string {
+	const text = value === undefined ? "not set" : !SETTING_COMMANDS[key] ? JSON.stringify(value) : typeof value === "boolean" ? (value ? "on" : "off") : String(value);
+	// Long ones (a model's id, a start command) are clipped to keep the table's columns narrow; the file has them whole.
+	return text.length > 20 ? `${text.slice(0, 19)}…` : text;
+}
+
+/**
+ * Whether a setting counts as moved off its default. The name doesn't: it was this computer's own name on the
+ * day Pied Pager first ran, and a computer's name drifts with its network, so "back to the default" could
+ * rename it on every device by surprise. `/pager reset hostName` still does it when asked by name.
+ */
+function countsAsChanged(row: SettingRow): boolean {
+	return row.changed && row.key !== "hostName";
+}
+
+/** One setting, as `/pager status` and `/pager reset` talk about it. */
+interface SettingRow {
+	key: SettingKey;
+	/** What the row is called: the command that changes it, or its key in `config.json`. */
+	label: string;
+	now: string;
+	standard: string;
+	changed: boolean;
+	/** What the value means right now, in few enough words that the row fits a terminal 80 columns wide. */
+	note: string;
+}
 
 /** The settings `/pager listen` takes besides one of this computer's addresses, with what each does. */
 export const LISTEN_MODES = [
@@ -146,7 +257,21 @@ function addressMeaning(address: string): string {
 	return isTailscaleAddress(address) ? "This Tailscale address only" : "This address only";
 }
 
-/** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
+/** What each listen mode does, in the few words a row of `/pager status` has room for. */
+const LISTEN_NOTES: Partial<Record<string, string>> = {
+	auto: "Tailscale, else this computer only",
+	tailscale: "Tailscale only",
+	lan: "your home Wi-Fi and Tailscale",
+	loopback: "this computer only",
+};
+
+/** What a listen setting does, worded to follow a colon mid-sentence. */
+function listenMeaning(setting: string): string {
+	const meaning = (LISTEN_MODES.find(choice => choice.mode === setting)?.meaning ?? addressMeaning(setting)).replace(" (the default)", "");
+	return meaning.startsWith("Tailscale") ? meaning : `${meaning.charAt(0).toLowerCase()}${meaning.slice(1)}`;
+}
+
+/** What `/pager <argumentPrefix>` completes to: a subcommand, after `unpair` a paired device, after `push` its actions. */
 export function pagerCompletions(
 	argumentPrefix: string,
 	devices: readonly PairedDevice[],
@@ -154,7 +279,7 @@ export function pagerCompletions(
 	projects: readonly string[] = [],
 ): AutocompleteItem[] | null {
 	const text = argumentPrefix.trimStart().toLowerCase();
-	const revoke = /^(revoke|unpair|allow|disallow)\s+(.*)$/.exec(text);
+	const revoke = /^(unpair|revoke|allow|disallow)\s+(.*)$/.exec(text);
 	let items: AutocompleteItem[];
 	if (revoke) {
 		items = devices
@@ -185,6 +310,12 @@ export function pagerCompletions(
 			{ value: "summaries on", label: "summaries on", description: "A small model sums up each session when it settles" },
 			{ value: "summaries off", label: "summaries off", description: "No model calls: rows show the agent's own last words" },
 		].filter(item => item.label.slice(10).startsWith(prefix));
+	} else if (/^reset\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^reset\s+/, "");
+		items = [
+			{ value: "reset all", label: "reset all", description: "Every setting back to its default, without asking" },
+			...SETTING_KEYS.map(key => ({ value: `reset ${key}`, label: `reset ${key}`, description: "Just this one, back to its default" })),
+		].filter(item => item.label.slice(6).toLowerCase().startsWith(prefix));
 	} else if (/^update\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^update\s+/, "");
 		items = UPDATE_MODES.map(mode => ({ value: `update ${mode}`, label: `update ${mode}`, description: UPDATE_MODE_TEXT[mode] })).filter(item =>
@@ -215,7 +346,7 @@ export function pagerCompletions(
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "projects", "listen", "update", "follow"].includes(sub.name) ? `${sub.name} ` : sub.name,
+			value: ["unpair", "push", "summaries", "allow", "disallow", "prompts", "projects", "listen", "update", "reset", "follow"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -301,6 +432,16 @@ function table(rows: readonly (readonly [string, string])[]): string[] {
 	return rows.map(([label, value]) => `  ${label.padEnd(width)}   ${value}`);
 }
 
+/**
+ * The hello a computer gets once, in the first window that opens with nothing paired: installing a plugin shows
+ * nothing by itself, and this is the one command that gets anywhere. Undefined every time after.
+ */
+export function welcomeMessage(state: Pick<HostState, "devices" | "claimWelcome">): string | undefined {
+	// Claimed either way: someone who paired long ago and unpairs one day is not new here.
+	if (!state.claimWelcome() || state.devices().length > 0) return undefined;
+	return "📟 Pied Pager is ready when you are. Run /pager pair and scan the code with your iPhone; /pager help lists the rest.";
+}
+
 /** The line both adapters show once a paired device answered and the terminal dialog closed. */
 export function answeredOnMessage(deviceName: string): string {
 	return `📟 Answered on ${deviceName}. Carrying on!`;
@@ -354,20 +495,18 @@ export class PagerCommands {
 		// Whatever /pager does next, the last status or help it showed is old news.
 		const sheetWasOpen = this.closeSheet !== undefined;
 		this.closeSheet?.();
-		switch (sub.toLowerCase()) {
+		const typed = sub.toLowerCase();
+		switch (Object.hasOwn(ALIASES, typed) ? ALIASES[typed] : typed) {
 			case "pair":
 				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPairing(ctx);
 				return this.pair(ctx);
 			case "try":
-			case "practice":
 				if (/^(cancel|stop|close|off)$/i.test(rest[0] ?? "")) return this.cancelPractice(ctx);
 				return this.practice(ctx);
 			case "devices":
-			case "list":
 				return this.devices(ctx);
-			case "revoke":
 			case "unpair":
-				return this.revoke(rest.join(" "), ctx);
+				return this.unpair(rest.join(" "), ctx);
 			case "status":
 				return this.status(ctx);
 			case "listen":
@@ -375,7 +514,6 @@ export class PagerCommands {
 			case "push":
 				return this.push(rest, ctx);
 			case "summaries":
-			case "summary":
 				return this.summaries(rest[0], ctx);
 			case "allow":
 				return this.allow(rest.join(" "), true, ctx);
@@ -384,31 +522,29 @@ export class PagerCommands {
 			case "prompts":
 				return this.prompts(rest[0], ctx);
 			case "projects":
-			case "project":
 				return this.projectList(rest, ctx);
 			case "follow":
 				return this.follow(rest[0], ctx);
 			case "log":
 				return this.log(ctx);
 			case "update":
-			case "upgrade":
 				return this.update(rest[0], ctx);
+			case "reset":
+				return this.reset(rest[0], ctx);
 			case "debug":
 				if (debugEnabled()) return this.debug(args.trim().replace(/^\S+\s*/, ""), ctx);
 				break;
 			case "close":
-			case "hide":
 				// The sheet closed above; an open pairing code or practice question goes too.
 				if (this.stopPairing) return this.cancelPairing(ctx);
 				if (this.stopPractice) return this.cancelPractice(ctx);
 				if (!sheetWasOpen) ctx.ui.notify("Nothing from /pager is open, so there's nothing to put away.", "info");
 				return;
 			case "help":
-			case "-h":
-			case "--help":
 				return this.showSheet(pagerUsage(this.updater?.running), "info", ctx);
 		}
-		this.showSheet(`🤔 /pager doesn't know "${sub}". Here's what it can do:\n\n${pagerUsage(this.updater?.running)}`, "warning", ctx);
+		const meant = closestCommand(typed);
+		this.showSheet(`🤔 /pager doesn't know "${sub}".${meant ? ` Did you mean /pager ${meant}?` : ""} Here's what it can do:\n\n${pagerUsage(this.updater?.running)}`, "warning", ctx);
 	}
 
 	/**
@@ -633,16 +769,16 @@ export class PagerCommands {
 			return;
 		}
 		ctx.ui.notify(
-			[`📱 ${count(devices.length, "paired device")}`, "", ...table(devices.map(describe)), "", "To unpair one: /pager revoke <name>"].join("\n"),
+			[`📱 ${count(devices.length, "paired device")}`, "", ...table(devices.map(describe)), "", "To unpair one: /pager unpair <name>"].join("\n"),
 			"info",
 		);
 	}
 
-	private revoke(query: string, ctx: { ui: PagerUI }): void {
+	private unpair(query: string, ctx: { ui: PagerUI }): void {
 		const names = this.state.devices().map(device => device.name);
 		const paired = names.length > 0 ? ` Paired now: ${listNames(names)}.` : " Nothing is paired right now.";
 		if (!query) {
-			ctx.ui.notify(`Which device should go? /pager revoke <name or id>.${paired}`, "warning");
+			ctx.ui.notify(`Which device should go? /pager unpair <name or id>.${paired}`, "warning");
 			return;
 		}
 		const removed = this.state.revoke(query);
@@ -690,11 +826,11 @@ export class PagerCommands {
 				["Paired", devices.length > 0 ? listNames(devices.map(device => device.name)) : "nothing yet"],
 				["Waiting", open > 0 ? `${count(open, "question")} in this window` : "no questions right now"],
 				["Push banners", this.pushSummary()],
-				["Summaries", this.summariesLine()],
-				["Prompts", this.promptsLine()],
 				...(this.updater ? [["Version", this.versionLine()] as [string, string]] : []),
 				["Host key", this.bridge.keyFingerprint],
 			]),
+			"",
+			...this.settingsLines(),
 		];
 		const started = this.launcher ? await openLaunches(new LaunchStore(this.state.home), this.launcher) : [];
 		if (started.length > 0) {
@@ -711,14 +847,191 @@ export class PagerCommands {
 		this.showSheet(lines.join("\n"), warnings.length > 0 ? "warning" : "info", ctx);
 	}
 
-	/** One line on the version and how it updates, for `/pager status`. */
+	/** One line on the version, for `/pager status`. How it updates is a setting, listed under it. */
 	private versionLine(): string {
 		const updater = this.updater!;
-		if (!updater.managed) return `${updater.running}, from a source checkout (git pull, then setup.sh)`;
+		if (!updater.managed) return `${updater.running}, from a source checkout`;
 		const latest = updater.cachedLatest();
-		const mode = updater.mode();
-		const news = latest && isNewer(latest, updater.running) ? `; ${latest} is out` : "";
-		return `${updater.running}${news} · updates ${mode === "auto" ? "install on their own" : mode === "notify" ? "are announced" : "are off"}`;
+		return latest && isNewer(latest, updater.running) ? `${updater.running} · ${latest} is out: /pager update installs it` : updater.running;
+	}
+
+	/** Every setting as it stands: what it's set to, what it would be untouched, and what that means right now. */
+	private settingRows(): SettingRow[] {
+		const settings = this.state.settings();
+		const defaults = defaultSettings();
+		const running: Settings = this.state.config;
+		const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+		return SETTING_KEYS.map(key => {
+			const command = SETTING_COMMANDS[key];
+			// A window keeps the name and port it started with, so a change in the file is still on its way here.
+			const waiting = RESTART_SETTINGS.includes(key) && !same(settings[key], running[key]);
+			return {
+				key,
+				label: command ? `/pager ${command}` : key,
+				now: settingValue(key, settings[key]),
+				standard: settingValue(key, defaults[key]),
+				changed: !same(settings[key], defaults[key]),
+				note: waiting ? `after a restart (still ${settingValue(key, running[key])} here)` : this.settingNote(key, settings),
+			};
+		});
+	}
+
+	/** What a setting's value means right now. Kept to about 34 characters, so a row doesn't wrap at 80 columns. */
+	private settingNote(key: SettingKey, settings: Settings): string {
+		switch (key) {
+			case "listen":
+				return LISTEN_NOTES[settings.listen] ?? (isTailscaleAddress(settings.listen) ? "this Tailscale address only" : "this address only");
+			case "prompts": {
+				const allowed = this.allowedLabels();
+				if (settings.prompts) return allowed.length > 0 ? `${listNames(allowed)} may send them` : "nobody allowed yet: /pager allow";
+				return allowed.length > 0 ? `allowed when on: ${listNames(allowed)}` : "no device may send one";
+			}
+			case "summaries":
+				if (!settings.summaries) return "rows show the agent's last words";
+				return settings.summaryModel ? "written by your summaryModel" : "written by a small model";
+			case "updates":
+				if (this.updater && !this.updater.managed) return "a checkout updates by git pull";
+				return settings.updates === "auto" ? "new versions install on their own" : settings.updates === "notify" ? "says when a new version is out" : "never checks; /pager update does";
+			case "summaryModel":
+				return settings.summaryModel ? "writes the session summaries" : "a small model is picked for you";
+			case "pushPreview":
+				return settings.pushPreview ? "banners quote the question" : "banners don't quote the question";
+			case "finishBannerSeconds":
+				return settings.finishBannerSeconds > 0 ? "banner when a longer run finishes" : "no banner when a run finishes";
+			case "port":
+				return "where your devices connect";
+			case "answerWindowSeconds":
+				return settings.answerWindowSeconds > 0 ? "when Oh My Pi's timeout is unknown" : "questions wait as long as it takes";
+			case "launchCommands":
+				return settings.launchCommands ? "starts sessions from your iPhone" : "finds omp or pi on PATH";
+			case "hostName": {
+				// Its default is this computer's own name, which the row only spells out when the two differ.
+				const standard = defaultSettings().hostName;
+				return settings.hostName === standard ? "the name your devices show" : `your devices show it; default ${settingValue(key, standard)}`;
+			}
+		}
+	}
+
+	/** The devices allowed to prompt, by the label `/pager allow` knows each by. */
+	private allowedLabels(): string[] {
+		const devices = this.state.devices();
+		return devices.filter(device => device.prompts?.allowed).map(device => deviceLabel(device, devices));
+	}
+
+	/** The settings part of `/pager status`: one row each, with what it is now and what it is by default. */
+	private settingsLines(): string[] {
+		const rows = this.settingRows();
+		const head: SettingRow = { key: "listen", label: "", now: "Now", standard: "Default", changed: false, note: "" };
+		// The name gets a row of its own shape, last: it is the one long value nearly everyone has, and in the
+		// columns it would push every row's note past the edge of a narrow terminal.
+		const name = rows.find(row => row.key === "hostName")!;
+		const columns = rows.filter(row => row !== name);
+		const widths = (["label", "now", "standard"] as const).map(column => Math.max(...[head, ...columns].map(row => row[column].length)));
+		const line = (row: SettingRow) => `  ${row.label.padEnd(widths[0]!)}   ${row.now.padEnd(widths[1]!)}   ${row.standard.padEnd(widths[2]!)}   ${row.note}`.trimEnd();
+		const changed = rows.filter(countsAsChanged).map(row => row.key);
+		return [
+			"Settings, shared by every agent window on this computer",
+			"",
+			line(head),
+			...columns.filter(row => row.label.startsWith("/")).map(line),
+			"",
+			`  Keys in ${path.join(shortFolder(this.state.home), "config.json")}:`,
+			...columns.filter(row => !row.label.startsWith("/")).map(line),
+			`  ${name.label.padEnd(widths[0]!)}   ${name.now}   ${name.note}`,
+			"",
+			changed.length > 0
+				? `Not at ${changed.length === 1 ? "its default" : "their defaults"}: ${listNames(changed)}. /pager reset puts ${changed.length === 1 ? "it" : "them"} back, and asks first.`
+				: "Every setting is at its default.",
+		];
+	}
+
+	/** What putting `rows` back to their defaults does beyond the values themselves, a sentence each. */
+	private resetEffects(rows: readonly SettingRow[]): string[] {
+		const keys = rows.map(row => row.key);
+		const effects: string[] = [];
+		if (keys.includes("listen")) {
+			const plan = listenPlan({ listen: defaultSettings().listen, port: this.state.config.port }, this.addresses());
+			effects.push(plan.note ? "Tailscale isn't running, so on auto only this computer can connect until it is." : `On auto, your devices reach this computer at ${plan.urls.join(", ")}.`);
+		}
+		if (keys.includes("prompts")) effects.push("With prompts off, no device can send one until /pager prompts on. The devices you allowed stay allowed.");
+		const later = keys.filter(key => RESTART_SETTINGS.includes(key));
+		if (later.length > 0) effects.push(`The new ${listNames(later)} ${later.length === 1 ? "applies" : "apply"} once your agent windows restart.`);
+		if (keys.includes("port") && this.state.devices().length > 0) effects.push("Your devices saved the old port when they paired, so pair them again after that: /pager pair.");
+		return effects;
+	}
+
+	/** `/pager reset [setting|all]`: put settings back to their defaults. Never unpairs anything. */
+	private async reset(arg: string | undefined, ctx: { ui: PagerUI }): Promise<void> {
+		const rows = this.settingRows();
+		const changed = rows.filter(countsAsChanged);
+		const choice = arg?.toLowerCase();
+		if (choice && choice !== "all") {
+			const row = rows.find(candidate => candidate.key.toLowerCase() === choice || candidate.label.toLowerCase() === `/pager ${choice}`);
+			if (!row) {
+				ctx.ui.notify(`🤔 No setting goes by "${arg}". They are ${listNames(rows.map(candidate => candidate.key))}. /pager status shows what each is set to. Nothing changed.`, "warning");
+				return;
+			}
+			if (!row.changed) {
+				ctx.ui.notify(`👍 ${row.key} is already at its default (${row.standard}). Nothing changed.`, "info");
+				return;
+			}
+			return this.applyReset([row], ctx);
+		}
+		if (changed.length === 0) {
+			ctx.ui.notify("✨ Every setting is already at its default, so there's nothing to put back.", "info");
+			return;
+		}
+		if (choice === "all") return this.applyReset(changed, ctx);
+		const moves = listNames(changed.map(row => `${row.key} from ${row.now} to ${row.standard}`));
+		const kept = "Paired devices stay paired, and nothing else is touched.";
+		if (!ctx.ui.confirm) {
+			ctx.ui.notify(
+				[
+					`↩️ /pager reset all would put ${count(changed.length, "setting")} back: ${moves}.`,
+					...this.resetEffects(changed),
+					kept,
+					"",
+					"Run /pager reset all to do it, or /pager reset <setting> for just one.",
+				].join("\n"),
+				"info",
+			);
+			return;
+		}
+		const agreed = await ctx.ui.confirm(
+			`↩️ Put ${count(changed.length, "setting")} back to ${changed.length === 1 ? "its default" : "their defaults"}?`,
+			[`That takes ${moves}.`, ...this.resetEffects(changed), kept].join(" "),
+		);
+		if (!agreed) {
+			ctx.ui.notify("👍 Nothing changed. /pager reset <setting> puts back just one.", "info");
+			return;
+		}
+		return this.applyReset(changed, ctx);
+	}
+
+	private async applyReset(rows: readonly SettingRow[], ctx: { ui: PagerUI }): Promise<void> {
+		const keys = rows.map(row => row.key);
+		const effects = this.resetEffects(rows.filter(row => row.key !== "listen"));
+		const before = this.bridge.urls();
+		// The window that serves devices has to follow a new listen setting, as after /pager listen.
+		if (keys.includes("listen")) await this.bridge.listen(defaultSettings().listen);
+		this.state.resetSettings(keys);
+		const lines = [`↩️ Back to ${rows.length === 1 ? "its default" : "their defaults"}: ${listNames(rows.map(row => `${row.key} (${row.standard})`))}.`, ...effects];
+		let level: "info" | "warning" = "info";
+		if (keys.includes("listen")) {
+			const { urls, warnings } = this.reach();
+			lines.push(urls.length > 0 ? `Your devices reach this computer at ${urls.join(", ")}.` : "Your devices can't reach this computer right now.", ...warnings.map(warning => `⚠️  ${warning}`));
+			const lost = this.lostAddresses(before, urls);
+			if (lost) lines.push(lost);
+			if (warnings.length > 0 || urls.length === 0) level = "warning";
+		}
+		ctx.ui.notify(lines.join("\n"), level);
+	}
+
+	/** What to do about paired devices that knew this computer at an address it no longer serves; undefined when none did. */
+	private lostAddresses(before: readonly string[], urls: readonly string[]): string | undefined {
+		const lost = before.filter(url => !urls.includes(url));
+		if (this.state.devices().length === 0 || lost.length === 0 || urls.length === 0) return undefined;
+		return `Devices paired at ${listNames(lost)} can't use ${lost.length === 1 ? "it" : "those"} now. If one can't connect, run /pager pair and scan again.`;
 	}
 
 	/** `/pager update [auto|notify|off]`: get the latest version now, or choose how updates happen. */
@@ -843,22 +1156,19 @@ export class PagerCommands {
 		// The same setting again still tries to open a device port that couldn't open before.
 		if (setting !== current || before.length === 0) await this.bridge.listen(setting);
 		const { urls, warnings } = this.reach();
-		const meaning = mode?.meaning ?? addressMeaning(setting);
 		const lines = [
-			setting === current ? `📡 Already listening on ${setting}: ${meaning.charAt(0).toLowerCase()}${meaning.slice(1)}.` : `📡 Now listening on ${setting}: ${meaning.charAt(0).toLowerCase()}${meaning.slice(1)}.`,
+			`📡 ${setting === current ? "Already" : "Now"} listening on ${setting}: ${listenMeaning(setting)}.`,
 			urls.length > 0 ? `Your devices reach this computer at ${urls.join(", ")}.` : "Your devices can't reach this computer right now.",
 		];
 		if (setting !== current) lines.push("Every agent window here follows; no restart needed.");
 		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
 		// A device keeps the addresses it paired with; one that lost them all needs to pair again.
-		const lost = before.filter(url => !urls.includes(url));
-		if (this.state.devices().length > 0 && lost.length > 0 && urls.length > 0) {
-			lines.push("", `Devices paired at ${listNames(lost)} can't use ${lost.length === 1 ? "it" : "those"} now. If one can't connect, run /pager pair and scan again.`);
-		}
+		const lost = this.lostAddresses(before, urls);
+		if (lost) lines.push("", lost);
 		ctx.ui.notify(lines.join("\n"), warnings.length > 0 || urls.length === 0 ? "warning" : "info");
 	}
 
-	/** One line on session summaries, for `/pager status` and `/pager summaries`. */
+	/** One line on session summaries, for `/pager summaries`. */
 	private summariesLine(): string {
 		if (!this.state.summariesOn()) return "off: rows show the agent's own last words";
 		const model = this.state.summaryModel();
@@ -899,10 +1209,9 @@ export class PagerCommands {
 	private static readonly PROMPT_POWER =
 		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands, and it can start a new session in a folder you've worked in here (/pager projects). Each one needs Face ID on the phone, shows up in this terminal, and lands in /pager log.";
 
-	/** One line on prompts, for `/pager status` and `/pager prompts`. */
+	/** One line on prompts, for `/pager prompts`. */
 	private promptsLine(): string {
-		const devices = this.state.devices();
-		const allowed = devices.filter(device => device.prompts?.allowed).map(device => deviceLabel(device, devices));
+		const allowed = this.allowedLabels();
 		if (!this.state.promptsOn()) return allowed.length > 0 ? `off (${listNames(allowed)} allowed once they're back on)` : "off";
 		return allowed.length > 0 ? `on for ${listNames(allowed)}` : "on, but no device is allowed yet";
 	}
@@ -922,7 +1231,7 @@ export class PagerCommands {
 		if (ambiguous.length > 0) {
 			const labels = ambiguous.map(label);
 			ctx.ui.notify(
-				`${ambiguous.length} paired devices go by "${query.trim()}": ${listNames(labels)}. Which one? Say /pager allow ${labels[0]}, for example. Nothing changed yet. If one of them isn't yours, /pager revoke it by the same label.`,
+				`${ambiguous.length} paired devices go by "${query.trim()}": ${listNames(labels)}. Which one? Say /pager allow ${labels[0]}, for example. Nothing changed yet. If one of them isn't yours, /pager unpair it by the same label.`,
 				"warning",
 			);
 			return;
@@ -1036,8 +1345,7 @@ export class PagerCommands {
 
 	/** Who can start a session right now, in a sentence. */
 	private startLine(): string {
-		const devices = this.state.devices();
-		const allowed = devices.filter(device => device.prompts?.allowed).map(device => deviceLabel(device, devices));
+		const allowed = this.allowedLabels();
 		if (allowed.length === 0) return "No device may start one yet: /pager allow <name> lets an iPhone send prompts and start sessions.";
 		if (!this.state.promptsOn()) return `Prompts are off, so nothing starts until /pager prompts on.`;
 		return `${listNames(allowed)} can start one, with Face ID each time.`;
@@ -1095,9 +1403,13 @@ export class PagerCommands {
 		const running = window.running();
 		follower.start(target, running);
 		ui.notify(
-			running
-				? `🧭 Following the task that's under way. Wander off: how it ends shows in Session on your iPhone.`
-				: `🧭 Ready. Your next prompt is the task I'll follow, and how it ends shows in Session on your iPhone.`,
+			[
+				running
+					? `🧭 Following the task that's under way. Wander off: how it ends shows in Session on your iPhone.`
+					: `🧭 Ready. Your next prompt is the task I'll follow, and how it ends shows in Session on your iPhone.`,
+				"",
+				"Good to know: files your checks write count as a change unless Git ignores them, so ignore coverage and the like. Ignored files (.env, node_modules) aren't compared, so a change there can leave a pass looking current.",
+			].join("\n"),
 			"info",
 		);
 	}
@@ -1202,7 +1514,7 @@ export class PagerCommands {
 
 	/** One line on what a banner says, for `/pager push`. */
 	private previewLine(): string {
-		if (!this.state.config.pushPreview) return 'only that something needs you ("pushPreview" is false in config.json)';
+		if (!this.state.pushPreview()) return 'only that something needs you ("pushPreview" is false in config.json)';
 		if (this.state.apns()) return "the project, this computer and the question's first line";
 		const relayed = this.relayedDevices();
 		const sealed = relayed.filter(device => device.push?.previewKey).length;

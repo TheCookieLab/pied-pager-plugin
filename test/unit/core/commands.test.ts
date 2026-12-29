@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairedNextSteps, pairingUrl, projectNames, sinceDay } from "../../../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, closestCommand, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairedNextSteps, pairingUrl, projectNames, SETTING_KEYS, sinceDay, welcomeMessage } from "../../../core/commands";
 import type { PagerBridge, PagerWindow } from "../../../core/commands";
 import { Follower } from "../../../core/follow";
 import { LaunchStore } from "../../../core/launch";
@@ -10,7 +10,7 @@ import { ProjectStore } from "../../../core/projects";
 import { appendAudit } from "../../../core/prompts";
 import type { WireFollow } from "../../../core/protocol";
 import { RequestBook } from "../../../core/requests";
-import type { HostState } from "../../../core/state";
+import { defaultSettings, HostState } from "../../../core/state";
 import { ompPagerUI } from "../../../omp/ui";
 import { practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, routeFix, routeOf } from "../../../core/practice";
 import { FAST_TIMING, tempHome, TestDevice, testState, waitFor } from "../../helpers";
@@ -190,7 +190,7 @@ describe("/pager", () => {
 		await commands.run("devices", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🎙️ can prompt");
 		await commands.run("status", ui.ctx);
-		expect(ui.sheet()).toMatch(/Prompts +on for iPhone/);
+		expect(ui.sheet()).toMatch(/\/pager prompts +on +off +iPhone may send them/);
 
 		await commands.run("prompts off", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🔇 Prompts are off.");
@@ -217,7 +217,7 @@ describe("/pager", () => {
 		expect(state.device("abcdef123456")?.prompts?.allowed).toBe(true);
 		expect(state.device("fedcba654321")?.prompts?.allowed).toBeUndefined();
 		await commands.run("status", ui.ctx);
-		expect(ui.sheet()).toMatch(/Prompts +on for iPhone \(abcdef12\)/);
+		expect(ui.sheet()).toMatch(/\/pager prompts +on +off +iPhone \(abcdef12\) may send them/);
 
 		await commands.run("disallow iPhone", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🔇 iPhone (abcdef12) and iPhone (fedcba65) can't send prompts anymore.");
@@ -360,7 +360,7 @@ describe("/pager", () => {
 		]);
 	});
 
-	test("devices, revoke and status", async () => {
+	test("devices, unpair and status", async () => {
 		const { state, commands, released } = await setup();
 		const ui = fakeUi();
 		await commands.run("devices", ui.ctx);
@@ -370,12 +370,14 @@ describe("/pager", () => {
 		const listed = ui.notes.pop()!.text;
 		expect(listed).toContain("📱 1 paired device\n");
 		expect(listed).toMatch(/ {2}iPhone {3}abcdef12 · paired today/);
-		await commands.run("revoke", ui.ctx);
+		expect(listed).toContain("To unpair one: /pager unpair <name>");
+		await commands.run("unpair", ui.ctx);
 		const which = ui.notes.pop()!;
 		expect(which.level).toBe("warning");
-		expect(which.text).toContain("Paired now: iPhone.");
-		await commands.run("revoke ipad", ui.ctx);
+		expect(which.text).toContain("Which device should go? /pager unpair <name or id>. Paired now: iPhone.");
+		await commands.run("unpair ipad", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain('No paired device goes by "ipad"');
+		// The older name still works: apps and notes from before quote it.
 		await commands.run("revoke iphone", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("👋 Unpaired iPhone. It can no longer");
 		// Its badge stops counting this computer's questions.
@@ -387,8 +389,11 @@ describe("/pager", () => {
 		expect(status).toContain("Next: /pager pair");
 		await commands.run("bogus", ui.ctx);
 		const unknown = ui.sheet()!;
-		expect(unknown).toContain(`/pager doesn't know "bogus"`);
+		expect(unknown).toContain(`/pager doesn't know "bogus". Here's what it can do:`);
 		expect(unknown).toContain("/pager pair");
+		// A near miss is told what it probably meant.
+		await commands.run("stauts", ui.ctx);
+		expect(ui.sheet()).toContain(`/pager doesn't know "stauts". Did you mean /pager status? Here's what it can do:`);
 		await commands.run("help", ui.ctx);
 		expect(ui.sheet()).toStartWith("📟 Pied Pager:");
 	});
@@ -465,7 +470,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "projects ", "follow ", "log", "update ", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "status", "devices", "unpair ", "allow ", "disallow ", "listen ", "prompts ", "summaries ", "push ", "update ", "reset ", "projects ", "follow ", "log", "help"]);
 		expect(pagerCompletions("projects ", devices)!.map(item => item.value)).toEqual(["projects forget "]);
 		expect(pagerCompletions("projects forget ", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget shop-api", "projects forget Site"]);
 		expect(pagerCompletions("projects forget si", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget Site"]);
@@ -480,9 +485,13 @@ describe("/pager", () => {
 		expect(pagerCompletions("push t", devices)!.map(item => item.value)).toEqual(["push test"]);
 		expect(pagerCompletions("pair c", devices)!.map(item => item.value)).toEqual(["pair cancel"]);
 		expect(pagerCompletions("try ", devices)!.map(item => item.value)).toEqual(["try cancel"]);
-		expect(pagerCompletions("re", devices)!.map(item => item.label)).toEqual(["revoke <name>"]);
+		expect(pagerCompletions("un", devices)!.map(item => item.label)).toEqual(["unpair <name>"]);
+		expect(pagerCompletions("re", devices)!.map(item => item.label)).toEqual(["reset [setting|all]"]);
+		expect(pagerCompletions("reset ", devices)!.map(item => item.value)).toEqual(["reset all", ...SETTING_KEYS.map(key => `reset ${key}`)]);
+		expect(pagerCompletions("reset p", devices)!.map(item => item.value)).toEqual(["reset prompts", "reset pushPreview", "reset port"]);
 		expect(pagerCompletions("x", devices)).toBeNull();
 		expect(pagerCompletions("revoke ", devices)!.map(item => item.value)).toEqual(["revoke David's iPhone", "revoke Watch"]);
+		expect(pagerCompletions("unpair ", devices)!.map(item => item.value)).toEqual(["unpair David's iPhone", "unpair Watch"]);
 		expect(pagerCompletions("unpair wa", devices)!.map(item => item.value)).toEqual(["unpair Watch"]);
 		expect(pagerCompletions("revoke ", [])).toBeNull();
 		expect(pagerCompletions("pair now", devices)).toBeNull();
@@ -532,13 +541,18 @@ describe("/pager", () => {
 		const changed = ui.notes.pop()!;
 		expect(changed.level).toBe("info");
 		expect(changed.text).toStartWith("📡 Now listening on lan: every network here");
+		// Tailscale keeps its capital mid-sentence.
+		await commands.run("listen tailscale", ui.ctx);
+		expect(ui.notes.pop()!.text).toStartWith("📡 Now listening on tailscale: Tailscale only");
+		await commands.run("listen lan", ui.ctx);
+		ui.notes.pop();
 		expect(changed.text).toContain("at https://100.70.0.1:47474, https://192.168.1.5:47474.");
-		expect(set).toEqual(["lan"]);
+		expect(set).toEqual(["lan", "tailscale", "lan"]);
 		expect(state.listenSetting()).toBe("lan");
 
 		await commands.run("listen lan", ui.ctx);
 		expect(ui.notes.pop()!.text).toStartWith("📡 Already listening on lan");
-		expect(set).toEqual(["lan"]);
+		expect(set).toEqual(["lan", "tailscale", "lan"]);
 
 		// Moving away from an address a paired device knows says how to recover.
 		state.addDevice({ deviceId: "d-1", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
@@ -553,13 +567,168 @@ describe("/pager", () => {
 		expect(stranger.text).toContain("This computer has no address 10.9.9.9. Its addresses: 192.168.1.5 and 100.70.0.1. Nothing changed.");
 		await commands.run("listen wifi", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain('/pager listen takes auto, tailscale, lan, loopback, or one of this computer\'s addresses, not "wifi"');
-		expect(set).toEqual(["lan", "192.168.1.5"]);
+		expect(set).toEqual(["lan", "tailscale", "lan", "192.168.1.5"]);
 		expect(state.listenSetting()).toBe("192.168.1.5");
 
 		// The same setting again retries a device port that couldn't open.
 		urls = [];
 		await commands.run("listen 192.168.1.5", ui.ctx);
-		expect(set).toEqual(["lan", "192.168.1.5", "192.168.1.5"]);
+		expect(set).toEqual(["lan", "tailscale", "lan", "192.168.1.5", "192.168.1.5"]);
+	});
+});
+
+describe("/pager status settings and /pager reset", () => {
+	/** A computer as a fresh install leaves it, with a bridge that follows `listen` like the serving window. */
+	async function fresh(confirm?: boolean) {
+		const state = await HostState.open(tempHome());
+		const set: string[] = [];
+		const bridge: PagerBridge = { ...fakeBridge(), listen: async setting => void (state.updateConfig({ listen: setting }), set.push(setting)) };
+		const commands = new PagerCommands(state, new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName }), bridge, FAST_TIMING);
+		commands.addresses = () => ["192.168.1.5"];
+		cleanup.push(() => commands.dispose());
+		const notes: { text: string; level: string }[] = [];
+		const asked: string[] = [];
+		const ui = {
+			notify: (text: string, level: string) => void notes.push({ text, level }),
+			setPanel: () => {},
+			...(confirm === undefined ? {} : { confirm: async (title: string, message: string) => (asked.push(`${title}\n${message}`), confirm) }),
+		};
+		const edit = (change: Record<string, unknown>) => {
+			const file = path.join(state.home, "config.json");
+			fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), ...change }));
+		};
+		return { state, set, notes, asked, edit, run: (args: string) => commands.run(args, { ui }) };
+	}
+
+	test("status lists every setting with what it is now and what it is by default", async () => {
+		const { state, notes, run, edit } = await fresh();
+		await run("status");
+		const status = notes.pop()!.text;
+		expect(status).toContain("Settings, shared by every agent window on this computer");
+		expect(status).toMatch(/\n {2,}Now +Default\n/);
+		expect(status).toMatch(/ {2}\/pager listen +auto +auto +Tailscale, else this computer only\n/);
+		expect(status).toMatch(/ {2}\/pager prompts +off +off +no device may send one\n/);
+		expect(status).toMatch(/ {2}\/pager summaries +on +on +written by a small model\n/);
+		expect(status).toMatch(/ {2}\/pager update +auto +auto +new versions install on their own\n/);
+		expect(status).toContain(`  Keys in ${path.join(state.home, "config.json")}:`);
+		expect(status).toMatch(/ {2}pushPreview +true +true +banners quote the question\n/);
+		expect(status).toMatch(/ {2}finishBannerSeconds +30 +30 +banner when a longer run finishes\n/);
+		expect(status).toMatch(/ {2}port +47474 +47474 +where your devices connect\n/);
+		expect(status).toMatch(/ {2}launchCommands +not set +not set /);
+		// The name is the one long value nearly everyone has, so its row stands outside the columns, last.
+		expect(status).toMatch(/ {2}hostName +"[^"]+" {3}the name your devices show\n\n/);
+		// Rows stay inside a terminal 80 columns wide, where a wrapped row would break the table.
+		for (const row of status.split("\n").filter(line => /^ {2}(\/pager |[a-z][A-Za-z]+ {2})/.test(line) && !line.includes("hostName"))) expect(row.length).toBeLessThanOrEqual(80);
+		// Every setting has a row, under the command that changes it or its key in the file.
+		for (const key of SETTING_KEYS) expect(status).toMatch(new RegExp(`\\n {2}(/pager ${key.replace(/s$/, "")}s?|${key}) `));
+		expect(status).toContain("Every setting is at its default.");
+
+		// Changes made here, in another window or by hand all show, beside the default they left.
+		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		await run("allow iphone");
+		await run("summaries off");
+		edit({ finishBannerSeconds: 0, summaryModel: "anthropic/claude-haiku-with-a-long-name", launchCommands: { omp: ["/opt/homebrew/bin/omp"] } });
+		await run("status");
+		const changed = notes.pop()!.text;
+		expect(changed).toMatch(/\/pager prompts +on +off +iPhone may send them\n/);
+		expect(changed).toMatch(/\/pager summaries +off +on +rows show the agent's last words\n/);
+		expect(changed).toMatch(/finishBannerSeconds +0 +30 +no banner when a run finishes\n/);
+		expect(changed).toMatch(/summaryModel +"anthropic\/claude-h… +"" +writes the session summaries\n/);
+		expect(changed).toMatch(/launchCommands +\{"omp":\["\/opt\/homeb… +not set +starts sessions from your iPhone\n/);
+		expect(changed).toContain("Not at their defaults: prompts, summaries, summaryModel, finishBannerSeconds, and launchCommands. /pager reset puts them back, and asks first.");
+	});
+
+	test("a port or name changed in the file says it waits for a restart, and the name never counts as changed", async () => {
+		const { notes, run, edit } = await fresh();
+		edit({ port: 50123, hostName: "Studio" });
+		await run("status");
+		const status = notes.pop()!.text;
+		expect(status).toMatch(/port +50123 +47474 +after a restart \(still 47474 here\)\n/);
+		expect(status).toMatch(/hostName +"Studio" {3}after a restart \(still "[^"]+" here\)\n/);
+		expect(status).toContain("Not at its default: port. /pager reset puts it back, and asks first.");
+	});
+
+	test("reset asks first, says what it means, and leaves pairings and allowances alone", async () => {
+		const { state, set, notes, asked, run, edit } = await fresh(true);
+		await run("reset");
+		expect(notes.pop()!.text).toContain("Every setting is already at its default");
+		expect(asked).toHaveLength(0);
+
+		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		await run("allow iphone");
+		await run("listen lan");
+		state.updateConfig({ updates: "notify" });
+		edit({ port: 50123, hostName: "Studio", pushPreview: false });
+		notes.length = 0;
+		await run("reset");
+		expect(asked).toEqual([
+			"↩️ Put 5 settings back to their defaults?\nThat takes listen from lan to auto, prompts from on to off, updates from notify to auto, pushPreview from false to true, and port from 50123 to 47474. " +
+				"Tailscale isn't running, so on auto only this computer can connect until it is. " +
+				"With prompts off, no device can send one until /pager prompts on. The devices you allowed stay allowed. " +
+				"The new port applies once your agent windows restart. Your devices saved the old port when they paired, so pair them again after that: /pager pair. " +
+				"Paired devices stay paired, and nothing else is touched.",
+		]);
+		const done = notes.pop()!.text;
+		expect(done).toStartWith("↩️ Back to their defaults: listen (auto), prompts (off), updates (auto), pushPreview (true), and port (47474).");
+		expect(done).toContain("Your devices reach this computer at https://127.0.0.1:47474.");
+		expect(set).toEqual(["lan", "auto"]);
+		expect(state.settings()).toEqual({ ...defaultSettings(), hostName: "Studio" });
+		expect(state.pushPreview()).toBe(true);
+		// The window goes on serving on the port it opened; the device and its allowance are untouched.
+		expect(state.config.port).toBe(47474);
+		expect(state.device("abcdef123456")?.prompts?.allowed).toBe(true);
+		await run("status");
+		expect(notes.pop()!.text).toMatch(/\/pager prompts +off +off +allowed when on: iPhone\n/);
+	});
+
+	test("a no changes nothing", async () => {
+		const { state, notes, asked, run } = await fresh(false);
+		await run("summaries off");
+		await run("reset");
+		expect(asked).toHaveLength(1);
+		expect(asked[0]).toStartWith("↩️ Put 1 setting back to its default?\nThat takes summaries from off to on.");
+		expect(notes.pop()!.text).toContain("Nothing changed");
+		expect(state.summariesOn()).toBe(false);
+	});
+
+	test("where nothing can ask, reset shows the plan and reset all carries it out", async () => {
+		const { state, notes, run } = await fresh();
+		await run("summaries off");
+		state.updateConfig({ updates: "off" });
+		await run("reset");
+		const plan = notes.pop()!.text;
+		expect(plan).toStartWith("↩️ /pager reset all would put 2 settings back: summaries from off to on and updates from off to auto.");
+		expect(plan).toContain("Run /pager reset all to do it, or /pager reset <setting> for just one.");
+		expect(state.summariesOn()).toBe(false);
+		await run("reset all");
+		expect(notes.pop()!.text).toBe("↩️ Back to their defaults: summaries (on) and updates (auto).");
+		expect(state.settings()).toEqual(defaultSettings());
+	});
+
+	test("reset takes one setting by its key or its command's name, and the name only when asked for it", async () => {
+		const { state, notes, asked, run, edit } = await fresh(true);
+		await run("summaries off");
+		state.updateConfig({ updates: "notify" });
+		edit({ hostName: "Studio" });
+		await run("reset summaries");
+		expect(notes.pop()!.text).toBe("↩️ Back to its default: summaries (on).");
+		expect(state.summariesOn()).toBe(true);
+		await run("reset summaries");
+		expect(notes.pop()!.text).toBe("👍 summaries is already at its default (on). Nothing changed.");
+		await run("reset UPDATE");
+		expect(notes.pop()!.text).toBe("↩️ Back to its default: updates (auto).");
+		await run("reset volume");
+		const unknown = notes.pop()!;
+		expect(unknown.level).toBe("warning");
+		expect(unknown.text).toContain('No setting goes by "volume".');
+		// Naming one never asks, and "all" never renames this computer.
+		expect(asked).toHaveLength(0);
+		await run("reset all");
+		expect(notes.pop()!.text).toContain("Every setting is already at its default");
+		expect(state.settings().hostName).toBe("Studio");
+		await run("reset hostName");
+		expect(notes.pop()!.text).toContain("The new hostName applies once your agent windows restart.");
+		expect(state.settings().hostName).toBe(defaultSettings().hostName);
 	});
 });
 
@@ -866,9 +1035,45 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(16);
+		expect(rows.length).toBe(17);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
+	});
+
+	test("groups the list by what you're doing, each command once", () => {
+		const lines = PAGER_USAGE.split("\n");
+		const headings = lines.filter(line => line !== "" && !line.startsWith(" ") && !line.startsWith("📟") && !line.startsWith("/pager"));
+		expect(headings).toEqual(["Start here", "Your devices", "Settings", "Your sessions"]);
+		const names = lines.filter(line => line.startsWith("  /pager ")).map(line => line.trim().split(" ")[1]);
+		expect(new Set(names).size).toBe(names.length);
+		expect(names.slice(0, 3)).toEqual(["pair", "try", "status"]);
+		// Follow through's fine print belongs to /pager follow, not to a list of every command.
+		expect(PAGER_USAGE).not.toContain("Git ignores");
+		// No row wraps in a terminal 80 columns wide.
+		for (const line of lines.slice(1)) expect(line.length).toBeLessThanOrEqual(80);
+	});
+
+	test("guesses the command a slip or a likely word meant", () => {
+		expect(closestCommand("stat")).toBe("status");
+		expect(closestCommand("pare")).toBe("pair");
+		expect(closestCommand("devcies")).toBe("devices");
+		expect(closestCommand("revok")).toBe("unpair");
+		expect(closestCommand("s")).toBeUndefined();
+		expect(closestCommand("bogus")).toBeUndefined();
+	});
+
+	test("says hello once per computer, and only while nothing is paired", async () => {
+		const fresh = await HostState.open(tempHome());
+		expect(welcomeMessage(fresh)).toContain("/pager pair");
+		expect(welcomeMessage(fresh)).toBeUndefined();
+		// Another window on the same computer has nothing to add.
+		expect(welcomeMessage(await HostState.open(fresh.home))).toBeUndefined();
+		const paired = await HostState.open(tempHome());
+		paired.addDevice({ deviceId: "d-1", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		expect(welcomeMessage(paired)).toBeUndefined();
+		// Unpairing later doesn't make someone new again.
+		paired.revoke("d-1");
+		expect(welcomeMessage(paired)).toBeUndefined();
 	});
 });
 

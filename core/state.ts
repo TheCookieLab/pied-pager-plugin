@@ -140,6 +140,54 @@ interface PairingOfferRecord {
 
 export const DEFAULT_PORT = 47474;
 export const DEFAULT_FINISH_BANNER_SECONDS = 30;
+
+/** The settings a person can change: every key of `config.json` but the computer's own id. */
+export type Settings = Omit<HostConfig, "hostId">;
+export type SettingKey = keyof Settings;
+
+/**
+ * Settings a running window keeps as it loaded them: its servers are already open on the port, and its
+ * questions already carry the name. A change to one reaches a window when it restarts; every other
+ * setting is read again each time it's used.
+ */
+export const RESTART_SETTINGS: readonly SettingKey[] = ["hostName", "port", "answerWindowSeconds"];
+
+/** What each setting is until someone changes it. The name is this computer's own. */
+export function defaultSettings(): Settings {
+	return {
+		hostName: os.hostname().replace(/\.local$/, ""),
+		port: DEFAULT_PORT,
+		listen: "auto",
+		answerWindowSeconds: 0,
+		pushPreview: true,
+		finishBannerSeconds: DEFAULT_FINISH_BANNER_SECONDS,
+		summaries: true,
+		summaryModel: "",
+		prompts: false,
+		updates: "auto",
+	};
+}
+
+/** The settings in `stored`, with the default wherever it has none. */
+function settingsOf(stored: Partial<HostConfig>): Settings {
+	const defaults = defaultSettings();
+	const settings: Settings = {
+		hostName: stored.hostName ?? defaults.hostName,
+		port: stored.port ?? defaults.port,
+		listen: stored.listen ?? defaults.listen,
+		answerWindowSeconds: stored.answerWindowSeconds ?? defaults.answerWindowSeconds,
+		pushPreview: stored.pushPreview ?? defaults.pushPreview,
+		finishBannerSeconds: stored.finishBannerSeconds ?? defaults.finishBannerSeconds,
+		summaries: stored.summaries ?? defaults.summaries,
+		summaryModel: stored.summaryModel ?? defaults.summaryModel,
+		prompts: stored.prompts ?? defaults.prompts,
+		updates: UPDATE_MODES.includes(stored.updates as UpdateMode) ? (stored.updates as UpdateMode) : defaults.updates,
+	};
+	const launchCommands = launchCommandsOf(stored.launchCommands);
+	if (launchCommands) settings.launchCommands = launchCommands;
+	return settings;
+}
+
 export const PAIRING_TTL_MS = 10 * 60 * 1000;
 const LEGACY_PAIRING_ATTEMPTS = 5;
 
@@ -247,21 +295,7 @@ export class HostState {
 		// The first session to start picks the host id; any others started alongside adopt it.
 		const stored =
 			readJson<Partial<HostConfig>>(configFile) ?? createOnce<Partial<HostConfig>>(configFile, { hostId: uuidv7() }, readJson) ?? {};
-		const config: HostConfig = {
-			hostId: stored.hostId ?? uuidv7(),
-			hostName: stored.hostName ?? os.hostname().replace(/\.local$/, ""),
-			port: stored.port ?? DEFAULT_PORT,
-			listen: stored.listen ?? "auto",
-			answerWindowSeconds: stored.answerWindowSeconds ?? 0,
-			pushPreview: stored.pushPreview ?? true,
-			finishBannerSeconds: stored.finishBannerSeconds ?? DEFAULT_FINISH_BANNER_SECONDS,
-			summaries: stored.summaries ?? true,
-			summaryModel: stored.summaryModel ?? "",
-			prompts: stored.prompts ?? false,
-			updates: UPDATE_MODES.includes(stored.updates as UpdateMode) ? (stored.updates as UpdateMode) : "auto",
-		};
-		const launchCommands = launchCommandsOf(stored.launchCommands);
-		if (launchCommands) config.launchCommands = launchCommands;
+		const config: HostConfig = { hostId: stored.hostId ?? uuidv7(), ...settingsOf(stored) };
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
 		const keyFile = path.join(home, "host-key.json");
@@ -322,8 +356,51 @@ export class HostState {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.listen ?? this.config.listen;
 	}
 
+	/**
+	 * True once per computer, for whichever window asks first, and false ever after: the moment to say hello.
+	 * Creating the file is the claim, so windows that start together can't both win it.
+	 */
+	claimWelcome(): boolean {
+		try {
+			fs.writeFileSync(this.file("welcomed"), `${new Date().toISOString()}\n`, { flag: "wx" });
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Whether banners carry the question's words, re-read like {@link summariesOn}: the window that pages may not be the one that changed it. */
+	pushPreview(): boolean {
+		return readJson<Partial<HostConfig>>(this.file("config.json"))?.pushPreview ?? this.config.pushPreview;
+	}
+
+	/** Every setting as `config.json` holds it right now, whichever window last changed it. */
+	settings(): Settings {
+		return settingsOf(readJson<Partial<HostConfig>>(this.file("config.json")) ?? this.config);
+	}
+
+	/**
+	 * Put settings back to their defaults, for every window on this computer. Paired devices, what each may
+	 * do, and this computer's id and keys are not settings, and stay.
+	 */
+	resetSettings(keys: readonly SettingKey[]): void {
+		const defaults: Partial<Settings> = defaultSettings();
+		const reset = (config: Partial<HostConfig>, key: SettingKey) => {
+			if (key in defaults) Object.assign(config, { [key]: defaults[key] });
+			else delete config[key];
+		};
+		withLock(this.home, () => {
+			const file = this.file("config.json");
+			const stored = readJson<Partial<HostConfig>>(file) ?? {};
+			for (const key of keys) reset(stored, key);
+			writeJson(file, stored);
+		});
+		// This window goes on serving under the name and port it started with.
+		for (const key of keys) if (!RESTART_SETTINGS.includes(key)) reset(this.config, key);
+	}
+
 	/** Change config settings for every window on this computer. */
-	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen" | "updates">>): void {
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen" | "updates" | "pushPreview">>): void {
 		withLock(this.home, () => {
 			const file = this.file("config.json");
 			const stored = readJson<Partial<HostConfig>>(file) ?? {};

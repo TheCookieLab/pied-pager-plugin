@@ -402,7 +402,7 @@ describe("push relay", () => {
 	test("pushPreview off on the computer seals nothing, the test banner included", async () => {
 		for (const pushPreview of [true, false]) {
 			const state = await testState();
-			(state.config as { pushPreview: boolean }).pushPreview = pushPreview;
+			state.updateConfig({ pushPreview });
 			state.addDevice({ deviceId: "phone-0001", name: "iPhone", publicKey: "k", pairedAt: "" });
 			state.setPush("phone-0001", { ...TARGET, relay: RELAY, previewKey: PREVIEW_KEY_B64 });
 			const fake = fakeSender();
