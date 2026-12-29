@@ -11,6 +11,8 @@ import { loadDependency } from "./deps";
 import { MAX_CONTINUATIONS } from "./delivery";
 import { type Follower, followTarget, type TargetProblem } from "./follow";
 import { type Bridge, ipv4Addresses, isTailscaleAddress } from "./hub";
+import { LaunchStore, openLaunches, type TerminalHost } from "./launch";
+import { ProjectStore } from "./projects";
 import { promptPreview, readAudit } from "./prompts";
 import { PRACTICE_PROJECT, practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, practiceWaitingLines, routeOf } from "./practice";
 import { checkApnsKey, describeFailure } from "./push";
@@ -38,6 +40,7 @@ const SUBCOMMANDS = [
 	{ name: "allow", usage: "allow <name>", description: "Let a paired iPhone send prompts to your sessions" },
 	{ name: "disallow", usage: "disallow <name>", description: "Stop a device sending prompts (it can still answer)" },
 	{ name: "prompts", usage: "prompts [on|off]", description: "Prompts from your devices, for every session here" },
+	{ name: "projects", usage: "projects [forget]", description: "The folders your iPhone can start a session in" },
 	{ name: "follow", usage: "follow [off]", description: "Plus: see one task through until its checks pass, without you saying \"go on\"" },
 	{ name: "log", usage: "log", description: "The last prompts and approvals that came from your devices" },
 	{ name: "update", usage: "update [mode]", description: "Get the latest Pied Pager now; auto, notify or off sets how it updates" },
@@ -144,7 +147,12 @@ function addressMeaning(address: string): string {
 }
 
 /** What `/pager <argumentPrefix>` completes to: a subcommand, after `revoke` a paired device, after `push` its actions. */
-export function pagerCompletions(argumentPrefix: string, devices: readonly PairedDevice[], addresses: readonly string[] = ipv4Addresses()): AutocompleteItem[] | null {
+export function pagerCompletions(
+	argumentPrefix: string,
+	devices: readonly PairedDevice[],
+	addresses: readonly string[] = ipv4Addresses(),
+	projects: readonly string[] = [],
+): AutocompleteItem[] | null {
 	const text = argumentPrefix.trimStart().toLowerCase();
 	const revoke = /^(revoke|unpair|allow|disallow)\s+(.*)$/.exec(text);
 	let items: AutocompleteItem[];
@@ -156,6 +164,12 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 				label: device.name,
 				description: `Paired ${sinceDay(device.pairedAt)}`,
 			}));
+	} else if (/^projects\s+forget\s+/.test(text)) {
+		const prefix = text.replace(/^projects\s+forget\s+/, "");
+		items = projects.filter(name => name.toLowerCase().startsWith(prefix)).map(name => ({ value: `projects forget ${name}`, label: name, description: "Take it off your iPhone's list" }));
+	} else if (/^projects\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^projects\s+/, "");
+		items = [{ value: "projects forget ", label: "projects forget", description: "Take a folder off your iPhone's list" }].filter(item => item.label.slice(9).startsWith(prefix));
 	} else if (/^follow\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^follow\s+/, "");
 		items = [{ value: "follow off", label: "follow off", description: "Stop following this task" }].filter(item => item.label.slice(7).startsWith(prefix));
@@ -201,12 +215,17 @@ export function pagerCompletions(argumentPrefix: string, devices: readonly Paire
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "listen", "update", "follow"].includes(sub.name) ? `${sub.name} ` : sub.name,
+			value: ["revoke", "push", "summaries", "allow", "disallow", "prompts", "projects", "listen", "update", "follow"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
 	}
 	return items.length > 0 ? items : null;
+}
+
+/** The folder names `/pager projects forget` completes to. */
+export function projectNames(home: string | undefined): string[] {
+	return home ? [...new Set(new ProjectStore(home).list().map(project => project.name))] : [];
 }
 
 /** The `piedpager://pair?…` URL a device scans. */
@@ -318,9 +337,14 @@ export class PagerCommands {
 		overrides: Partial<Timing> = {},
 		private readonly updater?: Updater,
 		private readonly follower?: Follower,
+		/** Where sessions a device starts live, to list the ones open now. */
+		private readonly launcher?: Pick<TerminalHost, "names" | "attach">,
 	) {
 		this.timing = timing(overrides);
+		this.projects = new ProjectStore(state.home);
 	}
+
+	private readonly projects: ProjectStore;
 
 	/** This computer's own addresses; tests stand in for them. */
 	addresses: () => string[] = ipv4Addresses;
@@ -359,6 +383,9 @@ export class PagerCommands {
 				return this.allow(rest.join(" "), false, ctx);
 			case "prompts":
 				return this.prompts(rest[0], ctx);
+			case "projects":
+			case "project":
+				return this.projectList(rest, ctx);
 			case "follow":
 				return this.follow(rest[0], ctx);
 			case "log":
@@ -669,6 +696,15 @@ export class PagerCommands {
 				["Host key", this.bridge.keyFingerprint],
 			]),
 		];
+		const started = this.launcher ? await openLaunches(new LaunchStore(this.state.home), this.launcher) : [];
+		if (started.length > 0) {
+			lines.push(
+				"",
+				`Started from your devices and still open (${started.length}):`,
+				...table(started.map(record => [`${record.project} · ${record.agent === "omp" ? "Oh My Pi" : "Pi"}, from ${record.device}`, this.launcher!.attach(record.name)] as const)),
+				"Paste a command to sit down at that session. Ending it on the iPhone closes it here too.",
+			);
+		}
 		if (warnings.length > 0) lines.push("", ...warnings.map(warning => `⚠️  ${warning}`));
 		if (devices.length === 0) lines.push("", "Next: /pager pair to pair your iPhone.");
 		else if (!this.canPush()) lines.push("", "Tip: /pager push shows how to page your iPhone even when the app is closed.");
@@ -861,7 +897,7 @@ export class PagerCommands {
 
 	/** The plain warning before anything lets a device prompt. */
 	private static readonly PROMPT_POWER =
-		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands. Each one needs Face ID on the phone, shows up in this terminal, and lands in /pager log.";
+		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands, and it can start a new session in a folder you've worked in here (/pager projects). Each one needs Face ID on the phone, shows up in this terminal, and lands in /pager log.";
 
 	/** One line on prompts, for `/pager status` and `/pager prompts`. */
 	private promptsLine(): string {
@@ -955,6 +991,58 @@ export class PagerCommands {
 		);
 	}
 
+	/** `/pager projects` and `/pager projects forget <name>`: the folders a device can start a session in. */
+	private projectList(args: string[], ctx: { ui: PagerUI }): void {
+		const action = args[0]?.toLowerCase();
+		if (action === "forget" || action === "remove") {
+			const query = args.slice(1).join(" ");
+			if (!query) {
+				ctx.ui.notify("Which folder? /pager projects forget <name>, with a name from /pager projects.", "warning");
+				return;
+			}
+			const gone = this.projects.forget(query);
+			if (gone.length === 0) {
+				ctx.ui.notify(`No folder on the list goes by "${query}". /pager projects shows the ones that are.`, "warning");
+				return;
+			}
+			ctx.ui.notify(
+				`🧹 Forgot ${listNames(gone.map(project => project.path))}. Your iPhone won't offer ${gone.length === 1 ? "it" : "them"} anymore. Run an agent there again and ${gone.length === 1 ? "it's" : "they're"} back.`,
+				"info",
+			);
+			return;
+		}
+		if (action) {
+			ctx.ui.notify(`🤔 /pager projects takes forget <name>, or nothing to see the list. Not "${args.join(" ")}".`, "warning");
+			return;
+		}
+		const projects = this.projects.list();
+		if (projects.length === 0) {
+			ctx.ui.notify("📂 No folders yet. Each folder you run Oh My Pi or Pi in lands here, and then your iPhone can start a session in it.", "info");
+			return;
+		}
+		const agents = (kinds: readonly string[]) => listNames(kinds.map(kind => (kind === "omp" ? "Oh My Pi" : "Pi")));
+		ctx.ui.notify(
+			[
+				"📂 Folders your iPhone can start a session in, latest first",
+				"",
+				...table(projects.map(project => [project.name, `${project.path} · ${agents(project.agents)} · used ${sinceDay(project.lastUsedAt)}`] as const)),
+				"",
+				`These are the folders an agent ran in here in the last 90 days. Your iPhone sees the names, never the paths. ${this.startLine()}`,
+				"Take one off the list: /pager projects forget <name>.",
+			].join("\n"),
+			"info",
+		);
+	}
+
+	/** Who can start a session right now, in a sentence. */
+	private startLine(): string {
+		const devices = this.state.devices();
+		const allowed = devices.filter(device => device.prompts?.allowed).map(device => deviceLabel(device, devices));
+		if (allowed.length === 0) return "No device may start one yet: /pager allow <name> lets an iPhone send prompts and start sessions.";
+		if (!this.state.promptsOn()) return `Prompts are off, so nothing starts until /pager prompts on.`;
+		return `${listNames(allowed)} can start one, with Face ID each time.`;
+	}
+
 	/** Follow one task, stop following it, or say where it stands. */
 	private async follow(action: string | undefined, ctx: { ui: PagerUI; window?: PagerWindow }): Promise<void> {
 		const { ui, window } = ctx;
@@ -1018,7 +1106,7 @@ export class PagerCommands {
 	private log(ctx: { ui: PagerUI }): void {
 		const entries = readAudit(this.state.home, 15);
 		if (entries.length === 0) {
-			ctx.ui.notify("📜 Nothing from your devices yet. Once a prompt or an approval comes in, it's listed here.", "info");
+			ctx.ui.notify("📜 Nothing from your devices yet. Once a prompt, a new session or an approval comes in, it's listed here.", "info");
 			return;
 		}
 		const outcome: Record<string, string> = {
@@ -1031,13 +1119,26 @@ export class PagerCommands {
 			device_not_allowed: "refused: not allowed",
 			bad_signature: "refused: bad signature",
 			rate_limited: "refused: too many",
+			starting: "started a session",
+			ended: "ended the session",
+			failed: "the session didn't start",
+			unknown_project: "refused: folder not on the list",
+			agent_unavailable: "refused: agent not installed",
+			no_terminal_host: "refused: tmux isn't installed",
+			too_many: "refused: five phone-started sessions are open",
+			not_launched: "refused: that session started here",
 		};
+		const agentName = { omp: "Oh My Pi", pi: "Pi" } as const;
 		const lines = entries.map(entry => {
 			const when = new Date(entry.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 			const where = entry.project ? ` → ${promptPreview(entry.project, 40)}` : "";
-			const what = entry.kind === "stop" ? "" : entry.text ? `: ${promptPreview(entry.text, 70)}` : "";
+			const what = entry.kind === "prompt" && entry.text ? `: ${promptPreview(entry.text, 70)}` : "";
 			// An approval lists the tool and the choice; what the tool was about to do stays in the session.
 			if (entry.kind === "reminder") return `  ${when}  This computer${where} · sent the agent back to finish its task`;
+			// A start names the agent; what it was told is the prompt logged right after it.
+			if (entry.kind === "launch" && (entry.outcome === "starting" || entry.outcome === "failed")) {
+				return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome]}${entry.agent ? ` (${agentName[entry.agent]})` : ""}`;
+			}
 			if (entry.kind === "approval") return `  ${when}  ${entry.device}${where} · ${promptPreview(entry.tool ?? "a tool", 30)}: ${promptPreview(entry.choice ?? entry.outcome, 50)}`;
 			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
 		});

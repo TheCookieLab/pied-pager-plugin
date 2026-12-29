@@ -27,6 +27,8 @@ Each signed string starts with a domain tag, so a signature for one purpose neve
 | Prompt key proof | `PP1-prompt-key\n{hostId}\n{deviceId}\n{publicKey}` |
 | Prompt | `PP1-prompt\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{deliverAs}\n{issuedAt}\n{sha256hex(text)}` |
 | Stop | `PP1-stop\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
+| Launch | `PP1-launch\n{projectId}\n{agent}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{sha256hex(text)}` |
+| End | `PP1-end\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 
 Signed device requests carry `X-PP-Device`, `X-PP-Time` (Unix ms, within 5 minutes of the host clock) and `X-PP-Signature`. Every response carries `X-PP-Host-Signature`, bound to the request's `X-PP-Time`, so a device can tell a fresh host answer from a replay.
 
@@ -68,10 +70,13 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | `POST /v1/prompt-key` | signed | `PromptingStatus`, below |
 | `POST /v1/prompts` | signed, plus the prompt key | `PromptReceipt`, below; `504 no_receipt` when the session's window didn't answer in time |
 | `POST /v1/sessions/{id}/stop` | signed, plus the prompt key | `StopReceipt`, below |
+| `GET /v1/projects` | signed | `{projects: WireProject[]}`, see [Starting a session](#starting-a-session) |
+| `POST /v1/sessions` | signed, plus the prompt key | `LaunchReceipt`, see [Starting a session](#starting-a-session) |
+| `POST /v1/sessions/{id}/end` | signed, plus the prompt key | `EndReceipt`, see [Starting a session](#starting-a-session) |
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -178,11 +183,13 @@ A `Receipt` is either `{status: "accepted", requestId, revision, acceptedAt, acc
 
 Capability `sessions`. Devices list the main session of every interactive OMP and Pi window on the computer, once it has taken a prompt. Subagents fold into their parent. Print, JSON and RPC runs, which have nobody at the keyboard, are left out. Allowed devices can prompt them; see Prompts.
 
-A `WireSession` is `{sessionId, agent, title, project, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued}`:
+A `WireSession` is `{sessionId, agent, title, project, projectId?, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued}`:
 
 - `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt, without the private-use characters terminal icon fonts draw or a closing `</title` left on its end. `project` is the working directory's name.
 - `state` is `working` (a run is going), `waiting` (an open question holds it), `resting` (idle) or `ended` (its window closed or moved to another session). `stateSince` is when it last changed, for "2 min" and "Finished 5 min ago".
 - `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command.
+- `projectId` is the folder the session runs in, as `GET /v1/projects` names it (see [Starting a session](#starting-a-session)), so a device can offer a new session in that very folder when two folders share a name. It is made from the path and never is the path. A session saved by a version before this one has none.
+- `startedBy` `{kind: "device", deviceName}` and `launchId` are there only for a session a device started (see [Starting a session](#starting-a-session)); a session started at the computer has neither.
 - `summary` is two plain sentences of at most 200 characters, or `""` before the first. `turns` counts prompts. `canPrompt` says the session's window runs a Pied Pager that takes prompts (always false once ended); a device also needs its own grant. `queued` counts device prompts waiting for the run to end.
 
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
@@ -240,3 +247,21 @@ A `PromptReceipt` is `{status: "started" | "queued", sessionId, idempotencyKey, 
 `POST /v1/sessions/{id}/stop` takes `{sessionId, idempotencyKey, deviceId, issuedAt, signature}` signed with the prompt key, and ends the run that is going. A `StopReceipt` is `{status: "stopped" | "idle", sessionId, at}` or `{status: "rejected", sessionId, reason}`.
 
 Prompts never go through the push relay: without a direct route to the computer there is no prompting. The window running the session shows each prompt in its terminal (`📟 Prompt from iPhone: …`), and every prompt and refusal lands in `audit.jsonl` in Pied Pager's folder (readable by the user only) and `/pager log`. The prompt's turn then carries `from: {kind: "device", deviceName}`.
+
+## Starting a session
+
+Capability `launch`. A device that may prompt may also start a session: the same three checks as [Prompts](#prompts), nothing less, and no Plus. The computer starts the agent itself, in a folder it already knows; a device never sends a path, a command or a flag.
+
+`GET /v1/projects` lists the folders a session can start in: `{projects: WireProject[]}`, the latest used first. A `WireProject` is `{projectId, name, agents, lastAgent, lastUsedAt}`. `projectId` is the first 22 base64url characters of the SHA-256 of the folder's absolute path, `name` is the folder's own name, and `agents` are the agents that ran there (`omp`, `pi`), the latest first. A folder is listed once a session there took a prompt, for 90 days after the last one, the latest 50, while it still exists; `/pager projects forget <name>` drops one. Absolute paths never leave the computer, here or in a `WireSession`.
+
+`POST /v1/sessions` takes `{projectId, agent, text, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature. `text`, `issuedAt` and `idempotencyKey` follow the rules of a prompt, and `signature` is the prompt key's over the launch string, which covers the folder and the agent too.
+
+A `LaunchReceipt` is `{status: "starting", launchId, idempotencyKey, at}` or `{status: "rejected", idempotencyKey, reason, retryAfterSeconds?}`. Reasons, in the order they are checked: `prompts_off`, `device_not_allowed`, `bad_signature`, `empty`, `too_long`, `rate_limited` (a start counts as a prompt), `unknown_project`, `agent_unavailable` (that agent isn't installed), `no_terminal_host` (no `tmux`), `too_many` (five sessions that devices started are open) and `failed`.
+
+`starting` means the window opened, not that the agent took the prompt. The new session shows up like any other, in a `session` event and in `GET /v1/sessions`, once its first run starts; it carries the receipt's `launchId` and `startedBy`, and its first turn has `from: {kind: "device", deviceName}`. If the agent hasn't taken the prompt within 30 seconds, the computer closes the window. A device that sees no such session by then sends the same body again: the same `idempotencyKey` never starts a second session, and the answer is the first receipt, or `rejected` with `failed` once the start was given up (for 24 hours). That holds when another window has come to lead the computer since: the start's key is kept with its record on disk, along with whether the agent took the prompt, so the new leader answers with the first receipt for a start that did. One it can't vouch for (its first leader left before the agent took the prompt, and its session isn't listed as that start) is closed, and the retry starts it again with the prompt it carries. That receipt is `starting` with a new `launchId`: the window has only just opened, so the device waits for a session carrying the new id as it did for the first, and asks again after the same 30 seconds.
+
+On the computer the session runs in a detached `tmux` session named `pp-<folder>-<4 characters>`, on a socket of Pied Pager's own (`tmux -L pied-pager`). The agent's command is its full path on `PATH`, or `launchCommands` in `config.json`, and tmux gets it as separate arguments, so no shell reads any of it. The prompt is never on a command line or in the environment: the window gets a one-time launch id in `PIED_PAGER_LAUNCH`, and its own Pied Pager collects the prompt from the leader over the loopback agent channel, once, and hands it to its agent like any prompt from a device. The terminal then shows `📟 Started from <device>. At your desk: tmux -L pied-pager attach -t <name>`, and `/pager status` lists the sessions still open that way.
+
+`POST /v1/sessions/{id}/end` takes `{sessionId, idempotencyKey, deviceId, issuedAt, signature}`, signed with the prompt key over the end string, and closes the window of a session a device started. An `EndReceipt` is `{status: "ended", sessionId, at}` or `{status: "rejected", sessionId, reason}` with `prompts_off`, `device_not_allowed`, `bad_signature`, `unknown_session`, `not_launched` (it was started at the computer, so it isn't a device's to close) or `failed`. Ending a session that already ended answers `ended` again.
+
+Starts and ends land in `audit.jsonl` and `/pager log` as `launch` and `end` entries: the device, the folder's name, the agent and the outcome. The prompt itself is logged by the new session, as a prompt.

@@ -6,7 +6,7 @@
  * window on the computer shares one set of paired devices.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { answeredOnMessage, pagerCompletions, snagMessage } from "../core/commands";
+import { answeredOnMessage, pagerCompletions, projectNames, snagMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
@@ -48,7 +48,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pager", {
 		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
-		getArgumentCompletions: prefix => pagerCompletions(prefix, handle?.current()?.state.devices() ?? []),
+		getArgumentCompletions: prefix => pagerCompletions(prefix, handle?.current()?.state.devices() ?? [], undefined, projectNames(handle?.current()?.state.home)),
 		handler: async (args, ctx) => {
 			const current = runtime();
 			try {

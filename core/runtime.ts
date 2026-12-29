@@ -5,6 +5,8 @@
 import { PagerCommands } from "./commands";
 import { Follower } from "./follow";
 import { Bridge } from "./hub";
+import { TmuxHost } from "./launch";
+import { ProjectStore } from "./projects";
 import { appendAudit } from "./prompts";
 import { RequestBook } from "./requests";
 import { SessionStore, type Summarize, SessionTracker } from "./sessions";
@@ -49,6 +51,7 @@ export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 		const sessions = new SessionTracker({
 			store: new SessionStore(state.home),
 			auditHome: state.home,
+			projects: new ProjectStore(state.home),
 			summarize: () => options.summarize?.(state),
 			summariesOn: () => state.summariesOn(),
 			backfill: () => state.devices().length > 0,
@@ -66,9 +69,11 @@ export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 		sessions.follower = follower;
 		// A session waits while one of its questions is open.
 		book.subscribe(request => sessions.question(request.origin.sessionId, request.requestId, request.state === "open"));
-		const bridge = await Bridge.create(state, book, { sessions });
+		// Where sessions a device starts live: the window that leads opens them, any window can list them.
+		const launcher = new TmuxHost(state);
+		const bridge = await Bridge.create(state, book, { sessions, launcher });
 		const updater = new Updater({ harness: options.harness, home: state.home, mode: () => state.updatesMode() });
-		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater, follower), sessions, follower, updater };
+		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater, follower, launcher), sessions, follower, updater };
 	})();
 	let loaded: PagerRuntime | undefined;
 	let failure: unknown;

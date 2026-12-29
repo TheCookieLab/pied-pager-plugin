@@ -4,6 +4,7 @@
  */
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { takeLaunch } from "../core/launch";
 import type { RuntimeHandle } from "../core/runtime";
 import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
 import { listsRpc } from "../core/sessions";
@@ -39,6 +40,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		sessionId,
 		agent: "pi",
 		project: path.basename(ctx.cwd) || ctx.cwd,
+		cwd: path.resolve(ctx.cwd),
 		title: () => {
 			try {
 				return pi.getSessionName();
@@ -97,8 +99,11 @@ export function trackSessions(pi: ExtensionAPI, runtime: () => RuntimeHandle, re
 		if (!listsSession(ctx)) return;
 		remember(ctx);
 		try {
-			const { sessions } = await runtime().ready;
-			sessions.start(sourceOf(pi, ctx));
+			const ready = await runtime().ready;
+			const source = sourceOf(pi, ctx);
+			ready.sessions.start(source);
+			// A window a device started collects its first prompt now that its session is tracked.
+			await takeLaunch(ready, source.sessionId);
 		} catch {}
 	});
 	pi.on("session_info_changed", (_event, ctx) => {

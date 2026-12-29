@@ -107,12 +107,13 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager summaries` | Shows how session summaries are written. `on` and `off` turn the small-model calls on or off for every window on this computer. |
 | `/pager allow <name>` | Lets a paired iPhone send prompts to your sessions here, by voice or typing. Turns prompts on for this computer if they were off. `/pager disallow <name>` takes it back. If two devices share a name, it lists them as `iPhone (3f2a91c0)` and you allow one by that label. |
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
+| `/pager projects` | Lists the folders your iPhone can start a session in: every folder an agent ran in here in the last 90 days ([more](#start-a-session-from-your-iphone)). `/pager projects forget <name>` takes one off the list. |
 | `/pager follow` | Plus: sees one task through until its checks pass ([more](#follow-through)). `off` ends it. |
-| `/pager log` | The last prompts that came from your devices, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
+| `/pager log` | The last prompts that came from your devices, the sessions they started or ended, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
-Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
+Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager revoke `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager projects forget `, the folders on the list; after `/pager listen `, the choices and this computer's addresses. `/pager` on its own runs `status`, which looks like this:
 
 ```
 📟 Pied Pager on Studio Mac
@@ -181,6 +182,17 @@ Every prompt shows up in the session's terminal (`📟 Prompt from iPhone: …`)
 
 Sessions that end stay listed, greyed out, for 30 days, in `sessions/` under Pied Pager's folder.
 
+### Start a session from your iPhone
+
+No window open for the thing you just thought of? An iPhone you allowed can start one: pick a folder, say the first prompt, and Oh My Pi or Pi starts there with it. It's free, and it takes exactly what a prompt takes: `/pager allow`, Face ID, and a direct route.
+
+- **Where.** Only in folders an agent already ran in on this computer in the last 90 days (the latest 50). `/pager projects` lists them and `/pager projects forget <name>` drops one. The phone picks from names; folder paths never leave this computer, and a phone can't name a path.
+- **How.** The session runs in [tmux](https://github.com/tmux/tmux), detached, on a socket of Pied Pager's own, so it stays apart from your own tmux. tmux has to be installed (`brew install tmux`), and one agent window has to be open on this computer to take the request. Nothing from the phone is ever part of a command line: tmux gets the agent's path and a one-time id, and the new session collects its prompt from Pied Pager on this computer.
+- **At your desk.** The session's terminal says `📟 Started from iPhone. At your desk: tmux -L pied-pager attach -t pp-<folder>-<id>`. `/pager status` lists the ones still open with that command, and `/pager log` shows each start and end.
+- **Limits.** Five phone-started sessions open at a time, and starts count toward the same 10 a minute and 60 an hour as prompts. The phone can end a session it started, which closes its tmux window; it can't end one you started at the desk. A session that hasn't taken its prompt within 30 seconds is closed and the phone hears it didn't start.
+
+The agent starts the way typing `omp` or `pi` in that folder would. To start it another way (a full path, extra flags), set `launchCommands` in `config.json`.
+
 ## Reaching this computer
 
 Devices connect straight to the computer, never through a relay. `/pager listen` picks the network:
@@ -204,6 +216,7 @@ The rest of the settings live in `config.json` in Pied Pager's home: `~/.pied-pa
 | `answerWindowSeconds` | `0` | OMP only: used when OMP's `ask.timeout` cannot be read. Pi's `ask` waits for as long as it takes. |
 | `pushPreview` | `true` | Push banners show the question. `false` says only that something needs your call, and seals nothing for the relay. |
 | `finishBannerSeconds` | `30` | How long a run must take to be worth a banner when it finishes. `0` turns these banners off for this computer. |
+| `launchCommands` | none | How to start each agent for a session your iPhone starts, as a list of arguments: `{"omp": ["/opt/homebrew/bin/omp"], "pi": ["pi", "--thinking", "high"]}`. Without it, `omp` and `pi` are looked up on `PATH`. |
 
 Tailscale is the recommended way, because it also works away from home. Either way, devices connect over HTTPS and trust only this computer's own key, which they pin when they pair, and every answer is signed, so nobody can read the questions or answer for you.
 

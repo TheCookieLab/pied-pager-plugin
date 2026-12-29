@@ -54,6 +54,23 @@ export interface HostConfig {
 	 * only says they exist, `off` never asks npm. A source checkout never updates itself.
 	 */
 	updates: UpdateMode;
+	/**
+	 * How to start an agent for a session a device asks for, when its command (`omp`, `pi`) isn't on `PATH` or
+	 * needs arguments: the command and its arguments, each its own string. Left out, the command is looked up
+	 * on `PATH`.
+	 */
+	launchCommands?: Partial<Record<"omp" | "pi", string[]>>;
+}
+
+/** The start commands in `value` that are a list of non-empty strings; undefined when none is. */
+function launchCommandsOf(value: unknown): HostConfig["launchCommands"] {
+	if (!value || typeof value !== "object") return undefined;
+	const kept: NonNullable<HostConfig["launchCommands"]> = {};
+	for (const agent of ["omp", "pi"] as const) {
+		const command = (value as Record<string, unknown>)[agent];
+		if (Array.isArray(command) && command.length > 0 && command.every(part => typeof part === "string" && part.length > 0)) kept[agent] = command;
+	}
+	return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
 /** A device's standing to send prompts (beyond pairing, which only reads and answers). */
@@ -243,6 +260,8 @@ export class HostState {
 			prompts: stored.prompts ?? false,
 			updates: UPDATE_MODES.includes(stored.updates as UpdateMode) ? (stored.updates as UpdateMode) : "auto",
 		};
+		const launchCommands = launchCommandsOf(stored.launchCommands);
+		if (launchCommands) config.launchCommands = launchCommands;
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
 		const keyFile = path.join(home, "host-key.json");
@@ -292,6 +311,11 @@ export class HostState {
 		return stored && UPDATE_MODES.includes(stored) ? stored : this.config.updates;
 	}
 
+	/** The configured command that starts `agent` for a device, re-read like {@link summariesOn}; undefined to look it up on `PATH`. */
+	launchCommand(agent: "omp" | "pi"): string[] | undefined {
+		const stored = readJson<Partial<HostConfig>>(this.file("config.json"));
+		return launchCommandsOf(stored ? stored.launchCommands : this.config.launchCommands)?.[agent];
+	}
 
 	/** Where devices should reach this computer right now, re-read like {@link summariesOn}: `/pager listen` may run in any window. */
 	listenSetting(): string {

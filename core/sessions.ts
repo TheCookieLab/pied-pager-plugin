@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { sha256Hex } from "./crypto";
 import { closedFollow, finishFor } from "./follow";
+import { type ProjectStore, projectId } from "./projects";
 import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
 import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireFollow, WireSession, WireTurn } from "./protocol";
 import { withLock } from "./state";
@@ -28,6 +29,8 @@ const REMOTE_KEPT = 30;
 /** How long the agent has to refuse a prompt before the receipt says it took it. */
 const ADMIT_WAIT_MS = 400;
 const PROMPT_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+/** A window that keeps working in its folder says so again this often, so the folder stays listed for new sessions. */
+const PROJECT_RECORD_MS = 60 * 60 * 1000;
 
 /** The tests drive real agents over RPC, and list those sessions as if they were windows. */
 export function listsRpc(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -77,6 +80,8 @@ export interface SessionSource {
 	sessionId: string;
 	agent: AgentKind;
 	project: string;
+	/** The session's working directory, absolute. Remembered on this computer so a device can start a session there; never sent. */
+	cwd?: string;
 	/** The session's own name, when it has one. */
 	title(): string | undefined;
 	/** The current branch's entries, oldest first. */
@@ -242,6 +247,8 @@ export interface TrackerOptions {
 	summarize?: () => Summarize | undefined;
 	/** Where `audit.jsonl` lives; no audit without it (tests). */
 	auditHome?: string;
+	/** Where the folders sessions ran in are remembered, for starting new ones from a device. */
+	projects?: ProjectStore;
 	/** `/pager summaries off` turns model calls off; summaries then fall back to the agent's own words. */
 	summariesOn?: () => boolean;
 	/** Whether a resumed session with history but no summary is worth a call (a device is paired). */
@@ -268,6 +275,8 @@ interface Live {
 	runAt?: number;
 	/** A device stopped the run that is going, so whoever holds it knows it ended. */
 	stopped?: boolean;
+	/** When this session's folder was last remembered. */
+	projectAt?: number;
 	finishTimer?: ReturnType<typeof setTimeout>;
 	summaryRun?: AbortController;
 	statusTimer?: ReturnType<typeof setTimeout>;
@@ -364,6 +373,8 @@ export class SessionTracker {
 			canPrompt: source.prompts !== undefined,
 			queued: 0,
 		};
+		// The same id the folder list gives it, which is made from the resolved path.
+		if (source.cwd && path.isAbsolute(source.cwd)) session.projectId = projectId(path.resolve(source.cwd));
 		// A task its window left open never resumes.
 		const follow = closedFollow(stored?.session.follow, iso(now));
 		if (follow) session.follow = follow;
@@ -385,6 +396,7 @@ export class SessionTracker {
 		if (live.stopped) live.runAt = undefined;
 		live.stopped = undefined;
 		live.runAt ??= this.now();
+		this.rememberProject(live);
 		const turns = this.readTurns(live.source);
 		live.session.turns = Math.max(live.session.turns, turns.length, 1);
 		this.fillTitle(live, turns);
@@ -439,6 +451,40 @@ export class SessionTracker {
 		if (open) this.fillTitle(live);
 		if (live.questions.size > 0) this.setState(live, "waiting", "");
 		else if (live.session.state === "waiting") this.setState(live, "working", "thinking");
+	}
+
+	/** A session that takes a prompt makes its folder one a device can start a session in. */
+	private rememberProject(live: Live): void {
+		const { projects } = this.options;
+		const { cwd, agent } = live.source;
+		if (!projects || !cwd) return;
+		const now = this.now();
+		if (live.projectAt !== undefined && now - live.projectAt < PROJECT_RECORD_MS) return;
+		live.projectAt = now;
+		projects.record(cwd, agent);
+	}
+
+	/**
+	 * A device started this window. Whoever sits down at the terminal reads how to get to it. Devices hear who
+	 * started it, and which start it was, with the session's next update: its first run starting. Nothing goes
+	 * out before that, because a device takes a session carrying its `launchId` as word that the agent took the
+	 * prompt. False when `sessionId` isn't this window's session.
+	 */
+	launched(sessionId: string, launch: { launchId: string; deviceName: string; attach: string }): boolean {
+		const live = this.live;
+		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return false;
+		live.session.startedBy = { kind: "device", deviceName: launch.deviceName };
+		live.session.launchId = launch.launchId;
+		live.source.prompts?.notify(`📟 Started from ${launch.deviceName}. At your desk: ${launch.attach}`);
+		return true;
+	}
+
+	/** The agent didn't take the first prompt after all, so this is no session a device started. */
+	notLaunched(sessionId: string): void {
+		const live = this.live;
+		if (!live || live.source.sessionId !== sessionId) return;
+		delete live.session.startedBy;
+		delete live.session.launchId;
 	}
 
 	/** The task `/pager follow` watches here, or how the last one ended. */
@@ -541,6 +587,9 @@ export class SessionTracker {
 		const idle = port.isIdle();
 		const before = this.readTurns(live.source).at(-1)?.id;
 		let refused = false;
+		// Marked before it's handed over: the agent may write the turn before this hears the prompt was taken.
+		const mark: Live["remote"][number] = { hash: sha256Hex(prompt.text), deviceName: prompt.deviceName, at: this.now(), ...(before ? { after: before } : {}) };
+		live.remote = [...live.remote, mark].slice(-REMOTE_KEPT);
 		const sent = port.send(prompt.text, prompt.deliverAs).catch(() => {
 			refused = true;
 		});
@@ -549,11 +598,11 @@ export class SessionTracker {
 		const receipt: PromptReceipt = refused ? reject("dropped") : { status: idle ? "started" : "queued", ...base, at: iso(this.now()) };
 		this.audit(live, { kind: "prompt", deviceId: prompt.deviceId, device: prompt.deviceName, deliverAs: prompt.deliverAs, outcome: refused ? "dropped" : receipt.status, text: prompt.text, chars: prompt.text.length });
 		if (refused) {
+			live.remote = live.remote.filter(remote => remote !== mark);
 			port.notify(`📟 ${prompt.deviceName} sent a prompt, but the agent didn't take it.`);
 		} else {
 			const when = idle ? "" : prompt.deliverAs === "steer" ? " (interrupting)" : " (after this run)";
 			port.notify(`📟 Prompt from ${prompt.deviceName}${when}: ${promptPreview(prompt.text)}`);
-			live.remote = [...live.remote, { hash: sha256Hex(prompt.text), deviceName: prompt.deviceName, at: this.now(), ...(before ? { after: before } : {}) }].slice(-REMOTE_KEPT);
 			if (!idle && prompt.deliverAs === "followUp" && this.live === live) {
 				live.session.queued += 1;
 				this.emit();

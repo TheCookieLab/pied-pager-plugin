@@ -4,6 +4,9 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 
 ## Unreleased
 
+- Start a session from your iPhone. An iPhone you allowed with `/pager allow` can open Oh My Pi or Pi in a folder you've worked in here and hand it a first prompt, with Face ID, like any prompt. The session runs in tmux (`brew install tmux`), and its terminal says how to sit down at it: `tmux -L pied-pager attach -t <name>`. The phone picks from folder names; paths stay on this computer, and nothing from the phone is ever part of a command line. Needs an app version with New session.
+- `/pager projects` lists the folders your iPhone can start in (wherever an agent ran in the last 90 days) and `/pager projects forget <name>` takes one off. `/pager status` lists the phone-started sessions still open, and `/pager log` shows each start and end.
+- A prompt from your iPhone is marked as the phone's from the moment its turn appears, not a moment later.
 - `/pager try` sends a practice question, "Tea or coffee?", to your paired iPhone and Apple Watch, the way a real one travels. Pick one and the terminal says where the answer came from; if none comes back in 5 minutes, it says what to check. No agent asks it or sees it, it grants nothing, and it stays out of your history. It needs an app version that labels it as practice (an older app shows it as an ordinary question).
 - After pairing, the terminal says what's next: `/pager try`, and, for an iPhone, the one optional command that lets it send follow-up prompts. Pairing still grants nothing by itself.
 - Each paired device now learns the label `/pager allow` knows it by, so the app can show a command that picks that device even when two of yours share a name.

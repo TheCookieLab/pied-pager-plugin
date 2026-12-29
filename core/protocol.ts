@@ -242,6 +242,11 @@ export interface WireSession {
 	title: string;
 	/** Short project label: the session's working-directory name. */
 	project: string;
+	/**
+	 * The folder it runs in, as {@link WireProject.projectId} names it, so a device can start another session in
+	 * that very folder: two folders can share a name. Left out by a version that doesn't say.
+	 */
+	projectId?: string;
 	state: SessionState;
 	/** What it is doing, a few words from run events ("running tests"); "" unless working. Never a command. */
 	status: string;
@@ -261,6 +266,10 @@ export interface WireSession {
 	queued: number;
 	/** The task `/pager follow` is watching, or how the last one ended. Gone once a newer prompt starts. */
 	follow?: WireFollow;
+	/** Who started it, for a session a device started (capability `launch`). Left out for one started at the computer. */
+	startedBy?: { kind: "device"; deviceName: string };
+	/** The {@link LaunchReceipt.launchId} it came from, so the device that started it can open it. */
+	launchId?: string;
 }
 
 /**
@@ -388,8 +397,8 @@ export interface HostInfo {
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
 	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`),
 	 * `previews` (`POST /v1/push-token` takes a `previewKey`), `fullTurns` (a cut turn can be asked for whole),
-	 * `approvals` (exactly when `remoteApprovals` is true). Older
-	 * hosts leave it out, so a device hides what they lack.
+	 * `launch` (it lists projects and a device allowed to prompt can start and end sessions), `approvals` (exactly
+	 * when `remoteApprovals` is true). Older hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
 }
@@ -552,6 +561,92 @@ export type StopReceipt =
 /** Longest prompt a device may send, in characters (UTF-16 code units, as both sides count them). */
 export const PROMPT_MAX = 8000;
 
+// ---------------------------------------------------------------------------------------------
+// Starting sessions (capability "launch")
+//
+// A device allowed to prompt can start a session in a folder this computer has run one in before. Starting
+// one is a prompt with a place to run, so it passes the same gate: prompts on, the device allowed, and the
+// prompt key's signature. Folders are named by an id; their paths never leave the computer.
+
+/** A folder a session ran in on this computer. */
+export interface WireProject {
+	/** The first 22 base64url characters of the SHA-256 of the folder's absolute path. */
+	projectId: string;
+	/** The folder's name, as sessions there show it. */
+	name: string;
+	/** The agents that have run there, the latest first. */
+	agents: AgentKind[];
+	lastAgent: AgentKind;
+	lastUsedAt: string;
+}
+
+/** `GET /v1/projects`: folders still there, the latest used first. */
+export interface ProjectsResponse {
+	projects: WireProject[];
+}
+
+/** `POST /v1/sessions` body: start a session in a listed project with its first prompt. */
+export interface LaunchSubmission {
+	projectId: string;
+	agent: AgentKind;
+	/** The session's first prompt, under the rules of {@link PromptSubmission.text}. */
+	text: string;
+	/** Client-generated, unique per start. Retrying with the same key never starts a second session. */
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	/** With the prompt key over {@link launchSigningString}. */
+	signature: string;
+}
+
+export type LaunchRejectReason =
+	| "prompts_off"
+	| "device_not_allowed"
+	| "bad_signature"
+	| "empty"
+	| "too_long"
+	| "rate_limited"
+	/** No listed project has that id, or its folder is gone. */
+	| "unknown_project"
+	/** That agent's command isn't on this computer's `PATH`. */
+	| "agent_unavailable"
+	/** `tmux`, which holds a session nobody sits at, isn't installed. */
+	| "no_terminal_host"
+	/** Five sessions started from devices are still open. */
+	| "too_many"
+	/** It was started, but the new window never took its prompt. */
+	| "failed";
+
+export type LaunchReceipt =
+	/** The window is opening. Its session is listed, with this `launchId`, once it takes the prompt. */
+	| { status: "starting"; launchId: string; idempotencyKey: string; at: string }
+	| { status: "rejected"; idempotencyKey: string; reason: LaunchRejectReason; retryAfterSeconds?: number };
+
+/** `POST /v1/sessions/{id}/end` body: close a session a device started, signed like a stop. */
+export interface EndSubmission {
+	sessionId: string;
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	/** With the prompt key over {@link endSigningString}. */
+	signature: string;
+}
+
+export type EndRejectReason =
+	| "prompts_off"
+	| "device_not_allowed"
+	| "bad_signature"
+	| "unknown_session"
+	/** It was started at the computer: only a session a device started can be ended from one. */
+	| "not_launched"
+	/** Its window couldn't be closed. */
+	| "failed";
+
+export type EndReceipt = { status: "ended"; sessionId: string; at: string } | { status: "rejected"; sessionId: string; reason: EndRejectReason };
+
+/** Sessions started from devices that may be open at once on one computer. */
+export const LAUNCH_MAX = 5;
+
 // Signing strings. Each starts with a domain tag so a signature for one purpose never verifies another.
 
 /** Every device HTTP request is signed over this (headers `X-PP-Device`, `X-PP-Time`, `X-PP-Signature`). */
@@ -586,6 +681,18 @@ export function promptSigningString(
 
 export function stopSigningString(submission: Pick<StopSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt">): string {
 	return `PP1-stop\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}`;
+}
+
+/** What the prompt key signs to start a session: where, with which agent, and the first prompt by its hash. */
+export function launchSigningString(
+	submission: Pick<LaunchSubmission, "projectId" | "agent" | "idempotencyKey" | "deviceId" | "issuedAt">,
+	textSha256Hex: string,
+): string {
+	return `PP1-launch\n${submission.projectId}\n${submission.agent}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}\n${textSha256Hex}`;
+}
+
+export function endSigningString(submission: Pick<EndSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt">): string {
+	return `PP1-end\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}`;
 }
 
 export function pairSigningString(hostId: string, code: string, deviceId: string): string {

@@ -11,9 +11,12 @@
 import * as os from "node:os";
 import { MissingDependencyError } from "./deps";
 import { agentProof, fromBase64, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
-import { appendAudit, checkPromptKey, type GateResult, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
+import { type LaunchHandoff, Launches, LaunchStore, type TerminalHost, TmuxHost } from "./launch";
+import { ProjectStore, wireProject } from "./projects";
+import { appendAudit, checkPromptKey, type GateResult, parseEnd, parseLaunch, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
 import {
 	type AnswerSubmission,
+	type EndReceipt,
 	type HostEvent,
 	type HostInfo,
 	type PairingOffer,
@@ -21,6 +24,7 @@ import {
 	type PendingRequest,
 	type PlusRequest,
 	type PlusResponse,
+	type ProjectsResponse,
 	PROTOCOL_VERSION,
 	type PushTokenRequest,
 	type PushTokenResponse,
@@ -61,6 +65,9 @@ export const ORPHAN_GRACE_MS = 20_000;
 const TURNS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns$/;
 const TURN_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns\/([^/]{1,200})$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
+const END_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/end$/;
+/** How long a window a device started waits for the leader to hand over its prompt. */
+const COLLECT_TIMEOUT_MS = 5000;
 /** A stop's answer is kept past the 5 minutes its signature stays fresh, so any retry finds it. */
 const STOP_KEPT_MS = 10 * 60 * 1000;
 /** How often the leader checks whether a connected device's grant to prompt changed (`/pager allow` in any window). */
@@ -74,7 +81,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -236,7 +243,12 @@ type AgentMessage =
 	| { type: "prompt"; id: number; sessionId: string; prompt: DevicePrompt }
 	| { type: "prompt_receipt"; id: number; receipt: PromptReceipt }
 	| { type: "stop"; id: number; sessionId: string; deviceId: string }
-	| { type: "stop_receipt"; id: number; receipt: StopReceipt };
+	| { type: "stop_receipt"; id: number; receipt: StopReceipt }
+	/** A window a device started asks for its first prompt, naming the session it runs. Leaders before `launch` never start one. */
+	| { type: "launch_collect"; id: number; launchId: string; sessionId: string }
+	| { type: "launch_handoff"; id: number; handoff: LaunchHandoff | null }
+	/** That window says whether its agent took the prompt. */
+	| { type: "launch_settled"; launchId: string; started: boolean };
 
 interface AgentSocketData {
 	authed: boolean;
@@ -322,6 +334,9 @@ export class Hub {
 	private orphanTimer?: ReturnType<typeof setTimeout>;
 	private grantChecker?: ReturnType<typeof setInterval>;
 	private readonly gate: PromptGate;
+	/** Sessions devices start and end here. */
+	readonly launches: Launches;
+	private readonly projects: ProjectStore;
 	/** Stops by device and idempotency key, with the answer each got. */
 	private readonly stops = new Map<string, { at: number; receipt: Promise<StopReceipt | undefined> }>();
 	private currentPlan: ListenPlan;
@@ -347,6 +362,7 @@ export class Hub {
 		private readonly signer: Signer,
 		pushSender: SenderFactory | undefined,
 		timing: Timing,
+		launcher: TerminalHost,
 	) {
 		// Read afresh: `/pager listen` in another window may have changed it since this one started.
 		this.listenSetting = state.listenSetting();
@@ -354,12 +370,22 @@ export class Hub {
 		this.push = new PushNotifier(state, pushSender, Date.now, timing.badgeDebounceMs);
 		this.sessionStore = new SessionStore(state.home);
 		this.gate = new PromptGate(state);
+		this.projects = new ProjectStore(state.home);
+		this.launches = new Launches({
+			state,
+			gate: this.gate,
+			host: launcher,
+			projects: this.projects,
+			store: new LaunchStore(state.home),
+			waitMs: timing.launchWaitMs,
+			listed: launchId => this.listSessions().some(session => session.launchId === launchId),
+		});
 		for (const session of this.sessionStore.ended()) this.sessions.set(session.sessionId, { session });
 	}
 
 	/** Become the leader, or undefined when another process already is. */
-	static async tryLead(state: HostState, signer: Signer, pushSender: SenderFactory | undefined, timing: Timing): Promise<Hub | undefined> {
-		const hub = new Hub(state, signer, pushSender, timing);
+	static async tryLead(state: HostState, signer: Signer, pushSender: SenderFactory | undefined, timing: Timing, launcher: TerminalHost = new TmuxHost(state)): Promise<Hub | undefined> {
+		const hub = new Hub(state, signer, pushSender, timing, launcher);
 		try {
 			hub.agentServer = await serveAgent<AgentSocketData>({
 				hostname: "127.0.0.1",
@@ -481,6 +507,7 @@ export class Hub {
 		clearInterval(this.pruner);
 		clearTimeout(this.orphanTimer);
 		clearInterval(this.grantChecker);
+		this.launches.stop();
 		this.push.stop();
 		for (const client of this.clients) client.close();
 		this.clients.clear();
@@ -677,6 +704,10 @@ export class Hub {
 		else if (message.type === "prompt_receipt" || message.type === "stop_receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
+		else if (message.type === "launch_collect" && typeof message.launchId === "string" && typeof message.sessionId === "string") {
+			const handoff = this.launches.collect(message.launchId, message.sessionId) ?? null;
+			socket.send(JSON.stringify({ type: "launch_handoff", id: message.id, handoff } satisfies AgentMessage));
+		} else if (message.type === "launch_settled" && typeof message.launchId === "string") this.launches.settle(message.launchId, message.started === true);
 	}
 
 	private onAgentClose(socket: AgentPeer<AgentSocketData>): void {
@@ -721,11 +752,14 @@ export class Hub {
 			"GET /v1/sessions",
 			"POST /v1/prompt-key",
 			"POST /v1/prompts",
+			"GET /v1/projects",
+			"POST /v1/sessions",
 		];
 		const turnsOf = req.method === "GET" ? TURNS_ROUTE.exec(url.pathname) : null;
 		const turnOf = req.method === "GET" ? TURN_ROUTE.exec(url.pathname) : null;
 		const stopOf = req.method === "POST" ? STOP_ROUTE.exec(url.pathname) : null;
-		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf) return this.respond({ error: "not_found" }, time, 404);
+		const endOf = req.method === "POST" ? END_ROUTE.exec(url.pathname) : null;
+		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf && !endOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -773,7 +807,35 @@ export class Hub {
 		if (route === "POST /v1/prompt-key") return this.promptKey(body, device, time);
 		if (route === "POST /v1/prompts") return this.prompt(body, device, time);
 		if (stopOf) return this.stopRun(stopOf[1]!, body, device, time);
+		if (route === "GET /v1/projects") return this.respond({ projects: this.projects.list().map(wireProject) } satisfies ProjectsResponse, time);
+		if (route === "POST /v1/sessions") return this.launch(body, device, time);
+		if (endOf) return this.endSession(endOf[1]!, body, device, time);
 		return this.answer(body, device, time);
+	}
+
+	// --- Sessions a device starts ---
+
+	private async launch(body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: ReturnType<typeof parseLaunch>;
+		try {
+			submission = parseLaunch(JSON.parse(body));
+		} catch {}
+		if (!submission) return this.respond({ error: "bad_request" }, time, 400);
+		return this.respond(await this.launches.launch(submission, device), time);
+	}
+
+	private async endSession(rawId: string, body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: ReturnType<typeof parseEnd>;
+		try {
+			submission = parseEnd(JSON.parse(body));
+		} catch {}
+		let sessionId: string | undefined;
+		try {
+			sessionId = decodeURIComponent(rawId);
+		} catch {}
+		if (!submission || submission.sessionId !== sessionId) return this.respond({ error: "bad_request" }, time, 400);
+		const receipt: EndReceipt = await this.launches.end(submission, device, this.sessions.get(submission.sessionId)?.session);
+		return this.respond(receipt, time);
 	}
 
 	// --- Prompts ---
@@ -1083,6 +1145,8 @@ export interface BridgeOptions {
 	timing?: Partial<Timing>;
 	/** This process's session, listed on devices. */
 	sessions?: SessionTracker;
+	/** Where sessions a device starts live; `tmux` unless a test stands in for it. */
+	launcher?: TerminalHost;
 }
 
 export type BridgeStatus =
@@ -1119,6 +1183,9 @@ export class Bridge {
 	private approvals = false;
 	/** Whether the leader this process follows relays approval prompts; older ones would show devices a blank card. */
 	private leaderApprovals = false;
+	/** Questions this process asked the leader it follows, waiting for their answers. */
+	private readonly asked = new Map<number, (reply: unknown) => void>();
+	private nextAsk = 1;
 
 	constructor(
 		private readonly state: HostState,
@@ -1127,6 +1194,7 @@ export class Bridge {
 		private readonly pushSender?: SenderFactory,
 		private readonly timing: Timing = DEFAULT_TIMING,
 		private readonly tracker?: SessionTracker,
+		private readonly launcher?: TerminalHost,
 	) {
 		this.localOwner = {
 			submit: (submission, device) => this.book.submit(submission, device),
@@ -1139,7 +1207,7 @@ export class Bridge {
 
 	/** Tests pass a `pushSender` that stands in for APNs, and shorter waits. */
 	static async create(state: HostState, book: RequestBook, options: BridgeOptions = {}): Promise<Bridge> {
-		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing), options.sessions);
+		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing), options.sessions, options.launcher);
 	}
 
 	/** The hub, while this process leads (tests read it). */
@@ -1289,6 +1357,35 @@ export class Bridge {
 		else this.leader?.send(JSON.stringify({ type: "session", session } satisfies AgentMessage));
 	}
 
+	/**
+	 * This window was started for a device: ask whoever leads for the prompt it should begin with. Undefined
+	 * when the leader doesn't know the launch (it was collected, timed out, or a new leader took over).
+	 */
+	async collectLaunch(launchId: string, sessionId: string): Promise<LaunchHandoff | undefined> {
+		if (this.hub) return this.hub.launches.collect(launchId, sessionId);
+		const leader = this.leader;
+		if (!leader) return undefined;
+		const id = this.nextAsk++;
+		return new Promise(resolve => {
+			const timer = setTimeout(() => {
+				this.asked.delete(id);
+				resolve(undefined);
+			}, COLLECT_TIMEOUT_MS);
+			timer.unref?.();
+			this.asked.set(id, reply => {
+				clearTimeout(timer);
+				resolve((reply as LaunchHandoff | null) ?? undefined);
+			});
+			leader.send(JSON.stringify({ type: "launch_collect", id, launchId, sessionId } satisfies AgentMessage));
+		});
+	}
+
+	/** Tell the leader whether this window's agent took the prompt it collected. */
+	settleLaunch(launchId: string, started: boolean): void {
+		if (this.hub) this.hub.launches.settle(launchId, started);
+		else this.leader?.send(JSON.stringify({ type: "launch_settled", launchId, started } satisfies AgentMessage));
+	}
+
 	private forwardFinish(finish: SessionFinish): void {
 		if (this.hub) this.hub.finished(finish);
 		else this.leader?.send(JSON.stringify({ type: "finished", finish } satisfies AgentMessage));
@@ -1310,7 +1407,7 @@ export class Bridge {
 		clearTimeout(this.retry);
 		let hub: Hub | undefined;
 		try {
-			hub = await Hub.tryLead(this.state, this.signer, this.pushSender, this.timing);
+			hub = await Hub.tryLead(this.state, this.signer, this.pushSender, this.timing, this.launcher);
 		} catch (error) {
 			if (!(error instanceof MissingDependencyError)) throw error;
 			this.startError = error.message;
@@ -1373,6 +1470,11 @@ export class Bridge {
 					for (const done of [...this.urlWaiters]) done();
 					return;
 				}
+				if (message?.type === "launch_handoff") {
+					this.asked.get(message.id)?.(message.handoff);
+					this.asked.delete(message.id);
+					return;
+				}
 				if (message?.type === "turns" && typeof message.sessionId === "string") {
 					const page = this.tracker?.turns(message.sessionId, typeof message.before === "string" ? message.before : undefined) ?? null;
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "turns_page", id: message.id, page } satisfies AgentMessage));
@@ -1417,6 +1519,11 @@ export class Bridge {
 					this.socket = undefined;
 					this.leaderUrls = undefined;
 					this.leaderApprovals = false;
+					// Whatever this process asked that leader, it won't hear now.
+					for (const [id, settle] of [...this.asked]) {
+						this.asked.delete(id);
+						settle(null);
+					}
 				}
 				// Settle the pending start even mid-welcome-wait, so the retry below runs a fresh election
 				// instead of reusing this attempt's promise.

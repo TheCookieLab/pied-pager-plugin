@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairedNextSteps, pairingUrl, sinceDay } from "../../../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, PAGER_USAGE, PagerCommands, pagerCompletions, pairedMessage, pairedNextSteps, pairingUrl, projectNames, sinceDay } from "../../../core/commands";
 import type { PagerBridge, PagerWindow } from "../../../core/commands";
 import { Follower } from "../../../core/follow";
+import { LaunchStore } from "../../../core/launch";
+import { ProjectStore } from "../../../core/projects";
 import { appendAudit } from "../../../core/prompts";
 import type { WireFollow } from "../../../core/protocol";
 import { RequestBook } from "../../../core/requests";
@@ -237,6 +239,93 @@ describe("/pager", () => {
 		expect(approvalAnsweredMessage({ label: "Deny", role: "deny" }, "iPhone")).toBe("📟 Deny on iPhone. That one stays put.");
 	});
 
+	test("projects: the folders a device can start a session in", async () => {
+		const { state, commands } = await setup();
+		const ui = fakeUi();
+		await commands.run("projects", ui.ctx);
+		expect(ui.notes.pop()!.text).toBe("📂 No folders yet. Each folder you run Oh My Pi or Pi in lands here, and then your iPhone can start a session in it.");
+
+		const work = tempHome();
+		const api = path.join(work, "shop-api");
+		const site = path.join(work, "site");
+		fs.mkdirSync(api);
+		fs.mkdirSync(site);
+		const projects = new ProjectStore(state.home);
+		projects.record(site, "pi");
+		projects.record(api, "omp");
+		projects.record(api, "pi");
+		await commands.run("projects", ui.ctx);
+		const listed = ui.notes.pop()!.text;
+		expect(listed).toContain("📂 Folders your iPhone can start a session in, latest first");
+		expect(listed).toMatch(new RegExp(`shop-api +${api} · Pi and Oh My Pi · used today\\n +site +${site} · Pi · used today`));
+		expect(listed).toContain("Your iPhone sees the names, never the paths.");
+		// Who can start one is said plainly, whatever the state.
+		expect(listed).toContain("No device may start one yet: /pager allow <name> lets an iPhone send prompts and start sessions.");
+		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
+		state.allowPrompts("iPhone", true);
+		await commands.run("projects", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("Prompts are off, so nothing starts until /pager prompts on.");
+		state.updateConfig({ prompts: true });
+		await commands.run("projects", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("iPhone can start one, with Face ID each time.");
+		expect(projectNames(state.home)).toEqual(["shop-api", "site"]);
+		expect(projectNames(undefined)).toEqual([]);
+
+		await commands.run("projects forget", ui.ctx);
+		expect(ui.notes.pop()!).toMatchObject({ level: "warning", text: "Which folder? /pager projects forget <name>, with a name from /pager projects." });
+		await commands.run("projects forget nope", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain('No folder on the list goes by "nope".');
+		await commands.run("projects forget Shop-API", ui.ctx);
+		expect(ui.notes.pop()!.text).toBe(`🧹 Forgot ${api}. Your iPhone won't offer it anymore. Run an agent there again and it's back.`);
+		expect(projects.list().map(project => project.name)).toEqual(["site"]);
+		await commands.run("projects tidy", ui.ctx);
+		expect(ui.notes.pop()!.level).toBe("warning");
+
+		// Allowing a device says it can start sessions too.
+		await commands.run("allow iPhone", ui.ctx);
+		expect(ui.notes.pop()!.text).toContain("it can start a new session in a folder you've worked in here (/pager projects)");
+	});
+
+	test("status and the log show the sessions a device started", async () => {
+		const state = await testState();
+		const book = new RequestBook({ hostId: state.config.hostId, hostName: state.config.hostName });
+		const open = ["pp-shop-api-1a2b"];
+		const commands = new PagerCommands(state, book, fakeBridge(), FAST_TIMING, undefined, undefined, { names: async () => open, attach: name => `tmux -L pied-pager attach -t ${name}` });
+		cleanup.push(() => commands.dispose());
+		const ui = fakeUi();
+		await commands.run("status", ui.ctx);
+		expect(ui.sheet()).not.toContain("Started from your devices");
+
+		const launches = new LaunchStore(state.home);
+		const at = new Date().toISOString();
+		launches.add({ launchId: "l-1", name: "pp-shop-api-1a2b", deviceId: "d-1", device: "iPhone", project: "shop-api", agent: "omp", at });
+		launches.add({ launchId: "l-2", name: "pp-site-closed", deviceId: "d-1", device: "iPhone", project: "site", agent: "pi", at });
+		await commands.run("status", ui.ctx);
+		const sheet = ui.sheet()!;
+		expect(sheet).toContain("Started from your devices and still open (1):");
+		expect(sheet).toMatch(/shop-api · Oh My Pi, from iPhone +tmux -L pied-pager attach -t pp-shop-api-1a2b/);
+		expect(sheet).not.toContain("pp-site-closed");
+		expect(sheet).toContain("Paste a command to sit down at that session.");
+
+		const entry = { at, deviceId: "d-1", device: "iPhone", sessionId: "" };
+		appendAudit(state.home, { ...entry, kind: "launch", project: "shop-api", agent: "omp", outcome: "starting", chars: 12 });
+		appendAudit(state.home, { ...entry, kind: "launch", project: "shop-api", agent: "pi", outcome: "failed" });
+		appendAudit(state.home, { ...entry, kind: "launch", agent: "omp", outcome: "unknown_project", chars: 3 });
+		appendAudit(state.home, { ...entry, kind: "launch", project: "shop-api", agent: "omp", outcome: "too_many", chars: 3 });
+		appendAudit(state.home, { ...entry, kind: "launch", agent: "omp", outcome: "device_not_allowed", chars: 3 });
+		appendAudit(state.home, { ...entry, kind: "end", sessionId: "s-1", project: "shop-api", outcome: "ended" });
+		await commands.run("log", ui.ctx);
+		const lines = ui.notes.pop()!.text.split("\n").filter(line => line.includes("iPhone")).map(line => line.replace(/^.*?iPhone/, "iPhone"));
+		expect(lines).toEqual([
+			"iPhone → shop-api · ended the session",
+			"iPhone · refused: not allowed",
+			"iPhone → shop-api · refused: five phone-started sessions are open",
+			"iPhone · refused: folder not on the list",
+			"iPhone → shop-api · the session didn't start (Pi)",
+			"iPhone → shop-api · started a session (Oh My Pi)",
+		]);
+	});
+
 	test("devices, revoke and status", async () => {
 		const { state, commands, released } = await setup();
 		const ui = fakeUi();
@@ -342,7 +431,11 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "follow ", "log", "update ", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "devices", "revoke ", "status", "listen ", "push ", "summaries ", "allow ", "disallow ", "prompts ", "projects ", "follow ", "log", "update ", "help"]);
+		expect(pagerCompletions("projects ", devices)!.map(item => item.value)).toEqual(["projects forget "]);
+		expect(pagerCompletions("projects forget ", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget shop-api", "projects forget Site"]);
+		expect(pagerCompletions("projects forget si", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget Site"]);
+		expect(pagerCompletions("projects forget x", devices, [], ["shop-api"])).toBeNull();
 		expect(pagerCompletions("allow ", devices)!.map(item => item.value)).toEqual(["allow David's iPhone", "allow Watch"]);
 		expect(pagerCompletions("disallow da", devices)!.map(item => item.value)).toEqual(["disallow David's iPhone"]);
 		expect(pagerCompletions("prompts o", devices)!.map(item => item.value)).toEqual(["prompts on", "prompts off"]);
@@ -739,7 +832,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(15);
+		expect(rows.length).toBe(16);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});

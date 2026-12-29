@@ -7,7 +7,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { askTimeoutMs } from "@oh-my-pi/pi-coding-agent/modes/settings";
-import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, snagMessage } from "../core/commands";
+import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, projectNames, snagMessage } from "../core/commands";
 import { appendAudit } from "../core/prompts";
 import { startRuntime } from "../core/runtime";
 import type { Updater } from "../core/update";
@@ -89,7 +89,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 
 	pi.registerCommand("pager", {
 		description: "Answer your agent's questions from your iPhone and Apple Watch (pair, devices, status, push)",
-		getArgumentCompletions: prefix => pagerCompletions(prefix, runtime.current()?.state.devices() ?? []),
+		getArgumentCompletions: prefix => pagerCompletions(prefix, runtime.current()?.state.devices() ?? [], undefined, projectNames(runtime.current()?.state.home)),
 		handler: async (args, ctx) => {
 			try {
 				const { commands } = await runtime.ready;

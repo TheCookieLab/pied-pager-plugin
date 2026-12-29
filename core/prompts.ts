@@ -11,6 +11,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { sha256Hex, verify } from "./crypto";
 import {
+	type AgentKind,
+	type EndSubmission,
+	endSigningString,
+	type LaunchReceipt,
+	type LaunchSubmission,
+	launchSigningString,
 	PROMPT_MAX,
 	type PromptDelivery,
 	type PromptingStatus,
@@ -86,7 +92,8 @@ export function parsePrompt(value: unknown): PromptSubmission | undefined {
 	};
 }
 
-export function parseStop(value: unknown): StopSubmission | undefined {
+/** The fields a stop and an end share. */
+function parseSessionAction(value: unknown): StopSubmission | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const s = value as Record<string, unknown>;
 	if (
@@ -105,15 +112,60 @@ export function parseStop(value: unknown): StopSubmission | undefined {
 	return { sessionId: s.sessionId, idempotencyKey: s.idempotencyKey, deviceId: s.deviceId, issuedAt: s.issuedAt, signature: s.signature };
 }
 
-export type GateResult<T> = { ok: T } | { reason: PromptRejectReason; retryAfterSeconds?: number } | { replay: PromptReceipt };
+export function parseStop(value: unknown): StopSubmission | undefined {
+	return parseSessionAction(value);
+}
+
+export function parseEnd(value: unknown): EndSubmission | undefined {
+	return parseSessionAction(value);
+}
+
+const PROJECT_ID = /^[A-Za-z0-9_-]{22}$/;
+
+/** A request to start a session, with fields of the right types (what they say is checked later). */
+export function parseLaunch(value: unknown): LaunchSubmission | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const s = value as Record<string, unknown>;
+	if (
+		typeof s.projectId !== "string" ||
+		!PROJECT_ID.test(s.projectId) ||
+		(s.agent !== "omp" && s.agent !== "pi") ||
+		typeof s.text !== "string" ||
+		typeof s.idempotencyKey !== "string" ||
+		!KEY.test(s.idempotencyKey) ||
+		typeof s.deviceId !== "string" ||
+		typeof s.issuedAt !== "number" ||
+		!Number.isFinite(s.issuedAt) ||
+		typeof s.signature !== "string"
+	) {
+		return undefined;
+	}
+	return { projectId: s.projectId, agent: s.agent, text: s.text, idempotencyKey: s.idempotencyKey, deviceId: s.deviceId, issuedAt: s.issuedAt, signature: s.signature };
+}
+
+/** `R` is the receipt a retry gets back: a prompt's, or a start's. */
+export type GateResult<T, R = PromptReceipt> = { ok: T } | { reason: PromptRejectReason; retryAfterSeconds?: number } | { replay: R };
+
+/** What a signed text carries, whatever it asks for. */
+interface SignedText {
+	text: string;
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	signature: string;
+}
+
+/** Receipts of prompts and of starts are kept apart, so one's key never answers the other. */
+type ReceiptKind = "prompt" | "launch";
 
 /**
  * The leader's checks, in the order a person would want to hear about them: prompts off, this device not
- * allowed, a bad or stale signature, then the text itself, then the rate. Receipts of prompts that reached a
- * session are kept a day, so a retry gets the same receipt and the agent never hears the prompt twice.
+ * allowed, a bad or stale signature, then the text itself, then the rate. A prompt to a session and a prompt
+ * that starts one pass the same checks and share one rate. Receipts are kept a day, so a retry gets the same
+ * receipt and the agent never hears a prompt twice.
  */
 export class PromptGate {
-	private readonly receipts = new Map<string, { receipt: PromptReceipt; at: number }>();
+	private readonly receipts = new Map<string, { receipt: unknown; at: number }>();
 	private readonly sent = new Map<string, number[]>();
 
 	constructor(
@@ -121,10 +173,23 @@ export class PromptGate {
 		private readonly now: () => number = Date.now,
 	) {}
 
-	async checkPrompt(submission: PromptSubmission, device: PairedDevice): Promise<GateResult<PromptSubmission>> {
-		const grant = await this.checkGrant(device, submission.deviceId, promptSigningString(submission, sha256Hex(submission.text)), submission.signature);
+	checkPrompt(submission: PromptSubmission, device: PairedDevice): Promise<GateResult<PromptSubmission>> {
+		return this.checkText<PromptSubmission, PromptReceipt>("prompt", submission, device, promptSigningString(submission, sha256Hex(submission.text)));
+	}
+
+	/** A request to start a session: a prompt with a place to run, so it passes a prompt's checks. */
+	/**
+	 * `kept` looks further than this gate's own memory for the receipt of a start under the same key: one an
+	 * earlier leader took, which is on disk. It is asked only once the signature holds.
+	 */
+	checkLaunch(submission: LaunchSubmission, device: PairedDevice, kept?: () => LaunchReceipt | undefined): Promise<GateResult<LaunchSubmission, LaunchReceipt>> {
+		return this.checkText<LaunchSubmission, LaunchReceipt>("launch", submission, device, launchSigningString(submission, sha256Hex(submission.text)), kept);
+	}
+
+	private async checkText<T extends SignedText, R>(kind: ReceiptKind, submission: T, device: PairedDevice, message: string, kept?: () => R | undefined): Promise<GateResult<T, R>> {
+		const grant = await this.checkGrant(device, submission.deviceId, message, submission.signature);
 		if (grant) return grant;
-		const replay = this.replay(device.deviceId, submission.idempotencyKey);
+		const replay = this.replay<R>(kind, device.deviceId, submission.idempotencyKey) ?? kept?.();
 		if (replay) return { replay };
 		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
 		if (submission.text.trim().length === 0) return { reason: "empty" };
@@ -134,8 +199,17 @@ export class PromptGate {
 		return { ok: submission };
 	}
 
-	async checkStop(submission: StopSubmission, device: PairedDevice): Promise<GateResult<StopSubmission>> {
-		const grant = await this.checkGrant(device, submission.deviceId, stopSigningString(submission), submission.signature);
+	checkStop(submission: StopSubmission, device: PairedDevice): Promise<GateResult<StopSubmission>> {
+		return this.checkAction(submission, device, stopSigningString(submission));
+	}
+
+	/** A request to close a session a device started. */
+	checkEnd(submission: EndSubmission, device: PairedDevice): Promise<GateResult<EndSubmission>> {
+		return this.checkAction(submission, device, endSigningString(submission));
+	}
+
+	private async checkAction<T extends Omit<SignedText, "text">>(submission: T, device: PairedDevice, message: string): Promise<GateResult<T>> {
+		const grant = await this.checkGrant(device, submission.deviceId, message, submission.signature);
 		if (grant) return grant;
 		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
 		return { ok: submission };
@@ -151,8 +225,20 @@ export class PromptGate {
 	/** Keep a receipt for retries: only for prompts that reached a session. */
 	remember(deviceId: string, receipt: PromptReceipt): void {
 		if (receipt.status === "rejected" && receipt.reason !== "dropped") return;
+		this.keep("prompt", deviceId, receipt.idempotencyKey, receipt);
+	}
+
+	/**
+	 * Keep a start's receipt for retries. Called again when a start that was under way fails, so the retry
+	 * that asks how it went hears that it didn't.
+	 */
+	rememberLaunch(deviceId: string, receipt: LaunchReceipt): void {
+		this.keep("launch", deviceId, receipt.idempotencyKey, receipt);
+	}
+
+	private keep(kind: ReceiptKind, deviceId: string, idempotencyKey: string, receipt: unknown): void {
 		const now = this.now();
-		const id = `${deviceId}\n${receipt.idempotencyKey}`;
+		const id = `${kind}\n${deviceId}\n${idempotencyKey}`;
 		this.receipts.delete(id);
 		this.receipts.set(id, { receipt, at: now });
 		for (const [key, entry] of this.receipts) {
@@ -161,12 +247,12 @@ export class PromptGate {
 		}
 	}
 
-	private replay(deviceId: string, idempotencyKey: string): PromptReceipt | undefined {
-		const entry = this.receipts.get(`${deviceId}\n${idempotencyKey}`);
-		return entry && this.now() - entry.at <= PROMPT_KEY_TTL_MS ? entry.receipt : undefined;
+	private replay<R>(kind: ReceiptKind, deviceId: string, idempotencyKey: string): R | undefined {
+		const entry = this.receipts.get(`${kind}\n${deviceId}\n${idempotencyKey}`);
+		return entry && this.now() - entry.at <= PROMPT_KEY_TTL_MS ? (entry.receipt as R) : undefined;
 	}
 
-	private async checkGrant(device: PairedDevice, claimed: string, message: string, signature: string): Promise<GateResult<never> | undefined> {
+	private async checkGrant(device: PairedDevice, claimed: string, message: string, signature: string): Promise<{ reason: PromptRejectReason } | undefined> {
 		if (!this.state.promptsOn()) return { reason: "prompts_off" };
 		const key = device.prompts?.key;
 		if (device.prompts?.allowed !== true || !key) return { reason: "device_not_allowed" };
@@ -197,15 +283,18 @@ export class PromptGate {
 
 export interface AuditEntry {
 	at: string;
-	/** A `reminder` is Follow through's own, so it names no device. */
-	kind: "prompt" | "stop" | "approval" | "reminder";
+	/** A `reminder` is Follow through's own, so it names no device. A `launch` started a session; an `end` closed one. */
+	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end";
 	deviceId: string;
 	device: string;
+	/** "" for a `launch` that was refused, or whose window hasn't said which session it runs. */
 	sessionId: string;
 	/** The session's project folder, when the session was found. */
 	project?: string;
 	deliverAs?: PromptDelivery;
-	/** `started`, `queued`, `stopped`, `idle`, or why it was refused. */
+	/** For a `launch`: the agent it asked for. */
+	agent?: AgentKind;
+	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, or why it was refused. */
 	outcome: string;
 	/** The prompt's text, for prompts that reached a session. */
 	text?: string;
