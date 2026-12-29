@@ -343,6 +343,21 @@ describe("/pager", () => {
 			"iPhone → shop-api · set thinking to low",
 			"iPhone → shop-api · switched the model to anthropic/claude-opus, thinking high",
 		]);
+
+		// A compaction says how it ended, or why it never began.
+		const compact = { ...entry, kind: "compact" as const, sessionId: "s-1", project: "shop-api" };
+		for (const outcome of ["compacted", "cancelled", "failed", "nothing_to_compact", "busy", "device_not_allowed", "session_ended"]) appendAudit(state.home, { ...compact, outcome });
+		await commands.run("log", ui.ctx);
+		const compactions = ui.notes.pop()!.text.split("\n").filter(line => line.includes("iPhone")).map(line => line.replace(/^.*?iPhone/, "iPhone"));
+		expect(compactions.slice(0, 7)).toEqual([
+			"iPhone → shop-api · compaction refused: session ended",
+			"iPhone → shop-api · compaction refused: not allowed",
+			"iPhone → shop-api · compaction refused: the session was busy",
+			"iPhone → shop-api · asked to compact the session: nothing to compact yet",
+			"iPhone → shop-api · tried to compact the session, and the agent couldn't",
+			"iPhone → shop-api · started compacting the session, then it was stopped",
+			"iPhone → shop-api · compacted the session",
+		]);
 	});
 
 	test("devices, revoke and status", async () => {

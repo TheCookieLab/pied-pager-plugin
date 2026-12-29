@@ -248,7 +248,10 @@ export interface WireSession {
 	 */
 	projectId?: string;
 	state: SessionState;
-	/** What it is doing, a few words from run events ("running tests"); "" unless working. Never a command. */
+	/**
+	 * What it is doing, a few words from run events ("running tests"); "" unless working. Never a command.
+	 * `compacting` while it compacts for a device ({@link COMPACTING_STATUS}), which isn't a run.
+	 */
 	status: string;
 	/** When `state` last changed: a device shows "2 min" or "Finished 5 min ago" from it. */
 	stateSince: string;
@@ -278,6 +281,21 @@ export interface WireSession {
 	 * before `models` leaves it out. An ended session keeps what it last ran on.
 	 */
 	thinking?: string;
+	/**
+	 * How the last compaction a device asked for went (capability `compact`). While one runs, `state` is
+	 * `working` and `status` is `compacting`. Left out until a device has asked for one.
+	 */
+	compaction?: WireCompaction;
+}
+
+/** How a compaction a device asked for ended, and when. */
+export interface WireCompaction {
+	/**
+	 * `compacted`: the agent summarised what came before. `nothing`: it found nothing to compact, so nothing
+	 * changed. `cancelled`: someone stopped it. `failed`: the agent couldn't.
+	 */
+	outcome: "compacted" | "nothing" | "cancelled" | "failed";
+	at: string;
 }
 
 /** A model a session can run on, as its agent names it. */
@@ -689,6 +707,12 @@ export interface ModelsResponse {
 	thinkingLevels: string[];
 	/** The models the user is signed in to, at most {@link MODELS_MAX}, the current provider's first. */
 	models: WireModel[];
+	/**
+	 * Present exactly when the session's window can compact it for a device (capability `compact`). `percent`
+	 * is how full the model's context window is, 0 to 100, left out while the agent can't say (before the first
+	 * reply, or right after a compaction).
+	 */
+	context?: { percent?: number };
 }
 
 /** `POST /v1/sessions/{id}/model` body: switch the session's model, its thinking level, or both. */
@@ -726,6 +750,51 @@ export type ModelReceipt =
 	/** It took effect, mid-run included: the agent's next step uses it. `model` and `thinking` are what the session has now. */
 	| { status: "switched"; sessionId: string; model?: WireModel; thinking: string; at: string }
 	| { status: "rejected"; sessionId: string; reason: ModelRejectReason; retryAfterSeconds?: number };
+
+// ---------------------------------------------------------------------------------------------
+// Compacting (capability "compact")
+//
+// A device allowed to prompt can have a resting session compact its context, as `/compact` does at the
+// keyboard. The agent's model summarises the conversation so far, which costs a call, so it passes the prompt
+// gate and counts against the same rate.
+
+/** `POST /v1/sessions/{id}/compact` body: compact a resting session, signed like a stop. */
+export interface CompactSubmission {
+	sessionId: string;
+	/** Client-generated, unique per ask. Retrying with the same key never compacts twice. */
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	/** With the prompt key over {@link compactSigningString}. */
+	signature: string;
+}
+
+export type CompactRejectReason =
+	| "prompts_off"
+	| "device_not_allowed"
+	| "bad_signature"
+	/** A compaction counts as a prompt against the device's rate. */
+	| "rate_limited"
+	| "unknown_session"
+	| "session_ended"
+	/** The session's window runs a Pied Pager from before `compact`. */
+	| "not_supported"
+	/** It is working, waiting on a question, or compacting already: only a resting session compacts. */
+	| "busy"
+	/** The agent says there is nothing to compact: the conversation is short, or was just compacted. */
+	| "nothing_to_compact"
+	| "failed";
+
+export type CompactReceipt =
+	/**
+	 * The agent started. The session reads `working` with the status `compacting` until it finishes, and then
+	 * says how it went in {@link WireSession.compaction}, with a time at or after `at`.
+	 */
+	| { status: "compacting"; sessionId: string; at: string }
+	| { status: "rejected"; sessionId: string; reason: CompactRejectReason; retryAfterSeconds?: number };
+
+/** The status of a session while it compacts for a device. */
+export const COMPACTING_STATUS = "compacting";
 
 // Signing strings. Each starts with a domain tag so a signature for one purpose never verifies another.
 
@@ -778,6 +847,11 @@ export function endSigningString(submission: Pick<EndSubmission, "sessionId" | "
 /** What the prompt key signs to switch a session's model: the model and the thinking level asked for. */
 export function modelSigningString(submission: Pick<ModelSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt" | "provider" | "modelId" | "thinking">): string {
 	return `PP1-model\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}\n${submission.provider}\n${submission.modelId}\n${submission.thinking}`;
+}
+
+/** What the prompt key signs to compact a session. */
+export function compactSigningString(submission: Pick<CompactSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt">): string {
+	return `PP1-compact\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}`;
 }
 
 export function pairSigningString(hostId: string, code: string, deviceId: string): string {

@@ -14,6 +14,9 @@ import { type ProjectStore, projectId } from "./projects";
 import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
 import {
 	type AgentKind,
+	COMPACTING_STATUS,
+	type CompactReceipt,
+	type CompactRejectReason,
 	MODELS_MAX,
 	type ModelReceipt,
 	type ModelRejectReason,
@@ -48,6 +51,8 @@ const ADMIT_WAIT_MS = 400;
 const PROMPT_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 /** A window that keeps working in its folder says so again this often, so the folder stays listed for new sessions. */
 const PROJECT_RECORD_MS = 60 * 60 * 1000;
+/** A compaction that hasn't ended by now is given up on, so a session can't read `compacting` for good. */
+export const COMPACT_MAX_MS = 10 * 60 * 1000;
 
 /** The tests drive real agents over RPC, and list those sessions as if they were windows. */
 export function listsRpc(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -90,6 +95,30 @@ export interface ModelPort {
 	setModel(provider: string, id: string): Promise<"switched" | "unknown_model" | "no_auth">;
 	/** Set the thinking level. The agent moves it to the nearest one the model offers. */
 	setThinking(level: string): void;
+}
+
+/** How an agent's compaction ended. `nothing`: there was nothing to compact, so nothing changed. */
+export type CompactOutcome = "compacted" | "nothing" | "cancelled" | "failed";
+
+/** How a harness compacts its session for a device, and says how full its context is. */
+export interface CompactPort {
+	/**
+	 * Compact the session's context as `/compact` does at the keyboard, with the agent's own settings. Resolves
+	 * when the agent finished or gave up. Aborting `signal` cancels it.
+	 */
+	compact(signal: AbortSignal): Promise<CompactOutcome>;
+	/** How full the model's context window is, 0 to 100; undefined while the agent can't say. */
+	percent(): number | undefined;
+}
+
+/**
+ * How a compaction that threw ended. Both agents say "Nothing to compact" or "Already compacted" when there
+ * was nothing to do, and "cancelled" when someone stopped it.
+ */
+export function compactFailure(error: unknown, stopped: boolean): CompactOutcome {
+	const message = error instanceof Error ? error.message : String(error ?? "");
+	if (stopped || /cancell?ed|aborted/i.test(message)) return "cancelled";
+	return /nothing to compact|already compacted/i.test(message) ? "nothing" : "failed";
 }
 
 /** A device's change of model, as the process running the session gets it (the leader checked its signature). */
@@ -162,6 +191,8 @@ export interface SessionSource {
 	prompts?: PromptPort;
 	/** Saying which model it runs on, and switching it for a device. */
 	models?: ModelPort;
+	/** Compacting its context for a device. */
+	compaction?: CompactPort;
 }
 
 /** A prompt a device sent, so its turn can say where it came from. */
@@ -328,6 +359,18 @@ export interface TrackerOptions {
 	now?: () => number;
 }
 
+/** A compaction a device asked for that hasn't ended. */
+interface Compacting {
+	/** Aborting it cancels the compaction. */
+	stop: AbortController;
+	/** Gives up on an agent that never says how it went. */
+	ceiling?: ReturnType<typeof setTimeout>;
+	/** Since when the session had been resting: compacting isn't a run, so it rests since then afterwards too. */
+	restingSince: string;
+	/** Prompts devices sent meanwhile. They go to the agent, in order, once it has compacted. */
+	held: Array<{ prompt: DevicePrompt; mark: RemotePrompt }>;
+}
+
 interface Live {
 	source: SessionSource;
 	session: WireSession;
@@ -342,6 +385,12 @@ interface Live {
 	runAt?: number;
 	/** A device stopped the run that is going, so whoever holds it knows it ended. */
 	stopped?: boolean;
+	compacting?: Compacting;
+	/**
+	 * The prompts that waited for a compaction, while they are being handed to the agent. One that arrives
+	 * meanwhile joins the end, so it can't overtake them.
+	 */
+	draining?: Compacting["held"];
 	/** When this session's folder was last remembered. */
 	projectAt?: number;
 	finishTimer?: ReturnType<typeof setTimeout>;
@@ -595,6 +644,9 @@ export class SessionTracker {
 		this.cancelSummary(live);
 		clearTimeout(live.finishTimer);
 		clearTimeout(live.statusTimer);
+		// A compaction still going is the agent's to finish. Its signal stays quiet: by now it could reach another session.
+		clearTimeout(live.compacting?.ceiling);
+		live.compacting = undefined;
 		const current = live.source.isCurrent?.() ?? true;
 		const turns = current ? this.readTurns(live.source) : live.lastTurns;
 		if (turns.length === 0) return;
@@ -655,6 +707,8 @@ export class SessionTracker {
 		const port = live.source.prompts;
 		if (!port) return reject("not_supported");
 		if (live.questions.size > 0) return reject("waiting_on_question");
+		if (live.compacting) return this.hold(live, live.compacting.held, "after compacting", id, prompt);
+		if (live.draining) return this.hold(live, live.draining, "after the ones before it", id, prompt);
 
 		const idle = port.isIdle();
 		const before = this.readTurns(live.source).at(-1)?.id;
@@ -680,12 +734,70 @@ export class SessionTracker {
 				this.emit();
 			}
 		}
+		this.keepReceipt(id, receipt);
+		return receipt;
+	}
+
+	private keepReceipt(id: string, receipt: PromptReceipt): void {
 		this.receipts.set(id, { receipt, at: this.now() });
 		for (const [key, entry] of this.receipts) {
 			if (this.receipts.size <= 500 && this.now() - entry.at <= PROMPT_RECEIPT_TTL_MS) break;
 			this.receipts.delete(key);
 		}
+	}
+
+	/**
+	 * A prompt that arrives while the session compacts waits for it: an agent refuses a prompt mid-compaction, or
+	 * keeps it back itself. One that arrives while those are handed over waits behind them. The device hears
+	 * `queued`, as for a prompt sent during a run.
+	 */
+	private hold(live: Live, held: Compacting["held"], when: string, id: string, prompt: DevicePrompt): PromptReceipt {
+		const before = this.readTurns(live.source).at(-1)?.id;
+		const mark: RemotePrompt = { hash: sha256Hex(prompt.text), deviceName: prompt.deviceName, at: this.now(), ...(before ? { after: before } : {}) };
+		live.remote = [...live.remote, mark].slice(-REMOTE_KEPT);
+		held.push({ prompt, mark });
+		const receipt: PromptReceipt = { status: "queued", sessionId: live.source.sessionId, idempotencyKey: prompt.idempotencyKey, at: iso(this.now()) };
+		this.audit(live, { kind: "prompt", deviceId: prompt.deviceId, device: prompt.deviceName, deliverAs: prompt.deliverAs, outcome: "queued", text: prompt.text, chars: prompt.text.length });
+		live.source.prompts?.notify(`📟 Prompt from ${prompt.deviceName} (${when}): ${promptPreview(prompt.text)}`);
+		live.session.queued += 1;
+		this.emit();
+		this.keepReceipt(id, receipt);
 		return receipt;
+	}
+
+	/**
+	 * Hand the agent the prompts that waited for a compaction, in the order they came. Each hand-over can take
+	 * a moment, and a prompt that arrives during it joins the end of the same line (`admit`), so the loop below
+	 * reaches it after the ones that came first.
+	 */
+	private async deliverHeld(live: Live, held: Compacting["held"]): Promise<void> {
+		live.draining = held;
+		try {
+			for (const { prompt, mark } of held) {
+				const port = live.source.prompts;
+				if (this.live !== live || live.session.state === "ended" || !port) return;
+				// The first starts a run, and the ones behind it wait for that run like any follow-up.
+				const idle = port.isIdle();
+				let refused = false;
+				const sent = port.send(prompt.text, prompt.deliverAs).catch(() => {
+					refused = true;
+				});
+				await Promise.race([sent, new Promise(resolve => setTimeout(resolve, ADMIT_WAIT_MS).unref?.())]);
+				if (this.live !== live) return;
+				if (refused) {
+					live.remote = live.remote.filter(remote => remote !== mark);
+					this.audit(live, { kind: "prompt", deviceId: prompt.deviceId, device: prompt.deviceName, deliverAs: prompt.deliverAs, outcome: "dropped", text: prompt.text, chars: prompt.text.length });
+					port.notify(`📟 ${prompt.deviceName} sent a prompt, but the agent didn't take it.`);
+				}
+				if ((refused || idle) && live.session.queued > 0) {
+					live.session.queued -= 1;
+					this.emit();
+				}
+			}
+		} finally {
+			// Cleared in the same step the loop ends in, so no prompt can join a line nobody is reading.
+			if (live.draining === held) live.draining = undefined;
+		}
 	}
 
 	/** End the run that is going, for a device. */
@@ -694,6 +806,13 @@ export class SessionTracker {
 		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return { status: "rejected", sessionId, reason: "session_ended" };
 		const port = live.source.prompts;
 		if (!port) return { status: "rejected", sessionId, reason: "not_supported" };
+		if (live.compacting) {
+			// Nothing is running but the compaction, and Stop means that.
+			live.compacting.stop.abort();
+			port.notify(`📟 ${device.deviceName} stopped the compaction.`);
+			this.audit(live, { kind: "stop", deviceId: device.deviceId, device: device.deviceName, outcome: "stopped" });
+			return { status: "stopped", sessionId, at: iso(this.now()) };
+		}
 		const idle = port.isIdle();
 		if (!idle) {
 			live.stopped = true;
@@ -740,7 +859,114 @@ export class SessionTracker {
 			seen.add(key);
 			models.push(model);
 		}
-		return { sessionId, ...(current ? { current } : {}), thinking: live.session.thinking ?? "", thinkingLevels, models };
+		const context = this.contextOf(live);
+		return { sessionId, ...(current ? { current } : {}), thinking: live.session.thinking ?? "", thinkingLevels, models, ...(context ? { context } : {}) };
+	}
+
+	/** How full the session's context is, for a window that can compact it. */
+	private contextOf(live: Live): ModelsResponse["context"] {
+		const port = live.source.compaction;
+		if (!port) return undefined;
+		let percent: number | undefined;
+		try {
+			percent = port.percent();
+		} catch {
+			// An agent that can't say right now can still compact.
+		}
+		return typeof percent === "number" && Number.isFinite(percent) ? { percent: Math.min(100, Math.max(0, Math.round(percent))) } : {};
+	}
+
+	/**
+	 * Compact the session's context for a device, as `/compact` does at the keyboard. The leader already checked
+	 * the device may prompt and the signature. Only a resting session compacts: at the keyboard, compacting ends
+	 * the run that is going. The receipt says it started; the session says how it ended.
+	 */
+	async compact(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<CompactReceipt> {
+		const live = this.live;
+		const reject = (reason: CompactRejectReason): CompactReceipt => ({ status: "rejected", sessionId, reason });
+		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return reject("session_ended");
+		const port = live.source.compaction;
+		if (!port) return reject("not_supported");
+		const audit = (outcome: string) => this.audit(live, { kind: "compact", deviceId: device.deviceId, device: device.deviceName, outcome });
+		const refuse = (reason: CompactRejectReason): CompactReceipt => {
+			audit(reason);
+			return reject(reason);
+		};
+		// The log reads the same whether the agent said "nothing to compact" at once or a moment later.
+		const auditWord = (outcome: CompactOutcome) => (outcome === "nothing" ? "nothing_to_compact" : outcome);
+		if (live.compacting || live.session.state !== "resting" || live.source.prompts?.isIdle() === false) return refuse("busy");
+
+		const at = this.now();
+		const compacting: Compacting = { stop: new AbortController(), restingSince: live.session.stateSince, held: [] };
+		live.compacting = compacting;
+		compacting.ceiling = setTimeout(() => compacting.stop.abort(), COMPACT_MAX_MS);
+		compacting.ceiling.unref?.();
+		let outcome: CompactOutcome | undefined;
+		let call: Promise<CompactOutcome>;
+		try {
+			call = port.compact(compacting.stop.signal);
+		} catch (error) {
+			call = Promise.resolve(compactFailure(error, false));
+		}
+		const ended = call
+			.catch((error): CompactOutcome => compactFailure(error, compacting.stop.signal.aborted))
+			.then(result => {
+				outcome = result;
+			});
+		// An agent with nothing to compact says so at once, and then nothing happened that a device should see.
+		await Promise.race([ended, new Promise(resolve => setTimeout(resolve, ADMIT_WAIT_MS).unref?.())]);
+		if (outcome === "nothing" || outcome === "failed") {
+			this.compacted(live, compacting, undefined);
+			return refuse(outcome === "nothing" ? "nothing_to_compact" : "failed");
+		}
+		live.source.prompts?.notify(`📟 ${device.deviceName} is compacting this session.`);
+		if (outcome) {
+			audit(auditWord(outcome));
+			this.compacted(live, compacting, outcome);
+		} else {
+			if (this.live === live && live.compacting === compacting && live.session.state === "resting") this.setState(live, "working", COMPACTING_STATUS);
+			void ended.then(() => {
+				audit(auditWord(outcome ?? "failed"));
+				this.compacted(live, compacting, outcome ?? "failed");
+			});
+		}
+		return { status: "compacting", sessionId, at: iso(at) };
+	}
+
+	/**
+	 * A compaction ended: the session says how (unless nothing happened), goes back to resting since when it
+	 * was, and the prompts that waited go to the agent.
+	 */
+	private compacted(live: Live, compacting: Compacting, outcome: CompactOutcome | undefined): void {
+		clearTimeout(compacting.ceiling);
+		// The window moved on or closed meanwhile: that session ended as it stood.
+		if (live.compacting !== compacting || this.live !== live) return;
+		live.compacting = undefined;
+		if (outcome) live.session.compaction = { outcome, at: iso(this.now()) };
+		const rest = () => {
+			// A run that began meanwhile has the status by now, and is left alone.
+			if (this.live !== live || live.session.state !== "working" || live.session.status !== COMPACTING_STATUS) return false;
+			live.session.state = "resting";
+			live.session.status = "";
+			live.session.stateSince = compacting.restingSince;
+			live.session.lastActivityAt = iso(this.now());
+			return true;
+		};
+		if (compacting.held.length === 0) {
+			// An ask the agent turned down at once changed nothing a device saw.
+			if (!rest() && !outcome) return;
+			this.emit();
+			this.save(live.lastTurns);
+			// A summary that came due while it compacted was dropped as out of date.
+			const key = live.lastTurns.at(-1)?.lastId;
+			if (key && key !== live.summaryKey && live.session.state === "resting") this.scheduleSummary();
+			return;
+		}
+		// With prompts waiting it goes from compacting straight to the run the first one starts.
+		this.emit();
+		void this.deliverHeld(live, compacting.held).then(() => {
+			if (rest()) this.emit();
+		});
 	}
 
 	/**
@@ -793,6 +1019,7 @@ export class SessionTracker {
 		this.cancelSummary(this.live);
 		clearTimeout(this.live.finishTimer);
 		clearTimeout(this.live.statusTimer);
+		clearTimeout(this.live.compacting?.ceiling);
 	}
 
 	// --- inside

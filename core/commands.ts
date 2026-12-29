@@ -1157,6 +1157,21 @@ export class PagerCommands {
 				};
 				return `  ${when}  ${entry.device}${where} · model change refused: ${why[entry.outcome] ?? entry.outcome.replace(/_/g, " ")}${asked ? ` (${asked})` : ""}`;
 			}
+			if (entry.kind === "compact") {
+				const how: Record<string, string> = {
+					compacted: "compacted the session",
+					cancelled: "started compacting the session, then it was stopped",
+					failed: "tried to compact the session, and the agent couldn't",
+					nothing_to_compact: "asked to compact the session: nothing to compact yet",
+					busy: "compaction refused: the session was busy",
+					prompts_off: "compaction refused: prompts off",
+					device_not_allowed: "compaction refused: not allowed",
+					bad_signature: "compaction refused: bad signature",
+					rate_limited: "compaction refused: too many",
+					not_supported: "compaction refused: that window runs an older Pied Pager",
+				};
+				return `  ${when}  ${entry.device}${where} · ${how[entry.outcome] ?? `compaction refused: ${entry.outcome.replace(/_/g, " ")}`}`;
+			}
 			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
 		});
 		ctx.ui.notify(["📜 Latest from your devices, newest first", "", ...lines, "", `Everything is in ${this.state.home}/audit.jsonl.`].join("\n"), "info");

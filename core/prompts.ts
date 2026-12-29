@@ -12,6 +12,9 @@ import * as path from "node:path";
 import { sha256Hex, verify } from "./crypto";
 import {
 	type AgentKind,
+	type CompactReceipt,
+	type CompactSubmission,
+	compactSigningString,
 	type EndSubmission,
 	endSigningString,
 	type LaunchReceipt,
@@ -124,6 +127,10 @@ export function parseEnd(value: unknown): EndSubmission | undefined {
 	return parseSessionAction(value);
 }
 
+export function parseCompact(value: unknown): CompactSubmission | undefined {
+	return parseSessionAction(value);
+}
+
 const PROJECT_ID = /^[A-Za-z0-9_-]{22}$/;
 
 /** A request to start a session, with fields of the right types (what they say is checked later). */
@@ -177,11 +184,14 @@ interface SignedText {
 	signature: string;
 }
 
-/** Receipts of prompts, of starts and of model changes are kept apart, so one's key never answers the other. */
-type ReceiptKind = "prompt" | "launch" | "model";
+/** Receipts of prompts, starts, model changes and compactions are kept apart, so one's key never answers another. */
+type ReceiptKind = "prompt" | "launch" | "model" | "compact";
 
 /** Why the gate turns a device away before looking at what it asks for. */
 type GrantRefusal = "prompts_off" | "device_not_allowed" | "bad_signature";
+
+/** What the gate says of an action that counts against the prompt rate. `R` is the receipt a retry gets back. */
+type RatedResult<T, R> = { ok: T } | { reason: GrantRefusal | "rate_limited"; retryAfterSeconds?: number } | { replay: R };
 
 /**
  * The leader's checks, in the order a person would want to hear about them: prompts off, this device not
@@ -244,18 +254,32 @@ export class PromptGate {
 	 * A request to switch a session's model or thinking level. It changes what the next prompt runs on and what
 	 * it costs, so it passes a prompt's checks and counts against the same rate.
 	 */
-	async checkModel(
-		submission: ModelSubmission,
-		device: PairedDevice,
-	): Promise<{ ok: ModelSubmission } | { reason: GrantRefusal | "rate_limited"; retryAfterSeconds?: number } | { replay: ModelReceipt }> {
-		const grant = await this.checkGrant(device, submission.deviceId, modelSigningString(submission), submission.signature);
+	checkModel(submission: ModelSubmission, device: PairedDevice): Promise<RatedResult<ModelSubmission, ModelReceipt>> {
+		return this.checkRated("model", submission, device, modelSigningString(submission));
+	}
+
+	/**
+	 * A request to compact a session. The agent's model summarises the conversation, which costs a call, so it
+	 * passes a prompt's checks and counts against the same rate.
+	 */
+	checkCompact(submission: CompactSubmission, device: PairedDevice): Promise<RatedResult<CompactSubmission, CompactReceipt>> {
+		return this.checkRated("compact", submission, device, compactSigningString(submission));
+	}
+
+	private async checkRated<T extends Omit<SignedText, "text">, R>(kind: ReceiptKind, submission: T, device: PairedDevice, message: string): Promise<RatedResult<T, R>> {
+		const grant = await this.checkGrant(device, submission.deviceId, message, submission.signature);
 		if (grant) return grant;
-		const replay = this.replay<ModelReceipt>("model", device.deviceId, submission.idempotencyKey);
+		const replay = this.replay<R>(kind, device.deviceId, submission.idempotencyKey);
 		if (replay) return { replay };
 		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
 		const wait = this.retryAfter(device.deviceId);
 		if (wait > 0) return { reason: "rate_limited", retryAfterSeconds: wait };
 		return { ok: submission };
+	}
+
+	/** Keep a compaction's receipt for retries, once the agent started on it. */
+	rememberCompact(deviceId: string, idempotencyKey: string, receipt: CompactReceipt): void {
+		if (receipt.status === "compacting") this.keep("compact", deviceId, idempotencyKey, receipt);
 	}
 
 	/** Keep a model change's receipt for retries, once the session took it. */
@@ -333,9 +357,9 @@ export interface AuditEntry {
 	at: string;
 	/**
 	 * A `reminder` is Follow through's own, so it names no device. A `launch` started a session; an `end` closed
-	 * one; a `model` switched its model or thinking level.
+	 * one; a `model` switched its model or thinking level; a `compact` compacted its context.
 	 */
-	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end" | "model";
+	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end" | "model" | "compact";
 	deviceId: string;
 	device: string;
 	/** "" for a `launch` that was refused, or whose window hasn't said which session it runs. */
@@ -345,7 +369,7 @@ export interface AuditEntry {
 	deliverAs?: PromptDelivery;
 	/** For a `launch`: the agent it asked for. */
 	agent?: AgentKind;
-	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, `switched`, or why it was refused. */
+	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, `switched`, `compacted` (or `cancelled`), or why it was refused. */
 	outcome: string;
 	/** The prompt's text, for prompts that reached a session. */
 	text?: string;

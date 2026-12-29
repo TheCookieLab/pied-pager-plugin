@@ -30,6 +30,7 @@ Each signed string starts with a domain tag, so a signature for one purpose neve
 | Launch | `PP1-launch\n{projectId}\n{agent}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{sha256hex(text)}` |
 | End | `PP1-end\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 | Model | `PP1-model\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{provider}\n{modelId}\n{thinking}` |
+| Compact | `PP1-compact\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 
 Signed device requests carry `X-PP-Device`, `X-PP-Time` (Unix ms, within 5 minutes of the host clock) and `X-PP-Signature`. Every response carries `X-PP-Host-Signature`, bound to the request's `X-PP-Time`, so a device can tell a fresh host answer from a replay.
 
@@ -76,10 +77,11 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | `POST /v1/sessions/{id}/end` | signed, plus the prompt key | `EndReceipt`, see [Starting a session](#starting-a-session) |
 | `GET /v1/sessions/{id}/models` | signed | `ModelsResponse`, see [Models](#models); `404 unknown_session`, `409 session_ended` or `not_supported`, `504 no_answer` |
 | `POST /v1/sessions/{id}/model` | signed, plus the prompt key | `ModelReceipt`, see [Models](#models); `504 no_receipt` when the session's window didn't answer in time |
+| `POST /v1/sessions/{id}/compact` | signed, plus the prompt key | `CompactReceipt`, see [Compacting](#compacting); `504 no_receipt` when the session's window didn't answer in time |
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -186,14 +188,15 @@ A `Receipt` is either `{status: "accepted", requestId, revision, acceptedAt, acc
 
 Capability `sessions`. Devices list the main session of every interactive OMP and Pi window on the computer, once it has taken a prompt. Subagents fold into their parent. Print, JSON and RPC runs, which have nobody at the keyboard, are left out. Allowed devices can prompt them; see Prompts.
 
-A `WireSession` is `{sessionId, agent, title, project, projectId?, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued, model?, thinking?}`:
+A `WireSession` is `{sessionId, agent, title, project, projectId?, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued, model?, thinking?, compaction?}`:
 
 - `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt, without the private-use characters terminal icon fonts draw or a closing `</title` left on its end. `project` is the working directory's name.
 - `state` is `working` (a run is going), `waiting` (an open question holds it), `resting` (idle) or `ended` (its window closed or moved to another session). `stateSince` is when it last changed, for "2 min" and "Finished 5 min ago".
-- `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command.
+- `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command. It is `compacting` while the session compacts for a device (see [Compacting](#compacting)): nothing runs then but the summary.
 - `projectId` is the folder the session runs in, as `GET /v1/projects` names it (see [Starting a session](#starting-a-session)), so a device can offer a new session in that very folder when two folders share a name. It is made from the path and never is the path. A session saved by a version before this one has none.
 - `startedBy` `{kind: "device", deviceName}` and `launchId` are there only for a session a device started (see [Starting a session](#starting-a-session)); a session started at the computer has neither.
 - `model` `{provider, id, name}` and `thinking` say what the session runs on (see [Models](#models)). A session whose window runs a Pied Pager from before `models` has neither, and an ended one keeps what it last ran on.
+- `compaction` `{outcome, at}` says how the last compaction a device asked for ended (see [Compacting](#compacting)); a session no device has compacted has none.
 - `summary` is two plain sentences of at most 200 characters, or `""` before the first. `turns` counts prompts. `canPrompt` says the session's window runs a Pied Pager that takes prompts (always false once ended); a device also needs its own grant. `queued` counts device prompts waiting for the run to end.
 
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
@@ -276,7 +279,7 @@ Capability `models`. Every session says which model it runs on and its thinking 
 
 On a `WireSession`, `model` is `{provider, id, name}` as the agent names them (`anthropic`, `claude-…`, and a display name of at most 80 characters), left out while the session has none. `thinking` is `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or `""` when the agent's own setting is none of those (Oh My Pi's `inherit`, say). `thinking` is present, even when empty, exactly when the session's window can list and switch models. A `session` event carries both whenever either changes, whoever changed it: `/model` and the thinking keys at the desk reach devices too (at once on Pi; within a few seconds on Oh My Pi, which has no event for it).
 
-`GET /v1/sessions/{id}/models` asks the window running the session, and answers a `ModelsResponse`: `{sessionId, current?, thinking, thinkingLevels, models}`. `models` are the models the user is signed in to on the computer, at most 200: the one it runs on, then the rest of its provider, then the others in the agent's order. `thinkingLevels` are the levels the current model offers, lowest first; one or none means there is nothing to pick. Any paired device may read it. It answers `409` with `session_ended` for a session that ended and `not_supported` for one whose window runs an older Pied Pager. Nothing beyond the provider, the id and the name of a model leaves the computer: no keys, prices or addresses.
+`GET /v1/sessions/{id}/models` asks the window running the session, and answers a `ModelsResponse`: `{sessionId, current?, thinking, thinkingLevels, models, context?}` (`context` is for [Compacting](#compacting)). `models` are the models the user is signed in to on the computer, at most 200: the one it runs on, then the rest of its provider, then the others in the agent's order. `thinkingLevels` are the levels the current model offers, lowest first; one or none means there is nothing to pick. Any paired device may read it. It answers `409` with `session_ended` for a session that ended and `not_supported` for one whose window runs an older Pied Pager. Nothing beyond the provider, the id and the name of a model leaves the computer: no keys, prices or addresses.
 
 `POST /v1/sessions/{id}/model` takes `{sessionId, provider, modelId, thinking, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature. It changes what the next prompt runs on and what it costs, so it passes the same three checks as a [prompt](#prompts), and `signature` is the prompt key's over the model string, which covers the model and the level asked for.
 
@@ -288,3 +291,19 @@ On a `WireSession`, `model` is `{provider, id, name}` as the agent names them (`
 A `ModelReceipt` is `{status: "switched", sessionId, model?, thinking, at}`, with the model and level the session has now, or `{status: "rejected", sessionId, reason, retryAfterSeconds?}`. Reasons, in the order they are checked: `prompts_off`, `device_not_allowed`, `bad_signature` (also a stale `issuedAt`), `rate_limited` (a change counts as a prompt), `unknown_session`, `session_ended`, `not_supported`, `unknown_model` (the agent has no such model), `no_auth` (the user isn't signed in to its provider on the computer) and `failed`. A rejected change leaves the session as it was. A retry with the same `idempotencyKey` gets the first `switched` receipt and changes nothing again (for 24 hours).
 
 The window running the session says who did it in its terminal (`📟 iPhone switched the model to Opus.`, `📟 iPhone set thinking to high.`), and every change and refusal lands in `audit.jsonl` and `/pager log` as a `model` entry: the device, the model as `provider/id`, the level and the outcome.
+
+## Compacting
+
+Capability `compact`. A device that may prompt can have a resting session compact its conversation: the agent summarises the older part with the session's model, as `/compact` does at the keyboard, so the next prompts fit and cost less. No Plus.
+
+A window that can do this adds `context` to its `ModelsResponse`: `{percent?}`, how full the model's context window is, a whole number from 0 to 100, left out while the agent can't say (Pi, right after a compaction, until the next reply). A window without `context` runs a Pied Pager from before `compact`, and a device offers nothing for its sessions. Only the percentage leaves the computer: no token counts and no cost.
+
+`POST /v1/sessions/{id}/compact` takes `{sessionId, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature. It makes a call to the model's provider and rewrites what the agent remembers, so it passes the same three checks as a [prompt](#prompts), and `signature` is the prompt key's over the compact string.
+
+- Only a `resting` session compacts. One that is `working` or `waiting`, or already compacting, answers `busy`, and its run is left alone: at the keyboard `/compact` cuts a run short, and a device never does that by accident.
+- A `CompactReceipt` is `{status: "compacting", sessionId, at}` once the agent has begun, or `{status: "rejected", sessionId, reason, retryAfterSeconds?}`. Reasons, in the order they are checked: `prompts_off`, `device_not_allowed`, `bad_signature` (also a stale `issuedAt`), `rate_limited` (a compaction counts as a prompt), `unknown_session`, `session_ended`, `not_supported`, `busy`, `nothing_to_compact` (the conversation is too short, or was just compacted) and `failed`. A rejected ask leaves the session as it was. A retry with the same `idempotencyKey` gets the first `compacting` receipt and starts nothing again (for 24 hours).
+- While it compacts, the session's `state` is `working` and its `status` is `compacting`, so an app from before this shows it as busy. When the agent is done the session goes back to `resting` with the `stateSince` it had, and carries `compaction: {outcome, at}`: `compacted`, `cancelled` (someone stopped it), `failed`, or `nothing` (the agent found nothing to compact after all). `at` is never earlier than the receipt's, which is how a device knows the outcome is for its own ask. The session's turns, title and summary don't change: a compaction changes what the agent keeps in mind, not what was said.
+- A [prompt](#prompts) for a compacting session waits (`queued`) and goes to the agent, in order, when the compaction ends; one that arrives while those are being handed over goes behind them. A [Stop](#prompts) cancels the compaction; nothing is lost. A compaction that hasn't ended after 10 minutes is cancelled.
+- A compaction someone starts at the keyboard, and the ones an agent runs by itself, aren't reported: the session reads as it did.
+
+The window running the session says who did it in its terminal (`📟 iPhone is compacting this session.`), and every ask lands in `audit.jsonl` and `/pager log` as a `compact` entry with the device and how it ended (`compacted`, `cancelled`, `failed`) or why it was refused.

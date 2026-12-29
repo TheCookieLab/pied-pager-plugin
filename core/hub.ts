@@ -13,9 +13,11 @@ import { MissingDependencyError } from "./deps";
 import { agentProof, fromBase64, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
 import { type LaunchHandoff, Launches, LaunchStore, type TerminalHost, TmuxHost } from "./launch";
 import { ProjectStore, wireProject } from "./projects";
-import { appendAudit, checkPromptKey, type GateResult, parseEnd, parseLaunch, parseModel, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
+import { appendAudit, checkPromptKey, type GateResult, parseCompact, parseEnd, parseLaunch, parseModel, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
 import {
 	type AnswerSubmission,
+	type CompactReceipt,
+	type CompactRejectReason,
 	type EndReceipt,
 	type HostEvent,
 	type HostInfo,
@@ -71,6 +73,7 @@ const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
 const END_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/end$/;
 const MODELS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/models$/;
 const MODEL_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/model$/;
+const COMPACT_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/compact$/;
 /** How long a window a device started waits for the leader to hand over its prompt. */
 const COLLECT_TIMEOUT_MS = 5000;
 /** A stop's answer is kept past the 5 minutes its signature stays fresh, so any retry finds it. */
@@ -86,7 +89,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -201,6 +204,8 @@ interface Owner {
 	models(sessionId: string): Promise<ModelsResponse | undefined>;
 	/** Hand a checked change of model to one of its sessions; undefined when it didn't answer in time. */
 	model(sessionId: string, change: DeviceModelChange): Promise<ModelReceipt | undefined>;
+	/** Have one of its sessions compact for a device that was checked; undefined when it didn't answer in time. */
+	compact(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<CompactReceipt | undefined>;
 }
 
 interface StreamClient {
@@ -259,6 +264,9 @@ type AgentMessage =
 	/** The leader hands a checked change of model to the follower that runs the session. */
 	| { type: "model"; id: number; sessionId: string; change: DeviceModelChange }
 	| { type: "model_receipt"; id: number; receipt: ModelReceipt }
+	/** The leader has the follower that runs the session compact it, for a device it checked. */
+	| { type: "compact"; id: number; sessionId: string; deviceId: string }
+	| { type: "compact_receipt"; id: number; receipt: CompactReceipt }
 	/** A window a device started asks for its first prompt, naming the session it runs. Leaders before `launch` never start one. */
 	| { type: "launch_collect"; id: number; launchId: string; sessionId: string }
 	| { type: "launch_handoff"; id: number; handoff: LaunchHandoff | null }
@@ -324,6 +332,10 @@ class RemoteOwner implements Owner {
 
 	model(sessionId: string, change: DeviceModelChange): Promise<ModelReceipt | undefined> {
 		return this.ask<ModelReceipt>(id => ({ type: "model", id, sessionId, change }), MODEL_SWITCH_TIMEOUT_MS);
+	}
+
+	compact(sessionId: string, device: { deviceId: string }): Promise<CompactReceipt | undefined> {
+		return this.ask<CompactReceipt>(id => ({ type: "compact", id, sessionId, deviceId: device.deviceId }), 5000);
 	}
 
 	settle(id: number, reply: unknown): void {
@@ -726,7 +738,7 @@ export class Hub {
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
 		else if (message.type === "turn_whole") owner.settle(message.id, message.turn ?? undefined);
-		else if (message.type === "prompt_receipt" || message.type === "stop_receipt" || message.type === "model_receipt") owner.settle(message.id, message.receipt);
+		else if (message.type === "prompt_receipt" || message.type === "stop_receipt" || message.type === "model_receipt" || message.type === "compact_receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "models_list") owner.settle(message.id, message.list ?? undefined);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
@@ -787,7 +799,8 @@ export class Hub {
 		const endOf = req.method === "POST" ? END_ROUTE.exec(url.pathname) : null;
 		const modelsOf = req.method === "GET" ? MODELS_ROUTE.exec(url.pathname) : null;
 		const modelOf = req.method === "POST" ? MODEL_ROUTE.exec(url.pathname) : null;
-		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf && !endOf && !modelsOf && !modelOf) return this.respond({ error: "not_found" }, time, 404);
+		const compactOf = req.method === "POST" ? COMPACT_ROUTE.exec(url.pathname) : null;
+		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf && !endOf && !modelsOf && !modelOf && !compactOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -840,6 +853,7 @@ export class Hub {
 		if (endOf) return this.endSession(endOf[1]!, body, device, time);
 		if (modelsOf) return this.sessionModels(modelsOf[1]!, time);
 		if (modelOf) return this.switchModel(modelOf[1]!, body, device, time);
+		if (compactOf) return this.compactSession(compactOf[1]!, body, device, time);
 		return this.answer(body, device, time);
 	}
 
@@ -929,6 +943,48 @@ export class Hub {
 		// No answer in time: it may or may not have switched. Asking again for the same model is safe.
 		if (!receipt) return this.respond({ error: "no_receipt" }, time, 504);
 		this.gate.rememberModel(device.deviceId, submission.idempotencyKey, receipt);
+		return this.respond(receipt, time);
+	}
+
+	// --- Compacting ---
+
+	private async compactSession(rawId: string, body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: ReturnType<typeof parseCompact>;
+		try {
+			submission = parseCompact(JSON.parse(body));
+		} catch {}
+		let sessionId: string | undefined;
+		try {
+			sessionId = decodeURIComponent(rawId);
+		} catch {}
+		if (!submission || submission.sessionId !== sessionId) return this.respond({ error: "bad_request" }, time, 400);
+		const entry = this.sessions.get(sessionId);
+		const reject = (reason: CompactRejectReason, retryAfterSeconds?: number) => {
+			appendAudit(this.state.home, {
+				at: new Date().toISOString(),
+				kind: "compact",
+				deviceId: device.deviceId,
+				device: device.name,
+				sessionId,
+				...(entry ? { project: entry.session.project } : {}),
+				outcome: reason,
+			});
+			return this.respond({ status: "rejected", sessionId, reason, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) } satisfies CompactReceipt, time);
+		};
+		const checked = await this.gate.checkCompact(submission, device);
+		if ("replay" in checked) return this.respond(checked.replay, time);
+		if ("reason" in checked) return reject(checked.reason, checked.retryAfterSeconds);
+		if (!entry) return reject("unknown_session");
+		if (entry.session.state === "ended" || !entry.owner) return reject("session_ended");
+		// A window from before `models` can't compact for a device either, and would never answer.
+		if (entry.session.thinking === undefined) return reject("not_supported");
+		// What the window would say, said without asking it: a run that is going is never interrupted by this.
+		if (entry.session.state !== "resting") return reject("busy");
+		this.gate.spend(device.deviceId);
+		const receipt = await entry.owner.compact(sessionId, { deviceId: device.deviceId, deviceName: device.name });
+		// No answer in time: it may or may not have started. The session says `compacting` if it did.
+		if (!receipt) return this.respond({ error: "no_receipt" }, time, 504);
+		this.gate.rememberCompact(device.deviceId, submission.idempotencyKey, receipt);
 		return this.respond(receipt, time);
 	}
 
@@ -1298,6 +1354,7 @@ export class Bridge {
 			stop: async (sessionId, device) => this.tracker?.stop(sessionId, device),
 			models: async sessionId => this.tracker?.models(sessionId),
 			model: async (sessionId, change) => this.tracker?.setModel(sessionId, change),
+			compact: async (sessionId, device) => this.tracker?.compact(sessionId, device),
 		};
 	}
 
@@ -1615,6 +1672,14 @@ export class Bridge {
 						? ((await this.tracker?.setModel(message.sessionId, { ...message.change, deviceName: device.name })) ?? { status: "rejected", sessionId: message.sessionId, reason: "session_ended" })
 						: { status: "rejected", sessionId: message.sessionId, reason: "device_not_allowed" };
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "model_receipt", id: message.id, receipt } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "compact" && typeof message.sessionId === "string") {
+					const device = this.state.device(message.deviceId);
+					const receipt: CompactReceipt = device
+						? ((await this.tracker?.compact(message.sessionId, { deviceId: device.deviceId, deviceName: device.name })) ?? { status: "rejected", sessionId: message.sessionId, reason: "session_ended" })
+						: { status: "rejected", sessionId: message.sessionId, reason: "device_not_allowed" };
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "compact_receipt", id: message.id, receipt } satisfies AgentMessage));
 					return;
 				}
 				if (message?.type !== "submit") return;

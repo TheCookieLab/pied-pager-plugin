@@ -6,8 +6,8 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { takeLaunch } from "../core/launch";
 import type { RuntimeHandle } from "../core/runtime";
-import type { ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
-import { listsRpc, wireModel } from "../core/sessions";
+import type { CompactOutcome, CompactPort, ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { compactFailure, listsRpc, wireModel } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 
@@ -65,6 +65,30 @@ function modelPort(pi: ExtensionAPI, ctx: ExtensionContext): ModelPort {
 	};
 }
 
+/**
+ * Compacting for a device is Pi's own `/compact`. Pi starts it without waiting and says how it went through
+ * the callbacks; cancelling it is the same Esc that ends a run.
+ */
+function compactPort(ctx: ExtensionContext): CompactPort {
+	return {
+		compact: signal =>
+			new Promise<CompactOutcome>(resolve => {
+				const cancel = () => ctx.abort();
+				signal.addEventListener("abort", cancel, { once: true });
+				const done = (outcome: CompactOutcome) => {
+					signal.removeEventListener("abort", cancel);
+					resolve(outcome);
+				};
+				ctx.compact({
+					onComplete: () => done("compacted"),
+					onError: error => done(compactFailure(error, signal.aborted)),
+				});
+			}),
+		// Pi can't say right after a compaction, until the model answers again.
+		percent: () => ctx.getContextUsage()?.percent ?? undefined,
+	};
+}
+
 function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 	const manager = ctx.sessionManager;
 	const sessionId = manager.getSessionId();
@@ -84,6 +108,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		isCurrent: () => manager.getSessionId() === sessionId,
 		prompts: promptPort(pi, ctx),
 		models: modelPort(pi, ctx),
+		compaction: compactPort(ctx),
 	};
 }
 

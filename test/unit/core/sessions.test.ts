@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { WireFollow, WireModel, WireSession } from "../../../core/protocol";
 import { readAudit } from "../../../core/prompts";
-import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type ModelPort, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize, wireModel, wireThinking } from "../../../core/sessions";
+import { type CompactOutcome, type CompactPort, compactFailure, DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type ModelPort, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize, wireModel, wireThinking } from "../../../core/sessions";
 import { ompThinkingLevels } from "../../../omp/sessions";
 import { piThinkingLevels } from "../../../pi/sessions";
 import type { TranscriptEntry } from "../../../core/transcript";
@@ -703,5 +703,207 @@ describe("a session's model", () => {
 		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "medium", "high"] } })).toEqual(["off", "low", "medium", "high"]);
 		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "high"], requiresEffort: true } })).toEqual(["low", "high"]);
 		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "high"], requiresEffort: true, suppressWhenOff: true } })).toEqual(["off", "low", "high"]);
+	});
+});
+
+describe("compacting a session", () => {
+	const phone = { deviceId: "d-1", deviceName: "iPhone" };
+
+	/** An agent whose compaction ends when the test says, or when it is stopped. */
+	function window(options: { port?: boolean; models?: boolean } = {}) {
+		const home = tempHome();
+		const tracker = new SessionTracker({ store: new SessionStore(home), auditHome: home, summaryDelayMs: 5 });
+		trackers.push(tracker);
+		const seen: WireSession[] = [];
+		tracker.subscribe(session => seen.push(session));
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Fix it", "Done.");
+		const desk = { idle: true, notes: [] as string[], sent: [] as string[], calls: 0, percent: 62.4 as number | undefined, finish: (_: CompactOutcome) => {}, refuses: undefined as string | undefined, runs: false };
+		const prompts = {
+			send: async (text: string) => {
+				if (desk.refuses) throw new Error(desk.refuses);
+				desk.sent.push(text);
+				tracker.runStart();
+				// A real agent answers a prompt that starts a run only when the run ends.
+				if (desk.runs) await new Promise(() => {});
+			},
+			isIdle: () => desk.idle,
+			abort: () => {},
+			notify: (text: string) => void desk.notes.push(text),
+		};
+		const compaction: CompactPort = {
+			compact: signal => {
+				desk.calls += 1;
+				return new Promise<CompactOutcome>(resolve => {
+					desk.finish = resolve;
+					signal.addEventListener("abort", () => resolve("cancelled"));
+				});
+			},
+			percent: () => desk.percent,
+		};
+		const models: ModelPort = { current: () => ({ model: undefined, thinking: "" }), thinkingLevels: () => [], available: () => [], setModel: async () => "switched", setThinking: () => {} };
+		tracker.start({ ...source(entries), prompts, ...(options.models === false ? {} : { models }), ...(options.port === false ? {} : { compaction }) });
+		const outcomes = () => readAudit(home, 10).filter(entry => entry.kind === "compact").map(entry => entry.outcome);
+		return { home, tracker, seen, desk, entries, outcomes };
+	}
+
+	const send = (tracker: SessionTracker, text: string, key: string) => tracker.prompt("s-1", { text, deliverAs: "followUp", idempotencyKey: key, ...phone });
+
+	test("a resting session reads compacting until the agent is done, then rests since when it did", async () => {
+		const { tracker, seen, desk, outcomes } = window();
+		const before = seen.at(-1)!;
+		expect(before.state).toBe("resting");
+		const receipt = await tracker.compact("s-1", phone);
+		expect(receipt).toMatchObject({ status: "compacting", sessionId: "s-1" });
+		expect(seen.at(-1)).toMatchObject({ state: "working", status: "compacting" });
+		expect(seen.at(-1)).not.toHaveProperty("compaction");
+		expect(desk.notes).toEqual(["📟 iPhone is compacting this session."]);
+		expect(outcomes()).toEqual([]);
+		desk.finish("compacted");
+		await waitFor(() => seen.at(-1)?.state === "resting");
+		expect(seen.at(-1)).toMatchObject({ status: "", stateSince: before.stateSince, turns: before.turns, compaction: { outcome: "compacted" } });
+		expect(Date.parse(seen.at(-1)!.compaction!.at)).toBeGreaterThanOrEqual(Date.parse((receipt as { at: string }).at));
+		expect(outcomes()).toEqual(["compacted"]);
+	});
+
+	test("is refused with busy while it works, waits on a question, or already compacts", async () => {
+		const { tracker, seen, desk, outcomes } = window();
+		tracker.runStart();
+		expect(await tracker.compact("s-1", phone)).toEqual({ status: "rejected", sessionId: "s-1", reason: "busy" });
+		tracker.question("s-1", "r-1", true);
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ reason: "busy" });
+		tracker.question("s-1", "r-1", false);
+		tracker.runEnd();
+		// Resting on the list, yet the agent says it is in the middle of something.
+		desk.idle = false;
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ reason: "busy" });
+		desk.idle = true;
+		expect(desk.calls).toBe(0);
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ status: "compacting" });
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ reason: "busy" });
+		expect(desk.calls).toBe(1);
+		expect(seen.at(-1)).toMatchObject({ state: "working", status: "compacting" });
+		expect(outcomes()).toEqual(["busy", "busy", "busy", "busy"]);
+	});
+
+	test.each([
+		["nothing", "nothing_to_compact"],
+		["failed", "failed"],
+	] as const)("an agent that says %s at once is a refusal, and devices see no change", async (outcome, reason) => {
+		const { tracker, seen, desk, outcomes } = window();
+		const before = seen.length;
+		const asked = tracker.compact("s-1", phone);
+		desk.finish(outcome);
+		expect(await asked).toEqual({ status: "rejected", sessionId: "s-1", reason });
+		expect(seen).toHaveLength(before);
+		expect(desk.notes).toEqual([]);
+		expect(outcomes()).toEqual([reason]);
+		// And it can be asked again.
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ status: "compacting" });
+	});
+
+	test("one that fails later says so on the session", async () => {
+		const { tracker, seen, desk, outcomes } = window();
+		await tracker.compact("s-1", phone);
+		desk.finish("failed");
+		await waitFor(() => seen.at(-1)?.state === "resting");
+		expect(seen.at(-1)).toMatchObject({ compaction: { outcome: "failed" } });
+		expect(outcomes()).toEqual(["failed"]);
+	});
+
+	test("Stop from a device cancels it, and says so at the desk", async () => {
+		const { home, tracker, seen, desk, outcomes } = window();
+		await tracker.compact("s-1", phone);
+		expect(tracker.stop("s-1", phone)).toMatchObject({ status: "stopped" });
+		await waitFor(() => seen.at(-1)?.state === "resting");
+		expect(seen.at(-1)).toMatchObject({ status: "", compaction: { outcome: "cancelled" } });
+		expect(desk.notes).toEqual(["📟 iPhone is compacting this session.", "📟 iPhone stopped the compaction."]);
+		expect(outcomes()).toEqual(["cancelled"]);
+		expect(readAudit(home, 10).some(entry => entry.kind === "stop" && entry.outcome === "stopped")).toBe(true);
+	});
+
+	test("prompts sent meanwhile wait their turn, then go to the agent in order", async () => {
+		const { tracker, seen, desk } = window();
+		await tracker.compact("s-1", phone);
+		expect(await send(tracker, "First", "k-1")).toMatchObject({ status: "queued" });
+		expect(await send(tracker, "Second", "k-2")).toMatchObject({ status: "queued" });
+		// The same prompt again is the same prompt.
+		expect(await send(tracker, "First", "k-1")).toMatchObject({ status: "queued" });
+		expect(seen.at(-1)).toMatchObject({ status: "compacting", queued: 2 });
+		expect(desk.sent).toEqual([]);
+		desk.finish("compacted");
+		await waitFor(() => desk.sent.length === 2);
+		expect(desk.sent).toEqual(["First", "Second"]);
+		expect(seen.at(-1)).toMatchObject({ state: "working", compaction: { outcome: "compacted" } });
+		expect(seen.at(-1)?.status).not.toBe("compacting");
+	});
+
+	test("a prompt that arrives while the waiting ones are handed over goes behind them", async () => {
+		const { tracker, desk } = window();
+		desk.runs = true;
+		await tracker.compact("s-1", phone);
+		await send(tracker, "First", "k-1");
+		await send(tracker, "Second", "k-2");
+		desk.finish("compacted");
+		// The agent has the first and is slow to say so; the second hasn't reached it yet.
+		await waitFor(() => desk.sent.length === 1);
+		expect(await send(tracker, "Third", "k-3")).toMatchObject({ status: "queued" });
+		expect(desk.notes.at(-1)).toBe("📟 Prompt from iPhone (after the ones before it): Third");
+		await waitFor(() => desk.sent.length === 3, 3000);
+		expect(desk.sent).toEqual(["First", "Second", "Third"]);
+		// Once the line is empty, the next prompt goes straight to the agent again.
+		await Bun.sleep(600);
+		desk.runs = false;
+		await send(tracker, "Fourth", "k-4");
+		expect(desk.sent).toEqual(["First", "Second", "Third", "Fourth"]);
+	});
+
+	test("a waiting prompt the agent then refuses is dropped, and the session rests", async () => {
+		const { home, tracker, seen, desk } = window();
+		await tracker.compact("s-1", phone);
+		await send(tracker, "First", "k-1");
+		desk.refuses = "no";
+		desk.finish("compacted");
+		await waitFor(() => seen.at(-1)?.state === "resting");
+		expect(seen.at(-1)).toMatchObject({ queued: 0, status: "" });
+		expect(readAudit(home, 10).some(entry => entry.kind === "prompt" && entry.outcome === "dropped")).toBe(true);
+	});
+
+	test("the list of models says how full the context is, only where the window can compact", () => {
+		const { tracker, desk } = window();
+		expect(tracker.models("s-1")?.context).toEqual({ percent: 62 });
+		desk.percent = 140;
+		expect(tracker.models("s-1")?.context).toEqual({ percent: 100 });
+		// Right after a compaction an agent can't say.
+		desk.percent = undefined;
+		expect(tracker.models("s-1")?.context).toEqual({});
+		expect(window({ port: false }).tracker.models("s-1")).not.toHaveProperty("context");
+	});
+
+	test("a window that can't compact, or a session that ended, refuses", async () => {
+		const without = window({ port: false });
+		expect(await without.tracker.compact("s-1", phone)).toEqual({ status: "rejected", sessionId: "s-1", reason: "not_supported" });
+		const { tracker, seen, desk } = window();
+		expect(await tracker.compact("another", phone)).toMatchObject({ reason: "session_ended" });
+		await tracker.compact("s-1", phone);
+		// The window closes mid-compaction: the session ends as it stood, and a late answer changes nothing.
+		tracker.end();
+		expect(seen.at(-1)).toMatchObject({ state: "ended" });
+		const after = seen.length;
+		desk.finish("compacted");
+		await new Promise(resolve => setTimeout(resolve, 20));
+		expect(seen).toHaveLength(after);
+		expect(seen.at(-1)).not.toHaveProperty("compaction");
+		expect(await tracker.compact("s-1", phone)).toMatchObject({ reason: "session_ended" });
+	});
+
+	test("an agent's own words for why it didn't become an outcome", () => {
+		expect(compactFailure(new Error("Nothing to compact (session too small)"), false)).toBe("nothing");
+		expect(compactFailure(new Error("Already compacted"), false)).toBe("nothing");
+		expect(compactFailure(new Error("Compaction cancelled"), false)).toBe("cancelled");
+		expect(compactFailure(new Error("Request was aborted"), false)).toBe("cancelled");
+		expect(compactFailure(new Error("401 unauthorized"), true)).toBe("cancelled");
+		expect(compactFailure(new Error("401 unauthorized"), false)).toBe("failed");
+		expect(compactFailure("odd", false)).toBe("failed");
 	});
 });

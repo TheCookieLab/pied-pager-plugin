@@ -6,8 +6,8 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { takeLaunch } from "../core/launch";
 import type { RuntimeHandle } from "../core/runtime";
-import type { ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
-import { listsRpc, wireModel } from "../core/sessions";
+import type { CompactOutcome, CompactPort, ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { compactFailure, listsRpc, wireModel } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 import { settleFollow } from "./follow";
@@ -64,6 +64,27 @@ function modelPort(pi: ExtensionAPI, ctx: ExtensionContext): ModelPort {
 	};
 }
 
+/**
+ * Compacting for a device is Oh My Pi's own `/compact`, with the method and model its settings pick. In the
+ * terminal the call resolves however it went, so the callbacks say which way; without either, it never began.
+ */
+function compactPort(ctx: ExtensionContext): CompactPort {
+	return {
+		compact: signal =>
+			new Promise<CompactOutcome>(resolve => {
+				ctx.compact({
+					signal,
+					onComplete: () => resolve("compacted"),
+					onError: error => resolve(compactFailure(error, signal.aborted)),
+				}).then(
+					() => resolve(signal.aborted ? "cancelled" : "failed"),
+					error => resolve(compactFailure(error, signal.aborted)),
+				);
+			}),
+		percent: () => ctx.getContextUsage()?.percent,
+	};
+}
+
 function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 	const manager = ctx.sessionManager;
 	const sessionId = manager.getSessionId();
@@ -83,6 +104,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		isCurrent: () => manager.getSessionId() === sessionId,
 		prompts: promptPort(pi, ctx),
 		models: modelPort(pi, ctx),
+		compaction: compactPort(ctx),
 	};
 }
 
