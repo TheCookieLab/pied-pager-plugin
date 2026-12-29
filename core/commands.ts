@@ -1102,7 +1102,7 @@ export class PagerCommands {
 		);
 	}
 
-	/** `/pager log`: the last prompts and approvals from devices, newest first. */
+	/** `/pager log`: the last prompts, model changes and approvals from devices, newest first. */
 	private log(ctx: { ui: PagerUI }): void {
 		const entries = readAudit(this.state.home, 15);
 		if (entries.length === 0) {
@@ -1140,6 +1140,23 @@ export class PagerCommands {
 				return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome]}${entry.agent ? ` (${agentName[entry.agent]})` : ""}`;
 			}
 			if (entry.kind === "approval") return `  ${when}  ${entry.device}${where} · ${promptPreview(entry.tool ?? "a tool", 30)}: ${promptPreview(entry.choice ?? entry.outcome, 50)}`;
+			if (entry.kind === "model") {
+				// The model as the agent names it (`provider/id`), and the thinking level, when each was asked for.
+				const model = entry.model ? promptPreview(entry.model, 60) : "";
+				const asked = [model, entry.thinking ? `thinking ${entry.thinking}` : ""].filter(Boolean).join(", ");
+				if (entry.outcome === "switched") return `  ${when}  ${entry.device}${where} · ${model ? `switched the model to ${asked}` : `set thinking to ${entry.thinking ?? "another level"}`}`;
+				const why: Record<string, string> = {
+					prompts_off: "prompts off",
+					device_not_allowed: "not allowed",
+					bad_signature: "bad signature",
+					rate_limited: "too many",
+					unknown_model: "the agent has no such model",
+					no_auth: "not signed in to that model here",
+					not_supported: "that window runs an older Pied Pager",
+					failed: "the agent couldn't switch",
+				};
+				return `  ${when}  ${entry.device}${where} · model change refused: ${why[entry.outcome] ?? entry.outcome.replace(/_/g, " ")}${asked ? ` (${asked})` : ""}`;
+			}
 			return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome] ?? `refused: ${entry.outcome.replace(/_/g, " ")}`}${what}`;
 		});
 		ctx.ui.notify(["📜 Latest from your devices, newest first", "", ...lines, "", `Everything is in ${this.state.home}/audit.jsonl.`].join("\n"), "info");

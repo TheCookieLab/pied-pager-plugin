@@ -12,7 +12,24 @@ import { sha256Hex } from "./crypto";
 import { closedFollow, finishFor } from "./follow";
 import { type ProjectStore, projectId } from "./projects";
 import { type AuditEntry, appendAudit, promptPreview } from "./prompts";
-import type { AgentKind, PromptDelivery, PromptReceipt, SessionState, StopReceipt, TurnFrom, TurnsResponse, WireFollow, WireSession, WireTurn } from "./protocol";
+import {
+	type AgentKind,
+	MODELS_MAX,
+	type ModelReceipt,
+	type ModelRejectReason,
+	type ModelsResponse,
+	type PromptDelivery,
+	type PromptReceipt,
+	type SessionState,
+	type StopReceipt,
+	THINKING_LEVELS,
+	type TurnFrom,
+	type TurnsResponse,
+	type WireFollow,
+	type WireModel,
+	type WireSession,
+	type WireTurn,
+} from "./protocol";
 import { withLock } from "./state";
 import { activityOf, buildDigest, cleanSummary, fallbackSummary, SUMMARY_INSTRUCTIONS, type TranscriptEntry, type Turn, turnsOf, turnsPage, wholeTurn } from "./transcript";
 
@@ -58,6 +75,54 @@ export interface PromptPort {
 	notify(text: string): void;
 }
 
+/** How a harness says what its session runs on, and changes it for a device. */
+export interface ModelPort {
+	/** The model and thinking level right now, as the agent names them. */
+	current(): { model?: WireModel; thinking?: string };
+	/** The thinking levels the current model offers, lowest first. */
+	thinkingLevels(): string[];
+	/** The models the user is signed in to. */
+	available(): WireModel[];
+	/**
+	 * Run this session on another model, for this session only: what the next window starts on stays as it
+	 * was. Changes nothing unless it resolves `switched`.
+	 */
+	setModel(provider: string, id: string): Promise<"switched" | "unknown_model" | "no_auth">;
+	/** Set the thinking level. The agent moves it to the nearest one the model offers. */
+	setThinking(level: string): void;
+}
+
+/** A device's change of model, as the process running the session gets it (the leader checked its signature). */
+export interface DeviceModelChange {
+	/** Both "" to leave the model alone. */
+	provider: string;
+	modelId: string;
+	/** "" to leave the thinking level alone. */
+	thinking: string;
+	deviceId: string;
+	deviceName: string;
+}
+
+const MODEL_FIELD_MAX = 200;
+const KNOWN_THINKING = new Set<string>(THINKING_LEVELS);
+
+/** A model as it goes to devices: nothing an agent's catalog holds beyond who serves it, its id and its name. */
+export function wireModel(model: { provider?: unknown; id?: unknown; name?: unknown } | undefined): WireModel | undefined {
+	if (!model || typeof model.provider !== "string" || typeof model.id !== "string") return undefined;
+	if (!model.provider || !model.id || model.provider.length > MODEL_FIELD_MAX || model.id.length > MODEL_FIELD_MAX) return undefined;
+	const name = typeof model.name === "string" ? promptPreview(model.name, TITLE_MAX) : "";
+	return { provider: model.provider, id: model.id, name: name || model.id };
+}
+
+/** A thinking level devices know, or "" for one they don't (an agent's own, such as Oh My Pi's `inherit`). */
+export function wireThinking(level: unknown): string {
+	return typeof level === "string" && KNOWN_THINKING.has(level) ? level : "";
+}
+
+function sameModel(a: WireModel | undefined, b: WireModel | undefined): boolean {
+	return a?.provider === b?.provider && a?.id === b?.id && a?.name === b?.name;
+}
+
 /** A device's prompt, as the process running the session gets it (the leader checked its signature). */
 export interface DevicePrompt {
 	text: string;
@@ -95,6 +160,8 @@ export interface SessionSource {
 	isCurrent?(): boolean;
 	/** Taking prompts from devices; harnesses without it list the session as one that can't be prompted. */
 	prompts?: PromptPort;
+	/** Saying which model it runs on, and switching it for a device. */
+	models?: ModelPort;
 }
 
 /** A prompt a device sent, so its turn can say where it came from. */
@@ -344,6 +411,7 @@ export class SessionTracker {
 			clearTimeout(live.finishTimer);
 			live.source = source;
 			live.session.canPrompt = source.prompts !== undefined;
+			this.readModel(live);
 			const turns = this.readTurns(source);
 			live.session.turns = turns.length;
 			live.session.lastActivityAt = turns.at(-1)?.endedAt ?? live.session.lastActivityAt;
@@ -379,6 +447,7 @@ export class SessionTracker {
 		const follow = closedFollow(stored?.session.follow, iso(now));
 		if (follow) session.follow = follow;
 		this.live = { source, session, summaryKey: stored?.summaryKey, questions: new Set(), lastTurns: turns, remote: stored?.remote ?? [], lastEmit: 0, held: false };
+		this.readModel(this.live);
 		session.title = this.titleOf(this.live, turns);
 		this.save(turns);
 		this.emit();
@@ -397,6 +466,8 @@ export class SessionTracker {
 		live.stopped = undefined;
 		live.runAt ??= this.now();
 		this.rememberProject(live);
+		// Oh My Pi never says when its model changes, so each run looks.
+		this.readModel(live);
 		const turns = this.readTurns(live.source);
 		live.session.turns = Math.max(live.session.turns, turns.length, 1);
 		this.fillTitle(live, turns);
@@ -433,6 +504,7 @@ export class SessionTracker {
 		live.session.title = this.titleOf(live, turns);
 		// A settled run has taken every follow-up that was waiting.
 		live.session.queued = 0;
+		this.readModel(live);
 		this.setState(live, live.questions.size > 0 ? "waiting" : "resting", "");
 		this.save(turns);
 		const key = turns.at(-1)?.lastId;
@@ -633,6 +705,88 @@ export class SessionTracker {
 		return { status: idle ? "idle" : "stopped", sessionId, at: iso(this.now()) };
 	}
 
+	/**
+	 * The agent's model or thinking level may have changed, at the keyboard or from a device: devices hear
+	 * when it did. Harnesses call it on the agent's own events, or every so often where it has none.
+	 */
+	modelChanged(): void {
+		const live = this.live;
+		if (!live || live.session.state === "ended") return;
+		if (this.readModel(live)) this.emit();
+	}
+
+	/** What this session runs on and what it could; undefined when it isn't this process's, or it can't say. */
+	models(sessionId: string): ModelsResponse | undefined {
+		const live = this.live;
+		const port = live?.source.models;
+		if (!live || !port || live.source.sessionId !== sessionId || live.session.state === "ended") return undefined;
+		if (this.readModel(live)) this.emit();
+		const current = live.session.model;
+		let listed: WireModel[] = [];
+		let thinkingLevels: string[] = [];
+		try {
+			listed = port.available();
+			thinkingLevels = port.thinkingLevels().filter(level => KNOWN_THINKING.has(level));
+		} catch {
+			// An agent that can't list right now still says what it runs on.
+		}
+		// The one it runs on leads, then the rest of its provider, then the others as the agent ordered them.
+		const seen = new Set<string>();
+		const models: WireModel[] = [];
+		const ordered = [...(current ? [current] : []), ...listed.filter(model => model.provider === current?.provider), ...listed];
+		for (const model of ordered) {
+			const key = `${model.provider}\n${model.id}`;
+			if (seen.has(key) || models.length >= MODELS_MAX) continue;
+			seen.add(key);
+			models.push(model);
+		}
+		return { sessionId, ...(current ? { current } : {}), thinking: live.session.thinking ?? "", thinkingLevels, models };
+	}
+
+	/**
+	 * Switch the session's model, its thinking level, or both, for a device. The leader already checked the
+	 * device may prompt and the signature. It takes effect at once, mid-run included, as it does at the keyboard.
+	 */
+	async setModel(sessionId: string, change: DeviceModelChange): Promise<ModelReceipt> {
+		const live = this.live;
+		const reject = (reason: ModelRejectReason): ModelReceipt => ({ status: "rejected", sessionId, reason });
+		if (!live || live.source.sessionId !== sessionId || live.session.state === "ended") return reject("session_ended");
+		const port = live.source.models;
+		if (!port) return reject("not_supported");
+		const asked = change.provider ? `${change.provider}/${change.modelId}` : undefined;
+		const audit = (outcome: string) =>
+			this.audit(live, { kind: "model", deviceId: change.deviceId, device: change.deviceName, outcome, ...(asked ? { model: asked } : {}), ...(change.thinking ? { thinking: change.thinking } : {}) });
+		const refuse = (reason: ModelRejectReason): ModelReceipt => {
+			audit(reason);
+			return reject(reason);
+		};
+		const before = { model: live.session.model, thinking: live.session.thinking ?? "" };
+		try {
+			if (change.provider) {
+				const outcome = await port.setModel(change.provider, change.modelId);
+				if (outcome !== "switched") return refuse(outcome);
+			}
+			// The window may have moved to another session while the agent switched.
+			if (this.live !== live) return refuse("session_ended");
+			if (change.thinking) port.setThinking(change.thinking);
+		} catch {
+			if (this.live === live && this.readModel(live)) this.emit();
+			return refuse("failed");
+		}
+		if (this.readModel(live)) this.emit();
+		const { model } = live.session;
+		const thinking = live.session.thinking ?? "";
+		audit("switched");
+		const modelMoved = !sameModel(before.model, model);
+		const thinkingMoved = before.thinking !== thinking && thinking !== "";
+		if (modelMoved && model) {
+			live.source.prompts?.notify(`📟 ${change.deviceName} switched the model to ${model.name}${change.thinking && thinkingMoved ? `, thinking ${thinking}` : ""}.`);
+		} else if (thinkingMoved) {
+			live.source.prompts?.notify(`📟 ${change.deviceName} set thinking to ${thinking}.`);
+		}
+		return { status: "switched", sessionId, ...(model ? { model } : {}), thinking, at: iso(this.now()) };
+	}
+
 	/** Stop timers and in-flight calls without ending the session (tests, shutdown after `end`). */
 	dispose(): void {
 		if (!this.live) return;
@@ -646,6 +800,26 @@ export class SessionTracker {
 	private audit(live: Live, entry: Omit<AuditEntry, "at" | "sessionId" | "project">): void {
 		if (!this.options.auditHome) return;
 		appendAudit(this.options.auditHome, { at: iso(this.now()), sessionId: live.source.sessionId, project: live.source.project, ...entry });
+	}
+
+	/** Read what the session runs on from its agent. True when that changed what devices are told. */
+	private readModel(live: Live): boolean {
+		const port = live.source.models;
+		// A window that moved on describes its new session.
+		if (!port || live.source.isCurrent?.() === false) return false;
+		let now: { model?: WireModel; thinking?: string };
+		try {
+			now = port.current();
+		} catch {
+			return false;
+		}
+		const model = wireModel(now.model);
+		const thinking = wireThinking(now.thinking);
+		if (live.session.thinking === thinking && sameModel(live.session.model, model)) return false;
+		if (model) live.session.model = model;
+		else delete live.session.model;
+		live.session.thinking = thinking;
+		return true;
 	}
 
 	/** Who sent each turn's prompt: a device for prompts that came from one, else the keyboard. */

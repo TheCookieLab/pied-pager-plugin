@@ -6,8 +6,8 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { takeLaunch } from "../core/launch";
 import type { RuntimeHandle } from "../core/runtime";
-import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
-import { listsRpc } from "../core/sessions";
+import type { ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { listsRpc, wireModel } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 
@@ -33,6 +33,38 @@ function promptPort(pi: ExtensionAPI, ctx: ExtensionContext): PromptPort {
 	};
 }
 
+const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * The thinking levels Pi offers for a model, as its own picker works them out: a model that doesn't reason has
+ * only `off`, a level its map sets to null is out, and the two highest count only where the map names them.
+ */
+export function piThinkingLevels(model: { reasoning?: boolean; thinkingLevelMap?: Partial<Record<string, unknown>> } | undefined): string[] {
+	if (!model) return [];
+	if (!model.reasoning) return ["off"];
+	return LEVELS.filter(level => {
+		const mapped = model.thinkingLevelMap?.[level];
+		if (mapped === null) return false;
+		return level === "xhigh" || level === "max" ? mapped !== undefined : true;
+	});
+}
+
+/** What this window's session runs on, and how a device changes it: Pi's own `/model`, for this session only. */
+function modelPort(pi: ExtensionAPI, ctx: ExtensionContext): ModelPort {
+	return {
+		current: () => ({ model: ctx.model, thinking: pi.getThinkingLevel() }),
+		thinkingLevels: () => piThinkingLevels(ctx.model),
+		available: () => ctx.modelRegistry.getAvailable().flatMap(model => wireModel(model) ?? []),
+		setModel: async (provider, id) => {
+			const model = ctx.modelRegistry.find(provider, id);
+			if (!model) return "unknown_model";
+			// False when the user isn't signed in to its provider; the session then stays as it was.
+			return (await pi.setModel(model)) ? "switched" : "no_auth";
+		},
+		setThinking: level => pi.setThinkingLevel(level as (typeof LEVELS)[number]),
+	};
+}
+
 function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 	const manager = ctx.sessionManager;
 	const sessionId = manager.getSessionId();
@@ -51,6 +83,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		entries: () => manager.getBranch() as unknown as TranscriptEntry[],
 		isCurrent: () => manager.getSessionId() === sessionId,
 		prompts: promptPort(pi, ctx),
+		models: modelPort(pi, ctx),
 	};
 }
 
@@ -108,6 +141,13 @@ export function trackSessions(pi: ExtensionAPI, runtime: () => RuntimeHandle, re
 	});
 	pi.on("session_info_changed", (_event, ctx) => {
 		if (listsSession(ctx)) tracker()?.retitle();
+	});
+	// `/model`, Ctrl+P and the thinking keys at the desk, and a change a device made.
+	pi.on("model_select", (_event, ctx) => {
+		if (listsSession(ctx)) tracker()?.modelChanged();
+	});
+	pi.on("thinking_level_select", (_event, ctx) => {
+		if (listsSession(ctx)) tracker()?.modelChanged();
 	});
 	pi.on("agent_start", (_event, ctx) => {
 		if (!listsSession(ctx)) return;

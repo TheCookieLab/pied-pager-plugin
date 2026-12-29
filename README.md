@@ -109,7 +109,7 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager prompts` | Shows who can send prompts. `off` stops every device at once (answering still works); `on` brings back the ones you allowed. |
 | `/pager projects` | Lists the folders your iPhone can start a session in: every folder an agent ran in here in the last 90 days ([more](#start-a-session-from-your-iphone)). `/pager projects forget <name>` takes one off the list. |
 | `/pager follow` | Plus: sees one task through until its checks pass ([more](#follow-through)). `off` ends it. |
-| `/pager log` | The last prompts that came from your devices, the sessions they started or ended, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
+| `/pager log` | The last prompts that came from your devices, the sessions they started or ended, the models they switched, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
 | `/pager update` | Installs the latest Pied Pager now. `auto` (the default), `notify` or `off` chooses how it updates from then on (see [Staying up to date](#staying-up-to-date)). |
 | `/pager help` | Lists all of the above, with the version you're running. Esc or `/pager close` puts it away, like the status. |
 
@@ -192,6 +192,15 @@ No window open for the thing you just thought of? An iPhone you allowed can star
 - **Limits.** Five phone-started sessions open at a time, and starts count toward the same 10 a minute and 60 an hour as prompts. The phone can end a session it started, which closes its tmux window; it can't end one you started at the desk. A session that hasn't taken its prompt within 30 seconds is closed and the phone hears it didn't start.
 
 The agent starts the way typing `omp` or `pi` in that folder would. To start it another way (a full path, extra flags), set `launchCommands` in `config.json`.
+
+### Switch a session's model from your iPhone
+
+Each session shows the model it runs on and its thinking level, and an iPhone you allowed can change either: tap the model on the session, pick another you're signed in to here, or another thinking level. It's free, and it takes what a prompt takes: `/pager allow`, Face ID, and a direct route.
+
+- **Which models.** The ones Oh My Pi or Pi already lists for you on this computer. The phone gets each model's provider, id and name, and nothing else: no keys and no prices. Signing in to a provider stays at your desk.
+- **When.** At once, mid-run too, the way `/model` works at the keyboard: the agent's next step uses the new model. A thinking level the model doesn't offer lands on the nearest one it does.
+- **How far.** That session only. What a new window starts on stays as you set it.
+- **At your desk.** The terminal says `📟 iPhone switched the model to Opus.`, `/pager log` lists every change and refusal, and a model you pick at the keyboard shows up on the phone. Changes count toward the same 10 a minute and 60 an hour as prompts.
 
 ## Reaching this computer
 

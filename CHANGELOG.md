@@ -4,6 +4,7 @@ What changed in each version of the `pied-pager` plugin. Pi shows the new entrie
 
 ## Unreleased
 
+- Switch a session's model from your iPhone. Each session now says which model it runs on and its thinking level, and an iPhone you allowed with `/pager allow` can pick another model you're signed in to here, or another thinking level, with Face ID, like a prompt. It applies to that session only and takes effect at once, mid-run too, the way `/model` does at your desk. The terminal says who did it (`📟 iPhone switched the model to Opus.`), `/pager log` lists it, and a change you make at the keyboard shows up on the phone. Works in Oh My Pi and Pi. Needs an app version with the Model sheet.
 - Start a session from your iPhone. An iPhone you allowed with `/pager allow` can open Oh My Pi or Pi in a folder you've worked in here and hand it a first prompt, with Face ID, like any prompt. The session runs in tmux (`brew install tmux`), and its terminal says how to sit down at it: `tmux -L pied-pager attach -t <name>`. The phone picks from folder names; paths stay on this computer, and nothing from the phone is ever part of a command line. Needs an app version with New session.
 - `/pager projects` lists the folders your iPhone can start in (wherever an agent ran in the last 90 days) and `/pager projects forget <name>` takes one off. `/pager status` lists the phone-started sessions still open, and `/pager log` shows each start and end.
 - A prompt from your iPhone is marked as the phone's from the moment its turn appears, not a moment later.

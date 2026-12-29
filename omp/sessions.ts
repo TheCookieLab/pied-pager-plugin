@@ -6,8 +6,8 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { takeLaunch } from "../core/launch";
 import type { RuntimeHandle } from "../core/runtime";
-import type { PromptPort, SessionSource, Summarize } from "../core/sessions";
-import { listsRpc } from "../core/sessions";
+import type { ModelPort, PromptPort, SessionSource, Summarize } from "../core/sessions";
+import { listsRpc, wireModel } from "../core/sessions";
 import type { HostState } from "../core/state";
 import type { TranscriptEntry } from "../core/transcript";
 import { settleFollow } from "./follow";
@@ -34,6 +34,36 @@ function promptPort(pi: ExtensionAPI, ctx: ExtensionContext): PromptPort {
 	};
 }
 
+/** Oh My Pi has no event for a change of model or thinking level, so the window looks this often. */
+const MODEL_CHECK_MS = 3000;
+
+/**
+ * The thinking levels Oh My Pi offers for a model: the efforts its catalog lists, and `off` where the model
+ * can stop thinking. Its own `inherit`, `persistent` and auto stay at the keyboard.
+ */
+export function ompThinkingLevels(model: { reasoning?: boolean; thinking?: { efforts?: readonly string[]; requiresEffort?: boolean; suppressWhenOff?: boolean } } | undefined): string[] {
+	if (!model) return [];
+	const efforts = model.reasoning ? (model.thinking?.efforts ?? []) : [];
+	const off = !model.thinking?.requiresEffort || model.thinking.suppressWhenOff === true;
+	return [...(off ? ["off"] : []), ...efforts];
+}
+
+/** What this window's session runs on, and how a device changes it: for this session only, as `/model` does. */
+function modelPort(pi: ExtensionAPI, ctx: ExtensionContext): ModelPort {
+	return {
+		current: () => ({ model: ctx.models.current(), thinking: pi.getThinkingLevel() }),
+		thinkingLevels: () => ompThinkingLevels(ctx.models.current()),
+		available: () => ctx.models.list().flatMap(model => wireModel(model) ?? []),
+		setModel: async (provider, id) => {
+			const model = ctx.modelRegistry.find(provider, id);
+			if (!model) return "unknown_model";
+			// False when the user has no key or sign-in for it; the session then stays as it was.
+			return (await pi.setModel(model)) ? "switched" : "no_auth";
+		},
+		setThinking: level => pi.setThinkingLevel(level as Parameters<ExtensionAPI["setThinkingLevel"]>[0]),
+	};
+}
+
 function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 	const manager = ctx.sessionManager;
 	const sessionId = manager.getSessionId();
@@ -52,6 +82,7 @@ function sourceOf(pi: ExtensionAPI, ctx: ExtensionContext): SessionSource {
 		entries: () => manager.getBranch() as unknown as TranscriptEntry[],
 		isCurrent: () => manager.getSessionId() === sessionId,
 		prompts: promptPort(pi, ctx),
+		models: modelPort(pi, ctx),
 	};
 }
 
@@ -91,6 +122,7 @@ export function ompSummarizer(current: () => ExtensionContext | undefined): (sta
 /** Feed this window's run events to its session tracker. */
 export function trackSessions(pi: ExtensionAPI, runtime: RuntimeHandle, remember: (ctx: ExtensionContext) => void): void {
 	const tracker = () => runtime.current()?.sessions;
+	let modelCheck: ReturnType<typeof setInterval> | undefined;
 	const start = async (ctx: ExtensionContext) => {
 		if (!listsSession(ctx)) return;
 		remember(ctx);
@@ -98,6 +130,9 @@ export function trackSessions(pi: ExtensionAPI, runtime: RuntimeHandle, remember
 			const ready = await runtime.ready;
 			const source = sourceOf(pi, ctx);
 			ready.sessions.start(source);
+			// `/model` and the thinking keys at the desk reach devices within a few seconds.
+			modelCheck ??= setInterval(() => tracker()?.modelChanged(), MODEL_CHECK_MS);
+			modelCheck.unref?.();
 			// A window a device started collects its first prompt now that its session is tracked.
 			await takeLaunch(ready, source.sessionId);
 		} catch {}
@@ -106,6 +141,10 @@ export function trackSessions(pi: ExtensionAPI, runtime: RuntimeHandle, remember
 	for (const event of ["session_switch", "session_branch", "session_tree", "session_clear"] as const) {
 		pi.on(event as "session_switch", (_event, ctx) => start(ctx));
 	}
+	pi.on("session_shutdown", () => {
+		clearInterval(modelCheck);
+		modelCheck = undefined;
+	});
 	pi.on("agent_start", (_event, ctx) => {
 		if (!listsSession(ctx)) return;
 		remember(ctx);

@@ -324,6 +324,25 @@ describe("/pager", () => {
 			"iPhone → shop-api · the session didn't start (Pi)",
 			"iPhone → shop-api · started a session (Oh My Pi)",
 		]);
+
+		// A change of model names the model and the level asked for, and says why one was refused.
+		const model = { ...entry, kind: "model" as const, sessionId: "s-1", project: "shop-api" };
+		appendAudit(state.home, { ...model, outcome: "switched", model: "anthropic/claude-opus", thinking: "high" });
+		appendAudit(state.home, { ...model, outcome: "switched", thinking: "low" });
+		appendAudit(state.home, { ...model, outcome: "no_auth", model: "openai/gpt" });
+		appendAudit(state.home, { ...model, outcome: "unknown_model", model: "openai/nope" });
+		appendAudit(state.home, { ...model, outcome: "failed", model: "anthropic/claude-opus" });
+		appendAudit(state.home, { ...model, outcome: "prompts_off", thinking: "max" });
+		await commands.run("log", ui.ctx);
+		const changes = ui.notes.pop()!.text.split("\n").filter(line => line.includes("iPhone")).map(line => line.replace(/^.*?iPhone/, "iPhone"));
+		expect(changes.slice(0, 6)).toEqual([
+			"iPhone → shop-api · model change refused: prompts off (thinking max)",
+			"iPhone → shop-api · model change refused: the agent couldn't switch (anthropic/claude-opus)",
+			"iPhone → shop-api · model change refused: the agent has no such model (openai/nope)",
+			"iPhone → shop-api · model change refused: not signed in to that model here (openai/gpt)",
+			"iPhone → shop-api · set thinking to low",
+			"iPhone → shop-api · switched the model to anthropic/claude-opus, thinking high",
+		]);
 	});
 
 	test("devices, revoke and status", async () => {

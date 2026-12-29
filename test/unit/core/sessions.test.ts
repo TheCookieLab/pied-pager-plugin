@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { WireFollow, WireSession } from "../../../core/protocol";
-import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize } from "../../../core/sessions";
+import type { WireFollow, WireModel, WireSession } from "../../../core/protocol";
+import { readAudit } from "../../../core/prompts";
+import { DAILY_SUMMARY_CAP, ENDED_KEEP_MS, type ModelPort, type SessionFinish, type SessionSource, SessionStore, SessionTracker, type Summarize, wireModel, wireThinking } from "../../../core/sessions";
+import { ompThinkingLevels } from "../../../omp/sessions";
+import { piThinkingLevels } from "../../../pi/sessions";
 import type { TranscriptEntry } from "../../../core/transcript";
 import { tempHome, waitFor } from "../../helpers";
 
@@ -525,5 +528,180 @@ console.log(taken);`;
 		const runs = Array.from({ length: 4 }, () => Bun.spawn([process.execPath, "-e", script], { stdout: "pipe" }));
 		const taken = await Promise.all(runs.map(async run => Number((await new Response(run.stdout).text()).trim())));
 		expect(taken.reduce((a, b) => a + b, 0)).toBe(DAILY_SUMMARY_CAP);
+	});
+});
+
+describe("a session's model", () => {
+	const sonnet: WireModel = { provider: "anthropic", id: "claude-sonnet", name: "Sonnet" };
+	const opus: WireModel = { provider: "anthropic", id: "claude-opus", name: "Opus" };
+	const gpt: WireModel = { provider: "openai", id: "gpt", name: "GPT" };
+	const local: WireModel = { provider: "ollama", id: "qwen", name: "Qwen" };
+
+	/** An agent with four models, signed in to all but OpenAI. */
+	function agent() {
+		const desk = {
+			model: sonnet as WireModel | undefined,
+			thinking: "high",
+			levels: ["off", "low", "medium", "high"],
+			listed: [local, sonnet, opus],
+			calls: [] as string[],
+			notes: [] as string[],
+			breaks: false,
+		};
+		const models: ModelPort = {
+			current: () => ({ model: desk.model, thinking: desk.thinking }),
+			thinkingLevels: () => desk.levels,
+			available: () => desk.listed,
+			setModel: async (provider, id) => {
+				desk.calls.push(`${provider}/${id}`);
+				if (desk.breaks) throw new Error("the agent broke");
+				const model = [sonnet, opus, gpt, local].find(candidate => candidate.provider === provider && candidate.id === id);
+				if (!model) return "unknown_model";
+				if (model === gpt) return "no_auth";
+				desk.model = model;
+				return "switched";
+			},
+			// As an agent does: a level the model lacks lands on the nearest it has.
+			setThinking: level => {
+				desk.thinking = desk.levels.includes(level) ? level : desk.levels.at(-1)!;
+			},
+		};
+		return { desk, models };
+	}
+
+	function window(options: { models?: boolean } = {}) {
+		const home = tempHome();
+		const { desk, models } = agent();
+		const tracker = new SessionTracker({ store: new SessionStore(home), auditHome: home, summaryDelayMs: 5 });
+		trackers.push(tracker);
+		const seen: WireSession[] = [];
+		tracker.subscribe(session => seen.push(session));
+		const entries: TranscriptEntry[] = [];
+		prompt(entries, "1", "Fix it", "Done.");
+		const prompts = { send: async () => {}, isIdle: () => true, abort: () => {}, notify: (text: string) => void desk.notes.push(text) };
+		tracker.start({ ...source(entries), prompts, ...(options.models === false ? {} : { models }) });
+		return { home, tracker, seen, desk };
+	}
+
+	const phone = { deviceId: "d-1", deviceName: "iPhone" };
+
+	test("is on the session, and a change at the desk reaches devices once", () => {
+		const { tracker, seen, desk } = window();
+		expect(seen.at(-1)).toMatchObject({ model: sonnet, thinking: "high" });
+		const before = seen.length;
+		tracker.modelChanged();
+		expect(seen).toHaveLength(before);
+		desk.model = opus;
+		desk.thinking = "low";
+		tracker.modelChanged();
+		expect(seen).toHaveLength(before + 1);
+		expect(seen.at(-1)).toMatchObject({ model: opus, thinking: "low" });
+	});
+
+	test("a run that starts or settles notices a change nobody announced", () => {
+		const { tracker, seen, desk } = window();
+		desk.model = opus;
+		tracker.runStart();
+		expect(seen.at(-1)).toMatchObject({ state: "working", model: opus });
+		desk.thinking = "off";
+		tracker.runEnd();
+		expect(seen.at(-1)).toMatchObject({ state: "resting", thinking: "off" });
+	});
+
+	test("an ended session keeps what it last ran on", () => {
+		const { tracker, seen } = window();
+		tracker.end();
+		expect(seen.at(-1)).toMatchObject({ state: "ended", model: sonnet, thinking: "high" });
+		expect(tracker.models("s-1")).toBeUndefined();
+	});
+
+	test("a window that can't say leaves both off its session, and refuses a change", async () => {
+		const { tracker, seen } = window({ models: false });
+		expect(seen.at(-1)).not.toHaveProperty("model");
+		expect(seen.at(-1)).not.toHaveProperty("thinking");
+		expect(tracker.models("s-1")).toBeUndefined();
+		expect(await tracker.setModel("s-1", { provider: "anthropic", modelId: "claude-opus", thinking: "", ...phone })).toEqual({ status: "rejected", sessionId: "s-1", reason: "not_supported" });
+	});
+
+	test("lists the model it runs on first, then its provider's, then the rest, each once", () => {
+		const { tracker, desk } = window();
+		expect(tracker.models("s-1")).toEqual({ sessionId: "s-1", current: sonnet, thinking: "high", thinkingLevels: ["off", "low", "medium", "high"], models: [sonnet, opus, local] });
+		expect(tracker.models("another")).toBeUndefined();
+		// A model the user signed out of since is still the one it runs on.
+		desk.model = gpt;
+		expect(tracker.models("s-1")?.models).toEqual([gpt, local, sonnet, opus]);
+		desk.listed = Array.from({ length: 300 }, (_, index) => ({ provider: "ollama", id: `m-${index}`, name: `M ${index}` }));
+		expect(tracker.models("s-1")?.models).toHaveLength(200);
+	});
+
+	test("a device's switch takes effect at once, during a run too, and the terminal hears who did it", async () => {
+		const { home, tracker, seen, desk } = window();
+		tracker.runStart();
+		const receipt = await tracker.setModel("s-1", { provider: "anthropic", modelId: "claude-opus", thinking: "", ...phone });
+		expect(receipt).toMatchObject({ status: "switched", sessionId: "s-1", model: opus, thinking: "high" });
+		expect(desk.model).toEqual(opus);
+		expect(seen.at(-1)).toMatchObject({ state: "working", model: opus, thinking: "high" });
+		expect(desk.notes).toEqual(["📟 iPhone switched the model to Opus."]);
+		expect(readAudit(home, 5)[0]).toMatchObject({ kind: "model", device: "iPhone", sessionId: "s-1", outcome: "switched", model: "anthropic/claude-opus" });
+	});
+
+	test("the thinking level alone leaves the model alone, and lands where the agent put it", async () => {
+		const { home, tracker, desk } = window();
+		expect(await tracker.setModel("s-1", { provider: "", modelId: "", thinking: "low", ...phone })).toMatchObject({ status: "switched", model: sonnet, thinking: "low" });
+		expect(desk.calls).toEqual([]);
+		expect(desk.notes).toEqual(["📟 iPhone set thinking to low."]);
+		expect(readAudit(home, 5)[0]).toMatchObject({ kind: "model", outcome: "switched", thinking: "low" });
+		expect(readAudit(home, 5)[0]).not.toHaveProperty("model");
+		// `max` isn't one of this model's: the receipt says what it got instead.
+		expect(await tracker.setModel("s-1", { provider: "", modelId: "", thinking: "max", ...phone })).toMatchObject({ status: "switched", thinking: "high" });
+		// Both at once is one line at the desk.
+		await tracker.setModel("s-1", { provider: "anthropic", modelId: "claude-opus", thinking: "medium", ...phone });
+		expect(desk.notes.at(-1)).toBe("📟 iPhone switched the model to Opus, thinking medium.");
+	});
+
+	test.each([
+		["a model the agent doesn't have", "anthropic", "claude-nope", "unknown_model"],
+		["a model the user isn't signed in to", "openai", "gpt", "no_auth"],
+	] as const)("%s changes nothing", async (_name, provider, modelId, reason) => {
+		const { home, tracker, seen, desk } = window();
+		const before = seen.length;
+		expect(await tracker.setModel("s-1", { provider, modelId, thinking: "low", ...phone })).toEqual({ status: "rejected", sessionId: "s-1", reason });
+		expect(desk).toMatchObject({ model: sonnet, thinking: "high", notes: [] });
+		expect(seen).toHaveLength(before);
+		expect(readAudit(home, 5)[0]).toMatchObject({ kind: "model", outcome: reason, model: `${provider}/${modelId}`, thinking: "low" });
+	});
+
+	test("an agent that breaks while switching says failed; a session that ended says so", async () => {
+		const { tracker, desk } = window();
+		desk.breaks = true;
+		expect(await tracker.setModel("s-1", { provider: "anthropic", modelId: "claude-opus", thinking: "", ...phone })).toEqual({ status: "rejected", sessionId: "s-1", reason: "failed" });
+		expect(await tracker.setModel("another", { provider: "anthropic", modelId: "claude-opus", thinking: "", ...phone })).toMatchObject({ reason: "session_ended" });
+		tracker.end();
+		expect(await tracker.setModel("s-1", { provider: "anthropic", modelId: "claude-opus", thinking: "", ...phone })).toMatchObject({ reason: "session_ended" });
+	});
+
+	test("only a provider, an id and a name leave the computer, and only levels a device knows", () => {
+		expect(wireModel({ provider: "anthropic", id: "claude-opus", name: "Opus\u001b[31m 4", cost: { input: 3 }, baseUrl: "https://example.invalid" } as never)).toEqual({ provider: "anthropic", id: "claude-opus", name: "Opus [31m 4" });
+		expect(wireModel({ provider: "anthropic", id: "claude-opus" })).toEqual({ provider: "anthropic", id: "claude-opus", name: "claude-opus" });
+		expect(wireModel({ provider: "", id: "x" })).toBeUndefined();
+		expect(wireModel(undefined)).toBeUndefined();
+		expect(wireThinking("xhigh")).toBe("xhigh");
+		expect(wireThinking("inherit")).toBe("");
+		expect(wireThinking(undefined)).toBe("");
+	});
+
+	test("Pi offers the levels its own picker would", () => {
+		expect(piThinkingLevels(undefined)).toEqual([]);
+		expect(piThinkingLevels({ reasoning: false })).toEqual(["off"]);
+		expect(piThinkingLevels({ reasoning: true })).toEqual(["off", "minimal", "low", "medium", "high"]);
+		expect(piThinkingLevels({ reasoning: true, thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: null } })).toEqual(["low", "medium", "high", "xhigh"]);
+	});
+
+	test("Oh My Pi offers its model's efforts, and off where the model can stop thinking", () => {
+		expect(ompThinkingLevels(undefined)).toEqual([]);
+		expect(ompThinkingLevels({ reasoning: false })).toEqual(["off"]);
+		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "medium", "high"] } })).toEqual(["off", "low", "medium", "high"]);
+		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "high"], requiresEffort: true } })).toEqual(["low", "high"]);
+		expect(ompThinkingLevels({ reasoning: true, thinking: { efforts: ["low", "high"], requiresEffort: true, suppressWhenOff: true } })).toEqual(["off", "low", "high"]);
 	});
 });

@@ -17,6 +17,9 @@ import {
 	type LaunchReceipt,
 	type LaunchSubmission,
 	launchSigningString,
+	type ModelReceipt,
+	type ModelSubmission,
+	modelSigningString,
 	PROMPT_MAX,
 	type PromptDelivery,
 	type PromptingStatus,
@@ -27,6 +30,7 @@ import {
 	promptSigningString,
 	type StopSubmission,
 	stopSigningString,
+	THINKING_LEVELS,
 } from "./protocol";
 import { deviceLabel, type HostState, type PairedDevice } from "./state";
 
@@ -143,6 +147,24 @@ export function parseLaunch(value: unknown): LaunchSubmission | undefined {
 	return { projectId: s.projectId, agent: s.agent, text: s.text, idempotencyKey: s.idempotencyKey, deviceId: s.deviceId, issuedAt: s.issuedAt, signature: s.signature };
 }
 
+/** A provider or a model id: one line of printable text, so the string a device signs has one reading. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: keeping them out is the point.
+const MODEL_FIELD = /^[^\u0000-\u001f\u007f-\u009f]{0,200}$/;
+
+/** A request to switch a session's model, with fields of the right types (what they say is checked later). */
+export function parseModel(value: unknown): ModelSubmission | undefined {
+	const action = parseSessionAction(value);
+	if (!action) return undefined;
+	const { provider, modelId, thinking } = value as Record<string, unknown>;
+	if (typeof provider !== "string" || typeof modelId !== "string" || typeof thinking !== "string") return undefined;
+	if (!MODEL_FIELD.test(provider) || !MODEL_FIELD.test(modelId)) return undefined;
+	// A model is named whole or not at all, and a request that changes nothing isn't one.
+	if ((provider === "") !== (modelId === "")) return undefined;
+	if (thinking !== "" && !(THINKING_LEVELS as readonly string[]).includes(thinking)) return undefined;
+	if (provider === "" && thinking === "") return undefined;
+	return { ...action, provider, modelId, thinking };
+}
+
 /** `R` is the receipt a retry gets back: a prompt's, or a start's. */
 export type GateResult<T, R = PromptReceipt> = { ok: T } | { reason: PromptRejectReason; retryAfterSeconds?: number } | { replay: R };
 
@@ -155,8 +177,11 @@ interface SignedText {
 	signature: string;
 }
 
-/** Receipts of prompts and of starts are kept apart, so one's key never answers the other. */
-type ReceiptKind = "prompt" | "launch";
+/** Receipts of prompts, of starts and of model changes are kept apart, so one's key never answers the other. */
+type ReceiptKind = "prompt" | "launch" | "model";
+
+/** Why the gate turns a device away before looking at what it asks for. */
+type GrantRefusal = "prompts_off" | "device_not_allowed" | "bad_signature";
 
 /**
  * The leader's checks, in the order a person would want to hear about them: prompts off, this device not
@@ -215,6 +240,29 @@ export class PromptGate {
 		return { ok: submission };
 	}
 
+	/**
+	 * A request to switch a session's model or thinking level. It changes what the next prompt runs on and what
+	 * it costs, so it passes a prompt's checks and counts against the same rate.
+	 */
+	async checkModel(
+		submission: ModelSubmission,
+		device: PairedDevice,
+	): Promise<{ ok: ModelSubmission } | { reason: GrantRefusal | "rate_limited"; retryAfterSeconds?: number } | { replay: ModelReceipt }> {
+		const grant = await this.checkGrant(device, submission.deviceId, modelSigningString(submission), submission.signature);
+		if (grant) return grant;
+		const replay = this.replay<ModelReceipt>("model", device.deviceId, submission.idempotencyKey);
+		if (replay) return { replay };
+		if (Math.abs(this.now() - submission.issuedAt) > PROMPT_FRESH_MS) return { reason: "bad_signature" };
+		const wait = this.retryAfter(device.deviceId);
+		if (wait > 0) return { reason: "rate_limited", retryAfterSeconds: wait };
+		return { ok: submission };
+	}
+
+	/** Keep a model change's receipt for retries, once the session took it. */
+	rememberModel(deviceId: string, idempotencyKey: string, receipt: ModelReceipt): void {
+		if (receipt.status === "switched") this.keep("model", deviceId, idempotencyKey, receipt);
+	}
+
 	/** Count a prompt against the device's rate, once it is on its way to a session. */
 	spend(deviceId: string): void {
 		const times = this.recent(deviceId);
@@ -252,7 +300,7 @@ export class PromptGate {
 		return entry && this.now() - entry.at <= PROMPT_KEY_TTL_MS ? (entry.receipt as R) : undefined;
 	}
 
-	private async checkGrant(device: PairedDevice, claimed: string, message: string, signature: string): Promise<{ reason: PromptRejectReason } | undefined> {
+	private async checkGrant(device: PairedDevice, claimed: string, message: string, signature: string): Promise<{ reason: GrantRefusal } | undefined> {
 		if (!this.state.promptsOn()) return { reason: "prompts_off" };
 		const key = device.prompts?.key;
 		if (device.prompts?.allowed !== true || !key) return { reason: "device_not_allowed" };
@@ -283,8 +331,11 @@ export class PromptGate {
 
 export interface AuditEntry {
 	at: string;
-	/** A `reminder` is Follow through's own, so it names no device. A `launch` started a session; an `end` closed one. */
-	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end";
+	/**
+	 * A `reminder` is Follow through's own, so it names no device. A `launch` started a session; an `end` closed
+	 * one; a `model` switched its model or thinking level.
+	 */
+	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end" | "model";
 	deviceId: string;
 	device: string;
 	/** "" for a `launch` that was refused, or whose window hasn't said which session it runs. */
@@ -294,7 +345,7 @@ export interface AuditEntry {
 	deliverAs?: PromptDelivery;
 	/** For a `launch`: the agent it asked for. */
 	agent?: AgentKind;
-	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, or why it was refused. */
+	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, `switched`, or why it was refused. */
 	outcome: string;
 	/** The prompt's text, for prompts that reached a session. */
 	text?: string;
@@ -303,6 +354,10 @@ export interface AuditEntry {
 	tool?: string;
 	/** For an approval: the label of the choice the device picked, as the agent's own prompt worded it. */
 	choice?: string;
+	/** For a `model`: the model asked for, as `provider/id`. Left out when only the thinking level was. */
+	model?: string;
+	/** For a `model`: the thinking level asked for. */
+	thinking?: string;
 }
 
 const AUDIT_FILE = "audit.jsonl";

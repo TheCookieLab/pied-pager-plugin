@@ -29,6 +29,7 @@ Each signed string starts with a domain tag, so a signature for one purpose neve
 | Stop | `PP1-stop\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 | Launch | `PP1-launch\n{projectId}\n{agent}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{sha256hex(text)}` |
 | End | `PP1-end\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
+| Model | `PP1-model\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{provider}\n{modelId}\n{thinking}` |
 
 Signed device requests carry `X-PP-Device`, `X-PP-Time` (Unix ms, within 5 minutes of the host clock) and `X-PP-Signature`. Every response carries `X-PP-Host-Signature`, bound to the request's `X-PP-Time`, so a device can tell a fresh host answer from a replay.
 
@@ -73,10 +74,12 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | `GET /v1/projects` | signed | `{projects: WireProject[]}`, see [Starting a session](#starting-a-session) |
 | `POST /v1/sessions` | signed, plus the prompt key | `LaunchReceipt`, see [Starting a session](#starting-a-session) |
 | `POST /v1/sessions/{id}/end` | signed, plus the prompt key | `EndReceipt`, see [Starting a session](#starting-a-session) |
+| `GET /v1/sessions/{id}/models` | signed | `ModelsResponse`, see [Models](#models); `404 unknown_session`, `409 session_ended` or `not_supported`, `504 no_answer` |
+| `POST /v1/sessions/{id}/model` | signed, plus the prompt key | `ModelReceipt`, see [Models](#models); `504 no_receipt` when the session's window didn't answer in time |
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
@@ -183,13 +186,14 @@ A `Receipt` is either `{status: "accepted", requestId, revision, acceptedAt, acc
 
 Capability `sessions`. Devices list the main session of every interactive OMP and Pi window on the computer, once it has taken a prompt. Subagents fold into their parent. Print, JSON and RPC runs, which have nobody at the keyboard, are left out. Allowed devices can prompt them; see Prompts.
 
-A `WireSession` is `{sessionId, agent, title, project, projectId?, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued}`:
+A `WireSession` is `{sessionId, agent, title, project, projectId?, state, status, stateSince, summary, lastActivityAt, turns, canPrompt, queued, model?, thinking?}`:
 
 - `agent` is `omp` or `pi`. `title` (at most 80 characters) is the session's own name, else the first line of its first prompt, without the private-use characters terminal icon fonts draw or a closing `</title` left on its end. `project` is the working directory's name.
 - `state` is `working` (a run is going), `waiting` (an open question holds it), `resting` (idle) or `ended` (its window closed or moved to another session). `stateSince` is when it last changed, for "2 min" and "Finished 5 min ago".
 - `status` is a few words from run events while `working`: `thinking`, `running tests`, `running a command`, `using git`, `building`, `editing files`, `reading code`, `looking things up`, `working with helpers`, `planning`, or `using <tool>`. It names the kind of work, never the command.
 - `projectId` is the folder the session runs in, as `GET /v1/projects` names it (see [Starting a session](#starting-a-session)), so a device can offer a new session in that very folder when two folders share a name. It is made from the path and never is the path. A session saved by a version before this one has none.
 - `startedBy` `{kind: "device", deviceName}` and `launchId` are there only for a session a device started (see [Starting a session](#starting-a-session)); a session started at the computer has neither.
+- `model` `{provider, id, name}` and `thinking` say what the session runs on (see [Models](#models)). A session whose window runs a Pied Pager from before `models` has neither, and an ended one keeps what it last ran on.
 - `summary` is two plain sentences of at most 200 characters, or `""` before the first. `turns` counts prompts. `canPrompt` says the session's window runs a Pied Pager that takes prompts (always false once ended); a device also needs its own grant. `queued` counts device prompts waiting for the run to end.
 
 `GET /v1/sessions` orders sessions waiting, working, resting, ended, each newest first.
@@ -265,3 +269,22 @@ On the computer the session runs in a detached `tmux` session named `pp-<folder>
 `POST /v1/sessions/{id}/end` takes `{sessionId, idempotencyKey, deviceId, issuedAt, signature}`, signed with the prompt key over the end string, and closes the window of a session a device started. An `EndReceipt` is `{status: "ended", sessionId, at}` or `{status: "rejected", sessionId, reason}` with `prompts_off`, `device_not_allowed`, `bad_signature`, `unknown_session`, `not_launched` (it was started at the computer, so it isn't a device's to close) or `failed`. Ending a session that already ended answers `ended` again.
 
 Starts and ends land in `audit.jsonl` and `/pager log` as `launch` and `end` entries: the device, the folder's name, the agent and the outcome. The prompt itself is logged by the new session, as a prompt.
+
+## Models
+
+Capability `models`. Every session says which model it runs on and its thinking level, and a device that may prompt can change both. No Plus.
+
+On a `WireSession`, `model` is `{provider, id, name}` as the agent names them (`anthropic`, `claude-…`, and a display name of at most 80 characters), left out while the session has none. `thinking` is `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or `""` when the agent's own setting is none of those (Oh My Pi's `inherit`, say). `thinking` is present, even when empty, exactly when the session's window can list and switch models. A `session` event carries both whenever either changes, whoever changed it: `/model` and the thinking keys at the desk reach devices too (at once on Pi; within a few seconds on Oh My Pi, which has no event for it).
+
+`GET /v1/sessions/{id}/models` asks the window running the session, and answers a `ModelsResponse`: `{sessionId, current?, thinking, thinkingLevels, models}`. `models` are the models the user is signed in to on the computer, at most 200: the one it runs on, then the rest of its provider, then the others in the agent's order. `thinkingLevels` are the levels the current model offers, lowest first; one or none means there is nothing to pick. Any paired device may read it. It answers `409` with `session_ended` for a session that ended and `not_supported` for one whose window runs an older Pied Pager. Nothing beyond the provider, the id and the name of a model leaves the computer: no keys, prices or addresses.
+
+`POST /v1/sessions/{id}/model` takes `{sessionId, provider, modelId, thinking, idempotencyKey, deviceId, issuedAt, signature}`, besides the usual request signature. It changes what the next prompt runs on and what it costs, so it passes the same three checks as a [prompt](#prompts), and `signature` is the prompt key's over the model string, which covers the model and the level asked for.
+
+- `provider` and `modelId` name one of the listed models, or are both `""` to leave the model alone. `thinking` is one of the levels above, or `""` to leave it alone. A request that names half a model, an unknown level, or nothing to change is a `400 bad_request`.
+- The change is for that session only: what a new window starts on stays as the user set it.
+- It takes effect at once, during a run too, as `/model` does at the keyboard: the run's next step uses the new model.
+- The agent moves a thinking level its model doesn't offer to the nearest one it does, and a new model may bring its own level. The receipt says where both landed.
+
+A `ModelReceipt` is `{status: "switched", sessionId, model?, thinking, at}`, with the model and level the session has now, or `{status: "rejected", sessionId, reason, retryAfterSeconds?}`. Reasons, in the order they are checked: `prompts_off`, `device_not_allowed`, `bad_signature` (also a stale `issuedAt`), `rate_limited` (a change counts as a prompt), `unknown_session`, `session_ended`, `not_supported`, `unknown_model` (the agent has no such model), `no_auth` (the user isn't signed in to its provider on the computer) and `failed`. A rejected change leaves the session as it was. A retry with the same `idempotencyKey` gets the first `switched` receipt and changes nothing again (for 24 hours).
+
+The window running the session says who did it in its terminal (`📟 iPhone switched the model to Opus.`, `📟 iPhone set thinking to high.`), and every change and refusal lands in `audit.jsonl` and `/pager log` as a `model` entry: the device, the model as `provider/id`, the level and the outcome.

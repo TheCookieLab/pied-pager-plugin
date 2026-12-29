@@ -13,12 +13,15 @@ import { MissingDependencyError } from "./deps";
 import { agentProof, fromBase64, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
 import { type LaunchHandoff, Launches, LaunchStore, type TerminalHost, TmuxHost } from "./launch";
 import { ProjectStore, wireProject } from "./projects";
-import { appendAudit, checkPromptKey, type GateResult, parseEnd, parseLaunch, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
+import { appendAudit, checkPromptKey, type GateResult, parseEnd, parseLaunch, parseModel, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
 import {
 	type AnswerSubmission,
 	type EndReceipt,
 	type HostEvent,
 	type HostInfo,
+	type ModelReceipt,
+	type ModelRejectReason,
+	type ModelsResponse,
 	type PairingOffer,
 	type PairRequest,
 	type PendingRequest,
@@ -47,7 +50,7 @@ import {
 import { PREVIEW_KEY } from "./preview";
 import { type DeliveryReport, type OpenCounts, PushNotifier, RELAY_CREDENTIAL, type SenderFactory } from "./push";
 import type { RequestBook } from "./requests";
-import { type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
+import { type DeviceModelChange, type DevicePrompt, type SessionFinish, SessionStore, type SessionTracker } from "./sessions";
 import { PairingThrottle } from "./pairing";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
@@ -66,6 +69,8 @@ const TURNS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns$/;
 const TURN_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/turns\/([^/]{1,200})$/;
 const STOP_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/stop$/;
 const END_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/end$/;
+const MODELS_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/models$/;
+const MODEL_ROUTE = /^\/v1\/sessions\/([^/]{1,200})\/model$/;
 /** How long a window a device started waits for the leader to hand over its prompt. */
 const COLLECT_TIMEOUT_MS = 5000;
 /** A stop's answer is kept past the 5 minutes its signature stays fresh, so any retry finds it. */
@@ -81,7 +86,7 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /** What this version of the host can do beyond questions (see {@link HostInfo.capabilities}). */
-export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch"];
+export const CAPABILITIES = ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models"];
 /** Added to {@link CAPABILITIES} while an agent here passes its own approval prompts through. */
 export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
@@ -192,6 +197,10 @@ interface Owner {
 	/** Hand a checked prompt to one of its sessions; undefined when it didn't answer in time. */
 	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined>;
 	stop(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<StopReceipt | undefined>;
+	/** What one of its sessions runs on and could; undefined when it can't say (gone, or it didn't answer in time). */
+	models(sessionId: string): Promise<ModelsResponse | undefined>;
+	/** Hand a checked change of model to one of its sessions; undefined when it didn't answer in time. */
+	model(sessionId: string, change: DeviceModelChange): Promise<ModelReceipt | undefined>;
 }
 
 interface StreamClient {
@@ -244,6 +253,12 @@ type AgentMessage =
 	| { type: "prompt_receipt"; id: number; receipt: PromptReceipt }
 	| { type: "stop"; id: number; sessionId: string; deviceId: string }
 	| { type: "stop_receipt"; id: number; receipt: StopReceipt }
+	/** The leader asks a follower what a session runs on and could. Only a follower whose session says its model is asked. */
+	| { type: "models"; id: number; sessionId: string }
+	| { type: "models_list"; id: number; list: ModelsResponse | null }
+	/** The leader hands a checked change of model to the follower that runs the session. */
+	| { type: "model"; id: number; sessionId: string; change: DeviceModelChange }
+	| { type: "model_receipt"; id: number; receipt: ModelReceipt }
 	/** A window a device started asks for its first prompt, naming the session it runs. Leaders before `launch` never start one. */
 	| { type: "launch_collect"; id: number; launchId: string; sessionId: string }
 	| { type: "launch_handoff"; id: number; handoff: LaunchHandoff | null }
@@ -258,6 +273,8 @@ interface AgentSocketData {
 }
 
 const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
+/** An agent may refresh a sign-in before it switches, so a change of model gets longer than a prompt. */
+const MODEL_SWITCH_TIMEOUT_MS = 8000;
 
 class RemoteOwner implements Owner {
 	private nextId = 1;
@@ -299,6 +316,14 @@ class RemoteOwner implements Owner {
 
 	stop(sessionId: string, device: { deviceId: string }): Promise<StopReceipt | undefined> {
 		return this.ask<StopReceipt>(id => ({ type: "stop", id, sessionId, deviceId: device.deviceId }), 5000);
+	}
+
+	models(sessionId: string): Promise<ModelsResponse | undefined> {
+		return this.ask<ModelsResponse>(id => ({ type: "models", id, sessionId }), 4000);
+	}
+
+	model(sessionId: string, change: DeviceModelChange): Promise<ModelReceipt | undefined> {
+		return this.ask<ModelReceipt>(id => ({ type: "model", id, sessionId, change }), MODEL_SWITCH_TIMEOUT_MS);
 	}
 
 	settle(id: number, reply: unknown): void {
@@ -701,7 +726,8 @@ export class Hub {
 		else if (message.type === "receipt") owner.settle(message.id, message.receipt);
 		else if (message.type === "turns_page") owner.settle(message.id, message.page ?? undefined);
 		else if (message.type === "turn_whole") owner.settle(message.id, message.turn ?? undefined);
-		else if (message.type === "prompt_receipt" || message.type === "stop_receipt") owner.settle(message.id, message.receipt);
+		else if (message.type === "prompt_receipt" || message.type === "stop_receipt" || message.type === "model_receipt") owner.settle(message.id, message.receipt);
+		else if (message.type === "models_list") owner.settle(message.id, message.list ?? undefined);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
 		else if (message.type === "launch_collect" && typeof message.launchId === "string" && typeof message.sessionId === "string") {
@@ -759,7 +785,9 @@ export class Hub {
 		const turnOf = req.method === "GET" ? TURN_ROUTE.exec(url.pathname) : null;
 		const stopOf = req.method === "POST" ? STOP_ROUTE.exec(url.pathname) : null;
 		const endOf = req.method === "POST" ? END_ROUTE.exec(url.pathname) : null;
-		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf && !endOf) return this.respond({ error: "not_found" }, time, 404);
+		const modelsOf = req.method === "GET" ? MODELS_ROUTE.exec(url.pathname) : null;
+		const modelOf = req.method === "POST" ? MODEL_ROUTE.exec(url.pathname) : null;
+		if (!known.includes(route) && !turnsOf && !turnOf && !stopOf && !endOf && !modelsOf && !modelOf) return this.respond({ error: "not_found" }, time, 404);
 
 		const device = this.state.device(req.headers.get("x-pp-device") ?? "");
 		if (!device) return this.respond({ error: "unpaired_device" }, time, 401);
@@ -810,6 +838,8 @@ export class Hub {
 		if (route === "GET /v1/projects") return this.respond({ projects: this.projects.list().map(wireProject) } satisfies ProjectsResponse, time);
 		if (route === "POST /v1/sessions") return this.launch(body, device, time);
 		if (endOf) return this.endSession(endOf[1]!, body, device, time);
+		if (modelsOf) return this.sessionModels(modelsOf[1]!, time);
+		if (modelOf) return this.switchModel(modelOf[1]!, body, device, time);
 		return this.answer(body, device, time);
 	}
 
@@ -835,6 +865,70 @@ export class Hub {
 		} catch {}
 		if (!submission || submission.sessionId !== sessionId) return this.respond({ error: "bad_request" }, time, 400);
 		const receipt: EndReceipt = await this.launches.end(submission, device, this.sessions.get(submission.sessionId)?.session);
+		return this.respond(receipt, time);
+	}
+
+	// --- Models ---
+
+	/** What a session runs on and could. Any paired device may read it; changing it takes the prompt gate. */
+	private async sessionModels(rawId: string, time: number): Promise<Response> {
+		let sessionId: string;
+		try {
+			sessionId = decodeURIComponent(rawId);
+		} catch {
+			return this.respond({ error: "bad_request" }, time, 400);
+		}
+		const entry = this.sessions.get(sessionId);
+		if (!entry) return this.respond({ error: "unknown_session" }, time, 404);
+		if (entry.session.state === "ended" || !entry.owner) return this.respond({ error: "session_ended" }, time, 409);
+		// A window from before `models` leaves the thinking level off its session, and would never answer.
+		if (entry.session.thinking === undefined) return this.respond({ error: "not_supported" }, time, 409);
+		const list = await entry.owner.models(sessionId);
+		return list ? this.respond(list, time) : this.respond({ error: "no_answer" }, time, 504);
+	}
+
+	private async switchModel(rawId: string, body: string, device: PairedDevice, time: number): Promise<Response> {
+		let submission: ReturnType<typeof parseModel>;
+		try {
+			submission = parseModel(JSON.parse(body));
+		} catch {}
+		let sessionId: string | undefined;
+		try {
+			sessionId = decodeURIComponent(rawId);
+		} catch {}
+		if (!submission || submission.sessionId !== sessionId) return this.respond({ error: "bad_request" }, time, 400);
+		const entry = this.sessions.get(sessionId);
+		const reject = (reason: ModelRejectReason, retryAfterSeconds?: number) => {
+			appendAudit(this.state.home, {
+				at: new Date().toISOString(),
+				kind: "model",
+				deviceId: device.deviceId,
+				device: device.name,
+				sessionId,
+				...(entry ? { project: entry.session.project } : {}),
+				outcome: reason,
+				...(submission.provider ? { model: `${submission.provider}/${submission.modelId}` } : {}),
+				...(submission.thinking ? { thinking: submission.thinking } : {}),
+			});
+			return this.respond({ status: "rejected", sessionId, reason, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) } satisfies ModelReceipt, time);
+		};
+		const checked = await this.gate.checkModel(submission, device);
+		if ("replay" in checked) return this.respond(checked.replay, time);
+		if ("reason" in checked) return reject(checked.reason, checked.retryAfterSeconds);
+		if (!entry) return reject("unknown_session");
+		if (entry.session.state === "ended" || !entry.owner) return reject("session_ended");
+		if (entry.session.thinking === undefined) return reject("not_supported");
+		this.gate.spend(device.deviceId);
+		const receipt = await entry.owner.model(sessionId, {
+			provider: submission.provider,
+			modelId: submission.modelId,
+			thinking: submission.thinking,
+			deviceId: device.deviceId,
+			deviceName: device.name,
+		});
+		// No answer in time: it may or may not have switched. Asking again for the same model is safe.
+		if (!receipt) return this.respond({ error: "no_receipt" }, time, 504);
+		this.gate.rememberModel(device.deviceId, submission.idempotencyKey, receipt);
 		return this.respond(receipt, time);
 	}
 
@@ -1202,6 +1296,8 @@ export class Bridge {
 			turn: async (sessionId, turnId) => this.tracker?.turn(sessionId, turnId),
 			prompt: async (sessionId, prompt) => this.tracker?.prompt(sessionId, prompt),
 			stop: async (sessionId, device) => this.tracker?.stop(sessionId, device),
+			models: async sessionId => this.tracker?.models(sessionId),
+			model: async (sessionId, change) => this.tracker?.setModel(sessionId, change),
 		};
 	}
 
@@ -1505,6 +1601,20 @@ export class Bridge {
 						? (this.tracker?.stop(message.sessionId, { deviceId: device.deviceId, deviceName: device.name }) ?? { status: "rejected", sessionId: message.sessionId, reason: "session_ended" })
 						: { status: "rejected", sessionId: message.sessionId, reason: "device_not_allowed" };
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "stop_receipt", id: message.id, receipt } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "models" && typeof message.sessionId === "string") {
+					const list = this.tracker?.models(message.sessionId) ?? null;
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "models_list", id: message.id, list } satisfies AgentMessage));
+					return;
+				}
+				if (message?.type === "model" && typeof message.sessionId === "string" && message.change) {
+					// As for a prompt: the leader checked the grant, and the device's name comes from this computer's records.
+					const device = this.state.device(message.change.deviceId);
+					const receipt: ModelReceipt = device
+						? ((await this.tracker?.setModel(message.sessionId, { ...message.change, deviceName: device.name })) ?? { status: "rejected", sessionId: message.sessionId, reason: "session_ended" })
+						: { status: "rejected", sessionId: message.sessionId, reason: "device_not_allowed" };
+					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "model_receipt", id: message.id, receipt } satisfies AgentMessage));
 					return;
 				}
 				if (message?.type !== "submit") return;

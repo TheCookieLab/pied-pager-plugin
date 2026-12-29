@@ -270,6 +270,23 @@ export interface WireSession {
 	startedBy?: { kind: "device"; deviceName: string };
 	/** The {@link LaunchReceipt.launchId} it came from, so the device that started it can open it. */
 	launchId?: string;
+	/** The model it runs on (capability `models`). Left out while it has none, and by a window that doesn't say. */
+	model?: WireModel;
+	/**
+	 * Its thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, or "" when the agent doesn't
+	 * say. Present, even when empty, exactly when the session's window lists and switches models; a window from
+	 * before `models` leaves it out. An ended session keeps what it last ran on.
+	 */
+	thinking?: string;
+}
+
+/** A model a session can run on, as its agent names it. */
+export interface WireModel {
+	/** The agent's id for who serves it (`anthropic`, `openai`). */
+	provider: string;
+	id: string;
+	/** What the agent calls it, at most 80 characters. */
+	name: string;
 }
 
 /**
@@ -397,8 +414,9 @@ export interface HostInfo {
 	 * What this host can do beyond questions: `sessions` (the session list and turns), `prompts` (devices
 	 * allowed at the computer can send prompts), `follow` (sessions may carry `follow`, and it takes `POST /v1/plus`),
 	 * `previews` (`POST /v1/push-token` takes a `previewKey`), `fullTurns` (a cut turn can be asked for whole),
-	 * `launch` (it lists projects and a device allowed to prompt can start and end sessions), `approvals` (exactly
-	 * when `remoteApprovals` is true). Older hosts leave it out, so a device hides what they lack.
+	 * `launch` (it lists projects and a device allowed to prompt can start and end sessions), `models` (sessions
+	 * say which model they run on, and a device allowed to prompt can switch it), `approvals` (exactly when
+	 * `remoteApprovals` is true). Older hosts leave it out, so a device hides what they lack.
 	 */
 	capabilities?: string[];
 }
@@ -647,6 +665,68 @@ export type EndReceipt = { status: "ended"; sessionId: string; at: string } | { 
 /** Sessions started from devices that may be open at once on one computer. */
 export const LAUNCH_MAX = 5;
 
+// ---------------------------------------------------------------------------------------------
+// Models (capability "models")
+//
+// Any paired device can see which model a session runs on and which ones it could. Changing it alters what the
+// next prompt runs on and what it costs, so it passes the prompt gate: prompts on, the device allowed, and the
+// prompt key's signature.
+
+/** The thinking levels a device can ask for. An agent offers the ones its model supports. */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+/** Models listed for one session, at most. */
+export const MODELS_MAX = 200;
+
+/** `GET /v1/sessions/{id}/models`: what the session runs on and what it could, from the window running it. */
+export interface ModelsResponse {
+	sessionId: string;
+	/** Left out while the session has no model. */
+	current?: WireModel;
+	/** As {@link WireSession.thinking}. */
+	thinking: string;
+	/** The levels the current model offers, lowest first. One or none means there is nothing to pick. */
+	thinkingLevels: string[];
+	/** The models the user is signed in to, at most {@link MODELS_MAX}, the current provider's first. */
+	models: WireModel[];
+}
+
+/** `POST /v1/sessions/{id}/model` body: switch the session's model, its thinking level, or both. */
+export interface ModelSubmission {
+	sessionId: string;
+	/** Both "" to leave the model alone. */
+	provider: string;
+	modelId: string;
+	/** One of {@link THINKING_LEVELS}, or "" to leave it alone. */
+	thinking: string;
+	idempotencyKey: string;
+	deviceId: string;
+	issuedAt: number;
+	/** With the prompt key over {@link modelSigningString}. */
+	signature: string;
+}
+
+export type ModelRejectReason =
+	| "prompts_off"
+	| "device_not_allowed"
+	| "bad_signature"
+	/** A change counts as a prompt against the device's rate. */
+	| "rate_limited"
+	| "unknown_session"
+	| "session_ended"
+	/** The session's window runs a Pied Pager from before `models`. */
+	| "not_supported"
+	/** The agent has no such model. */
+	| "unknown_model"
+	/** The user isn't signed in to that model's provider on the computer. */
+	| "no_auth"
+	| "failed";
+
+export type ModelReceipt =
+	/** It took effect, mid-run included: the agent's next step uses it. `model` and `thinking` are what the session has now. */
+	| { status: "switched"; sessionId: string; model?: WireModel; thinking: string; at: string }
+	| { status: "rejected"; sessionId: string; reason: ModelRejectReason; retryAfterSeconds?: number };
+
 // Signing strings. Each starts with a domain tag so a signature for one purpose never verifies another.
 
 /** Every device HTTP request is signed over this (headers `X-PP-Device`, `X-PP-Time`, `X-PP-Signature`). */
@@ -693,6 +773,11 @@ export function launchSigningString(
 
 export function endSigningString(submission: Pick<EndSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt">): string {
 	return `PP1-end\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}`;
+}
+
+/** What the prompt key signs to switch a session's model: the model and the thinking level asked for. */
+export function modelSigningString(submission: Pick<ModelSubmission, "sessionId" | "idempotencyKey" | "deviceId" | "issuedAt" | "provider" | "modelId" | "thinking">): string {
+	return `PP1-model\n${submission.sessionId}\n${submission.idempotencyKey}\n${submission.deviceId}\n${submission.issuedAt}\n${submission.provider}\n${submission.modelId}\n${submission.thinking}`;
 }
 
 export function pairSigningString(hostId: string, code: string, deviceId: string): string {
