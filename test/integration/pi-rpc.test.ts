@@ -186,7 +186,9 @@ describe("the published package in a real Pi", () => {
 	beforeAll(() => {
 		const pack = Bun.spawnSync(["npm", "pack", "--json", "--pack-destination", dir], { cwd: ROOT, env, stderr: "pipe" });
 		expect(pack.exitCode).toBe(0);
-		const [info] = JSON.parse(pack.stdout.toString()) as { filename: string; files: { path: string }[] }[];
+		// npm 12 answers with an object keyed by package name; older versions with an array.
+		const packs = JSON.parse(pack.stdout.toString()) as Record<string, { filename: string; files: { path: string }[] }>;
+		const [info] = Object.values(packs);
 		packed = info!.files.map(file => file.path);
 		fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ private: true }));
 		const install = Bun.spawnSync(["npm", "install", "--no-audit", "--no-fund", "--loglevel=error", path.join(dir, info!.filename)], {
