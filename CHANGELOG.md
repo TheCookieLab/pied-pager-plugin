@@ -2,7 +2,7 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.11.0 - 2026-12-30
 
 - `/pager status` now lists every setting: what it is now, what it is by default, and what that means, under the command that changes it or its key in `config.json`. A port or name edited in the file says it's waiting for a restart.
 - `/pager reset` puts settings back to their defaults. It lists what would change and asks first; `/pager reset <setting>` does one and `/pager reset all` does them all. Paired devices stay paired, the ones you allowed stay allowed, and this computer keeps its name unless you ask for that by name.

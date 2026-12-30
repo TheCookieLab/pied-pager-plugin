@@ -1,6 +1,6 @@
 {
   "name": "pied-pager",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "A friendly, private pager for Oh My Pi and Pi: answer your agent's questions from your Apple Watch and iPhone. Unofficial; not affiliated with Oh My Pi or Pi.",
   "type": "module",
   "license": "MIT",
