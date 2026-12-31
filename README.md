@@ -197,13 +197,15 @@ You can also talk to a running session from the iPhone: open it, tap the mic, sa
 - Face ID on the phone. Each prompt carries a second signature from a key the iPhone's Secure Enclave uses only after Face ID; one look covers a few minutes of prompts to that computer.
 - A direct route. Prompts go straight to this computer over Tailscale or your network, never through Pied Pager's relay.
 
+An Apple Watch can do the same once you allow it by its own name: `/pager allow <name>` is a step for each device, and allowing the iPhone doesn't cover its watch. A watch has no Face ID, so its prompt key lives in the watch's Secure Enclave, exists only while the watch has a passcode, and signs only while the watch is unlocked on your wrist. Away from your network the watch hands its signed prompt to its iPhone, which carries it here unchanged; this computer checks the watch's signatures either way.
+
 Every prompt shows up in the session's terminal (`📟 Prompt from iPhone: …`) and in `/pager log`, and lands in `audit.jsonl` in Pied Pager's folder. It arrives as plain words: a leading `/` or `!` is never run as a command. At most 10 a minute and 60 an hour per device. `/pager prompts off` stops all of them at once.
 
 Sessions that end stay listed, greyed out, for 30 days, in `sessions/` under Pied Pager's folder.
 
 ### Start a session from your iPhone
 
-No window open for the thing you just thought of? An iPhone you allowed can start one: pick a folder, say the first prompt, and Oh My Pi or Pi starts there with it. It's free, and it takes exactly what a prompt takes: `/pager allow`, Face ID, and a direct route.
+No window open for the thing you just thought of? An iPhone you allowed can start one: pick a folder, say the first prompt, and Oh My Pi or Pi starts there with it. It's free, and it takes exactly what a prompt takes: `/pager allow`, Face ID, and a direct route. An allowed Apple Watch can start one too, under the same check as its prompts.
 
 - **Where.** Only in folders an agent already ran in on this computer in the last 90 days (the latest 50). `/pager projects` lists them and `/pager projects forget <name>` drops one. The phone picks from names; folder paths never leave this computer, and a phone can't name a path.
 - **How.** The session runs in [tmux](https://github.com/tmux/tmux), detached, on a socket of Pied Pager's own, so it stays apart from your own tmux. tmux has to be installed (`brew install tmux`), and one agent window has to be open on this computer to take the request. Nothing from the phone is ever part of a command line: tmux gets the agent's path and a one-time id, and the new session collects its prompt from Pied Pager on this computer.

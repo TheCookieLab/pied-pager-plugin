@@ -2,6 +2,10 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
+## Unreleased
+
+- An Apple Watch you allow with `/pager allow` can send prompts and start sessions too, once its app can. A watch has no Face ID, so its prompt key works only while the watch has a passcode and is unlocked on your wrist, and away from your network its prompts ride through its iPhone, signed by the watch. Nothing here trusts a watch until you allow it by name, and iPhones work as before. The wording in `/pager allow`, `/pager prompts` and `/pager projects` says so.
+
 ## 0.11.0 - 2026-12-30
 
 - `/pager status` now lists every setting: what it is now, what it is by default, and what that means, under the command that changes it or its key in `config.json`. A port or name edited in the file says it's waiting for a restart.

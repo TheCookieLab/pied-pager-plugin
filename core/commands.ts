@@ -639,7 +639,7 @@ export class PagerCommands {
 			const added = devices.filter(device => known.get(device.deviceId) !== device.pairedAt);
 			if (added.length > 0) {
 				// Only the device that used this panel's code is offered prompting: a companion (the Watch) pairs with a
-				// code its iPhone asked for, and never prompts.
+				// code its iPhone asked for, and its own app says what to run here if it's to prompt too.
 				const scanned = this.state.pairingCodeIsLive(code) ? undefined : [...added].sort((a, b) => a.pairedAt.localeCompare(b.pairedAt))[0];
 				stop();
 				const allowLabel = scanned && !scanned.prompts?.allowed ? deviceLabel(scanned, devices) : undefined;
@@ -1207,7 +1207,7 @@ export class PagerCommands {
 
 	/** The plain warning before anything lets a device prompt. */
 	private static readonly PROMPT_POWER =
-		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands, and it can start a new session in a folder you've worked in here (/pager projects). Each one needs Face ID on the phone, shows up in this terminal, and lands in /pager log.";
+		"A prompt from an allowed device can do whatever a prompt typed here can, including running commands, and it can start a new session in a folder you've worked in here (/pager projects). Each one needs Face ID on the phone (an Apple Watch has to be unlocked on your wrist), shows up in this terminal, and lands in /pager log.";
 
 	/** One line on prompts, for `/pager prompts`. */
 	private promptsLine(): string {
@@ -1256,7 +1256,7 @@ export class PagerCommands {
 			"Changed your mind? /pager disallow <name> for one device, /pager prompts off for all of them.",
 		];
 		if (waitingForKey.length > 0) {
-			lines.push("", `The first prompt from ${listNames(waitingForKey)} asks for Face ID and hands this computer its prompt key.`);
+			lines.push("", `The first prompt from ${listNames(waitingForKey)} hands this computer its prompt key, after Face ID (an Apple Watch: unlocked on your wrist).`);
 		}
 		ctx.ui.notify(lines.join("\n"), "info");
 	}
@@ -1346,9 +1346,9 @@ export class PagerCommands {
 	/** Who can start a session right now, in a sentence. */
 	private startLine(): string {
 		const allowed = this.allowedLabels();
-		if (allowed.length === 0) return "No device may start one yet: /pager allow <name> lets an iPhone send prompts and start sessions.";
+		if (allowed.length === 0) return "No device may start one yet: /pager allow <name> lets an iPhone or Apple Watch send prompts and start sessions.";
 		if (!this.state.promptsOn()) return `Prompts are off, so nothing starts until /pager prompts on.`;
-		return `${listNames(allowed)} can start one, with Face ID each time.`;
+		return `${listNames(allowed)} can start one, with Face ID each time (an Apple Watch: unlocked on your wrist).`;
 	}
 
 	/** Follow one task, stop following it, or say where it stands. */

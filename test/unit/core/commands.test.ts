@@ -185,7 +185,7 @@ describe("/pager", () => {
 		const allowed = ui.notes.pop()!.text;
 		expect(allowed).toContain("🎙️ iPhone can now send prompts to your sessions here (prompts are on for this computer now).");
 		expect(allowed).toContain("including running commands");
-		expect(allowed).toContain("The first prompt from iPhone asks for Face ID and hands this computer its prompt key.");
+		expect(allowed).toContain("The first prompt from iPhone hands this computer its prompt key, after Face ID (an Apple Watch: unlocked on your wrist).");
 		expect(state.promptsOn()).toBe(true);
 		await commands.run("devices", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("🎙️ can prompt");
@@ -260,14 +260,14 @@ describe("/pager", () => {
 		expect(listed).toMatch(new RegExp(`shop-api +${api} · Pi and Oh My Pi · used today\\n +site +${site} · Pi · used today`));
 		expect(listed).toContain("Your iPhone sees the names, never the paths.");
 		// Who can start one is said plainly, whatever the state.
-		expect(listed).toContain("No device may start one yet: /pager allow <name> lets an iPhone send prompts and start sessions.");
+		expect(listed).toContain("No device may start one yet: /pager allow <name> lets an iPhone or Apple Watch send prompts and start sessions.");
 		state.addDevice({ deviceId: "abcdef123456", name: "iPhone", publicKey: "k", pairedAt: new Date().toISOString() });
 		state.allowPrompts("iPhone", true);
 		await commands.run("projects", ui.ctx);
 		expect(ui.notes.pop()!.text).toContain("Prompts are off, so nothing starts until /pager prompts on.");
 		state.updateConfig({ prompts: true });
 		await commands.run("projects", ui.ctx);
-		expect(ui.notes.pop()!.text).toContain("iPhone can start one, with Face ID each time.");
+		expect(ui.notes.pop()!.text).toContain("iPhone can start one, with Face ID each time (an Apple Watch: unlocked on your wrist).");
 		expect(projectNames(state.home)).toEqual(["shop-api", "site"]);
 		expect(projectNames(undefined)).toEqual([]);
 
