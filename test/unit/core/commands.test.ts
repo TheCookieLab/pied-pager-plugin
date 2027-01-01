@@ -470,7 +470,7 @@ describe("/pager", () => {
 			{ deviceId: "d-1", name: "David's iPhone", publicKey: "", pairedAt: "2026-12-07T18:00:00Z" },
 			{ deviceId: "d-2", name: "Watch", publicKey: "", pairedAt: "2026-12-07T18:05:00Z" },
 		];
-		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "status", "devices", "unpair ", "allow ", "disallow ", "listen ", "prompts ", "summaries ", "push ", "update ", "reset ", "projects ", "follow ", "log", "help"]);
+		expect(pagerCompletions("", devices)!.map(item => item.value)).toEqual(["pair", "try", "status", "devices", "unpair ", "allow ", "disallow ", "listen ", "prompts ", "summaries ", "push ", "update ", "reset ", "projects ", "follow ", "sudo ", "log", "help"]);
 		expect(pagerCompletions("projects ", devices)!.map(item => item.value)).toEqual(["projects forget "]);
 		expect(pagerCompletions("projects forget ", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget shop-api", "projects forget Site"]);
 		expect(pagerCompletions("projects forget si", devices, [], ["shop-api", "Site"])!.map(item => item.value)).toEqual(["projects forget Site"]);
@@ -1035,7 +1035,7 @@ describe("/pager copy", () => {
 
 	test("lines the usage up so the descriptions form one column", () => {
 		const rows = PAGER_USAGE.split("\n").filter(line => line.startsWith("  /pager "));
-		expect(rows.length).toBe(17);
+		expect(rows.length).toBe(18);
 		const starts = rows.map(row => /^ {2}\/pager .*? {2,}(?=\S)/.exec(row)![0].length);
 		expect(new Set(starts).size).toBe(1);
 	});

@@ -129,6 +129,23 @@ export interface PermissionPrompt {
 export const PERMISSION_MAX_LINES = 40;
 export const PERMISSION_MAX_LINE_CHARS = 500;
 
+/**
+ * A sudo on this computer waiting for a signature (capability "sudo"). Everything but `message` is the
+ * plugin's word, which sudo doesn't take and a device shows as unverified.
+ */
+export interface SudoPrompt {
+	/** base64 of the exact bytes the module inside sudo wrote and the device signs. The device shows what they say. */
+	message: string;
+	/** First 32 hex digits of sha256(sudo key): the one whose signature sudo accepts. */
+	keyId: string;
+	/** When the request closes by itself: at most two minutes after sudo asked, and just before sudo stops waiting. */
+	expiresAt: string;
+	/** The agent's shell command that is running, when there is exactly one: at most 4,000 characters. */
+	step?: string;
+	/** `step` was cut. */
+	stepTruncated?: boolean;
+}
+
 export interface PendingRequest {
 	/** Stable across revisions. UUIDv7. */
 	requestId: string;
@@ -141,9 +158,14 @@ export interface PendingRequest {
 	 * Absent for a question. `permission`: the agent's approval prompt for a tool call, in `permission`;
 	 * `form` is then empty and the answer is `{"choice": "<id>"}`. Only devices that ask for approvals
 	 * (`?approvals=1`) are sent these.
+	 *
+	 * `sudo`: a sudo waiting for the iPhone, in `sudo`; `form` is empty here too. The answer is
+	 * `{"choice": "approve", "signature": "<base64>"}`, signed with the sudo key over `sudo.message`, or
+	 * `{"choice": "deny"}`. Only devices that ask for it (`?sudo=1`) are sent these.
 	 */
-	kind?: "permission";
+	kind?: "permission" | "sudo";
 	permission?: PermissionPrompt;
+	sudo?: SudoPrompt;
 	/**
 	 * True for the practice question `/pager try` sends: a question on the usual path that no agent asked and
 	 * no agent reads. A device says so, and keeps it out of its history. Left out of every other request.
@@ -208,9 +230,10 @@ export type Receipt =
 export type HostEvent =
 	/**
 	 * `sessions` is there when the host has the `sessions` capability, `prompting` (this device's own grant)
-	 * when it has `prompts`.
+	 * when it has `prompts`, `sudo` when it has `sudo` and the device asked with `?sudo=1`. `hostTime` is this
+	 * computer's clock in milliseconds: a sudo's time limit goes by it, whatever the device's own clock says.
 	 */
-	| { type: "snapshot"; host: HostInfo; requests: PendingRequest[]; sessions?: WireSession[]; prompting?: PromptingStatus }
+	| { type: "snapshot"; host: HostInfo; hostTime: number; requests: PendingRequest[]; sessions?: WireSession[]; prompting?: PromptingStatus; sudo?: SudoStatus }
 	/** What the host can do changed (an agent that passes approvals through opened or closed). Only to devices that asked for approvals. */
 	| { type: "host"; host: HostInfo }
 	| { type: "request"; request: PendingRequest }
@@ -221,6 +244,8 @@ export type HostEvent =
 	| { type: "session_closed"; sessionId: string }
 	/** This device's grant to prompt changed (`/pager allow`, `/pager prompts off`, a new prompt key). */
 	| { type: "prompting"; prompting: PromptingStatus }
+	/** Whether this device can approve sudo changed (setup, `/pager sudo off`, a new sudo key). Only to devices that asked with `?sudo=1`. */
+	| { type: "sudo"; sudo: SudoStatus }
 	| { type: "revoked" };
 
 // ---------------------------------------------------------------------------------------------
@@ -434,7 +459,8 @@ export interface HostInfo {
 	 * `previews` (`POST /v1/push-token` takes a `previewKey`), `fullTurns` (a cut turn can be asked for whole),
 	 * `launch` (it lists projects and a device allowed to prompt can start and end sessions), `models` (sessions
 	 * say which model they run on, and a device allowed to prompt can switch it), `approvals` (exactly when
-	 * `remoteApprovals` is true). Older hosts leave it out, so a device hides what they lack.
+	 * `remoteApprovals` is true), `sudo` (a Mac that can be set up for Remote Sudo). Older hosts leave it out, so a
+	 * device hides what they lack.
 	 */
 	capabilities?: string[];
 }
@@ -478,6 +504,8 @@ export interface PushTokenRequest {
 	relay?: string;
 	/** This app shows approval prompts, so page it for those too. Older apps leave it out. */
 	approvals?: boolean;
+	/** This app approves sudo, so page it for that too. Apps without it, or without Plus, leave it out. */
+	sudo?: boolean;
 	/** Also page this device when a run finishes. Left out means no: the app is too old to open that banner. */
 	finished?: boolean;
 	/**
@@ -596,6 +624,25 @@ export type StopReceipt =
 
 /** Longest prompt a device may send, in characters (UTF-16 code units, as both sides count them). */
 export const PROMPT_MAX = 8000;
+
+// ---------------------------------------------------------------------------------------------
+// Remote Sudo (capability "sudo")
+
+/** `POST /v1/sudo-key` body: the key that signs sudo approvals, used only after a fresh Face ID. */
+export interface SudoKeyRequest {
+	/** base64 x9.63 P-256 public key. */
+	publicKey: string;
+	/** Signature with that key over {@link sudoKeySigningString}: proves the device holds it. */
+	proof: string;
+}
+
+/** Where Remote Sudo stands for this device. */
+export interface SudoStatus {
+	/** The computer holds this device's sudo key. That alone approves nothing. */
+	registered: boolean;
+	/** Sudo on the computer accepts this device's key, and Remote Sudo is on. */
+	on: boolean;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Starting sessions (capability "launch")
@@ -818,6 +865,11 @@ export function answerSigningString(
 /** Proof that a device holds the prompt key it registers. */
 export function promptKeySigningString(hostId: string, deviceId: string, publicKey: string): string {
 	return `PP1-prompt-key\n${hostId}\n${deviceId}\n${publicKey}`;
+}
+
+/** Proof that a device holds the sudo key it registers. */
+export function sudoKeySigningString(hostId: string, deviceId: string, publicKey: string): string {
+	return `PP1-sudo-key\n${hostId}\n${deviceId}\n${publicKey}`;
 }
 
 /** What the prompt key signs: every field that matters, and the text by its hash. */

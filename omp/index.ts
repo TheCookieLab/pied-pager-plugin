@@ -10,6 +10,7 @@ import { askTimeoutMs } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { answeredOnMessage, approvalAnsweredMessage, pagerCompletions, projectNames, snagMessage, welcomeMessage } from "../core/commands";
 import { appendAudit } from "../core/prompts";
 import { startRuntime } from "../core/runtime";
+import { followSteps } from "../core/sudo";
 import type { Updater } from "../core/update";
 import { passApprovals, passesApprovals } from "./approvals";
 import { createAskTool } from "./ask";
@@ -30,7 +31,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 	// State and the bridge are async to create; tools and commands register synchronously and wait.
 	// The latest main-session context, for summary calls made after its event handler returned.
 	let latest: ExtensionContext | undefined;
-	const runtime = startRuntime({ harness: "omp", summarize: ompSummarizer(() => latest) });
+	const runtime = startRuntime({ harness: "omp", summarize: ompSummarizer(() => latest), notify: text => latest?.ui.notify(text, "info") });
 
 	let currentSession: string | undefined;
 	/** End the previous session's requests when the session changed (switch, branch, tree move, clear). */
@@ -127,4 +128,5 @@ export default function piedPager(pi: ExtensionAPI): void {
 	// After the handlers above, so they run first on each event.
 	trackFollow(pi, runtime);
 	trackSessions(pi, runtime, ctx => (latest = ctx));
+	followSteps(pi);
 }

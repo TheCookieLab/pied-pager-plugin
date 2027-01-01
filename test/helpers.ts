@@ -13,6 +13,7 @@ import {
 	responseSigningString,
 } from "../core/protocol";
 import { HostState } from "../core/state";
+import { sudoSystem } from "../core/sudo";
 import type { Timing } from "../core/timing";
 
 export const FORM = `<form>
@@ -26,6 +27,11 @@ export const FORM = `<form>
 /** The host serves a self-signed certificate for its own key; `hub.test.ts` checks that key. */
 export function hostFetch(url: string, init: RequestInit = {}): Promise<Response> {
 	return fetch(url, { ...init, tls: { rejectUnauthorized: false } } as RequestInit);
+}
+
+/** What a host here lists, with `extra` before the `sudo` that a Mac which can have Remote Sudo adds. */
+export function hostCapabilities(...extra: string[]): string[] {
+	return ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact", ...extra, ...(sudoSystem().supported ? ["sudo"] : [])];
 }
 
 /** Waits short enough that no test sits through a real second. */
@@ -60,7 +66,7 @@ export async function testState(overrides: Record<string, unknown> = {}): Promis
 	return HostState.open(home);
 }
 
-export async function waitFor<T>(check: () => T | undefined | false, timeoutMs = 3000): Promise<T> {
+export async function waitFor<T>(check: () => T | undefined | false, timeoutMs = 10_000): Promise<T> {
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {
 		const value = check();

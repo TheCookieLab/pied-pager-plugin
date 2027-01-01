@@ -17,7 +17,8 @@ import { promptPreview, readAudit } from "./prompts";
 import { PRACTICE_PROJECT, practiceAnsweredMessage, practiceQuestion, practiceUnansweredMessage, practiceWaitingLines, routeOf } from "./practice";
 import { checkApnsKey, describeFailure } from "./push";
 import type { RemoteAnswer, RequestBook } from "./requests";
-import { defaultSettings, deviceLabel, type HostState, type PairedDevice, RESTART_SETTINGS, type SettingKey, type Settings } from "./state";
+import { defaultSettings, deviceLabel, type HostState, matchDevices, type PairedDevice, RESTART_SETTINGS, type SettingKey, type Settings } from "./state";
+import { installedSudo, keyHex, SOCKET_PATH_MAX, sudoFingerprint, sudoSocketPath, sudoSystem } from "./sudo";
 import { type Timing, timing } from "./timing";
 import { isNewer, manualCommand, restartHint, UPDATE_MODES, type Updater, type UpdateMode } from "./update";
 
@@ -66,6 +67,7 @@ const COMMAND_GROUPS = [
 		commands: [
 			{ name: "projects", usage: "projects [forget]", description: "Folders your iPhone can start a session in" },
 			{ name: "follow", usage: "follow [off]", description: "Plus: keep at a task until its checks pass" },
+			{ name: "sudo", usage: "sudo [setup|off]", description: "Plus: approve sudo with Face ID (Mac only)" },
 			{ name: "log", usage: "log", description: "Recent prompts and approvals from devices" },
 		],
 	},
@@ -304,6 +306,13 @@ export function pagerCompletions(
 			{ value: "prompts on", label: "prompts on", description: "Allowed devices can send prompts to sessions here" },
 			{ value: "prompts off", label: "prompts off", description: "No prompts from any device, at once" },
 		].filter(item => item.label.slice(8).startsWith(prefix));
+	} else if (/^sudo\s+\S*$/.test(text)) {
+		const prefix = text.replace(/^sudo\s+/, "");
+		items = [
+			{ value: "sudo setup", label: "sudo setup", description: "Get the command that lets your iPhone approve sudo" },
+			{ value: "sudo off", label: "sudo off", description: "Stop asking the iPhone, at once" },
+			{ value: "sudo status", label: "sudo status", description: "Check where Remote Sudo stands" },
+		].filter(item => item.label.slice(5).startsWith(prefix));
 	} else if (/^summaries\s+\S*$/.test(text)) {
 		const prefix = text.replace(/^summaries\s+/, "");
 		items = [
@@ -346,7 +355,7 @@ export function pagerCompletions(
 	} else {
 		items = subcommands().filter(sub => sub.name.startsWith(text)).map(sub => ({
 			// A trailing space lets the next word's choices come up.
-			value: ["unpair", "push", "summaries", "allow", "disallow", "prompts", "projects", "listen", "update", "reset", "follow"].includes(sub.name) ? `${sub.name} ` : sub.name,
+			value: ["unpair", "push", "summaries", "allow", "disallow", "prompts", "projects", "listen", "update", "reset", "follow", "sudo"].includes(sub.name) ? `${sub.name} ` : sub.name,
 			label: sub.usage,
 			description: sub.description,
 		}));
@@ -455,6 +464,22 @@ export function approvalAnsweredMessage(choice: { label: string; role: string },
 	return choice.role === "deny" ? `📟 ${choice.label} on ${deviceName}. That one stays put.` : `📟 ${choice.label} on ${deviceName}. Off it goes!`;
 }
 
+/** The line a window shows once an iPhone answered a sudo of its agent's. */
+export function sudoAnsweredMessage(approved: boolean, deviceName: string): string {
+	return approved ? `🔐 Sudo approved on ${deviceName}. Off it goes!` : `🔐 Sudo denied on ${deviceName}. That one stays put.`;
+}
+
+/** `text` as one word of a shell command. */
+export function shellQuote(text: string): string {
+	return /^[A-Za-z0-9_./:@%+=,-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+/** `file` as one word of a shell command, from `~` when it's in the home folder, so the command stays short. */
+export function shellPath(file: string, home = os.homedir()): string {
+	const inside = home.length > 1 && file.startsWith(`${home}/`) ? file.slice(home.length + 1) : undefined;
+	return inside && shellQuote(inside) === inside ? `~/${inside}` : shellQuote(file);
+}
+
 /** What `/pager` says when a subcommand threw: the error, and a way forward. */
 export function snagMessage(error: unknown): string {
 	return `😵 /pager hit a snag: ${error instanceof Error ? error.message : String(error)}\nTry again, or run /pager help.`;
@@ -489,6 +514,9 @@ export class PagerCommands {
 
 	/** This computer's own addresses; tests stand in for them. */
 	addresses: () => string[] = ipv4Addresses;
+
+	/** The Mac Remote Sudo runs on; tests stand in for it. */
+	sudoSystem = sudoSystem();
 
 	async run(args: string, ctx: { ui: PagerUI; window?: PagerWindow }): Promise<void> {
 		const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
@@ -525,6 +553,8 @@ export class PagerCommands {
 				return this.projectList(rest, ctx);
 			case "follow":
 				return this.follow(rest[0], ctx);
+			case "sudo":
+				return this.sudo(rest, ctx);
 			case "log":
 				return this.log(ctx);
 			case "update":
@@ -789,8 +819,10 @@ export class PagerCommands {
 		// Their badge still counts this computer's open questions; nothing it sends reaches them now.
 		void this.bridge.releaseBadges(removed);
 		const pronoun = removed.length === 1 ? "It" : "They";
+		const trusted = installedSudo(this.sudoSystem.settingsFile, this.sudoSystem.uid)?.keys ?? [];
+		const sudo = removed.some(device => device.sudo && trusted.includes(keyHex(device.sudo.key)));
 		ctx.ui.notify(
-			`👋 Unpaired ${listNames(removed.map(device => device.name))}. ${pronoun} can no longer see or answer this computer's questions. Changed your mind? Pair again with /pager pair.`,
+			`👋 Unpaired ${listNames(removed.map(device => device.name))}. ${pronoun} can no longer see or answer this computer's questions. Changed your mind? Pair again with /pager pair.${sudo ? "\n\n🔐 Sudo on this Mac still trusts its key. Run /pager sudo off for the command that ends that." : ""}`,
 			"info",
 		);
 	}
@@ -1300,6 +1332,125 @@ export class PagerCommands {
 		);
 	}
 
+	/** `/pager sudo [setup|off|status]`: letting an iPhone approve the sudos agents run. */
+	private async sudo(args: string[], ctx: { ui: PagerUI }): Promise<void> {
+		const [sub = "status", ...rest] = args;
+		const choice = sub.toLowerCase();
+		if (!["setup", "on", "off", "status"].includes(choice)) {
+			ctx.ui.notify(`🤔 /pager sudo takes setup, off or status, not "${sub}".`, "warning");
+			return;
+		}
+		if (choice === "off") return this.sudoOff(ctx);
+		if (!this.sudoSystem.supported) {
+			ctx.ui.notify("🔐 Remote Sudo needs a Mac with macOS 14 or later. Here, sudo keeps asking for the password in the terminal.", "warning");
+			return;
+		}
+		if (choice === "status") return this.sudoStatus(ctx);
+		return this.sudoSetup(rest.join(" "), ctx);
+	}
+
+	/** Where Remote Sudo stands: what setup installed, whether it's ours, and which paired device holds the key. */
+	private async sudoState(): Promise<{ kind: "none" } | { kind: "installed"; device: PairedDevice } | { kind: "repair"; why: string }> {
+		const said = await this.sudoSystem.check();
+		if (said === "off") return { kind: "none" };
+		if (!said.startsWith("on ")) return { kind: "repair", why: said.replace(/^repair /, "") };
+		const installed = installedSudo(this.sudoSystem.settingsFile, this.sudoSystem.uid);
+		if (installed?.hostId !== this.state.config.hostId || installed.socket !== sudoSocketPath(this.state.home)) {
+			return { kind: "repair", why: "Sudo was set up for a different Pied Pager folder on this Mac." };
+		}
+		const device = this.state.devices().find(paired => paired.sudo && installed.keys.includes(keyHex(paired.sudo.key)));
+		return device ? { kind: "installed", device } : { kind: "repair", why: "The key sudo trusts belongs to no iPhone paired now. Remote Sudo was set up again on the iPhone, or the phone was unpaired." };
+	}
+
+	/** The devices that sent a sudo key, and so finished the iPhone's half of setup. */
+	private sudoPhones(): PairedDevice[] {
+		return this.state.devices().filter(device => device.sudo);
+	}
+
+	private static readonly SUDO_ON_PHONE = "On your iPhone, open Computers › Remote Sudo and tap Set up. Then run /pager sudo setup here.";
+
+	private async sudoStatus(ctx: { ui: PagerUI }): Promise<void> {
+		const state = await this.sudoState();
+		const on = this.state.sudoOn();
+		const say = (lines: string[], level: "info" | "warning" = "info") => ctx.ui.notify(lines.join("\n"), level);
+		if (state.kind === "repair") {
+			return say([`🔐 Remote Sudo needs repair: ${state.why}`, "", "Sudo asks for your password meanwhile. /pager sudo setup puts it right, and /pager sudo off removes it."], "warning");
+		}
+		if (state.kind === "installed") {
+			const { device } = state;
+			const name = deviceLabel(device, this.state.devices());
+			if (!on) return say([`🔐 Remote Sudo is paused: your iPhone isn't asked, and sudo wants your password. ${name}'s key is still installed.`, "", "/pager sudo setup starts it again. /pager sudo off shows how to remove it."]);
+			return say([
+				`🔐 Remote Sudo is on. When an agent's sudo needs you, ${name} asks for Face ID.`,
+				"",
+				...table([["Key", sudoFingerprint(device.sudo!.key)]]),
+				"",
+				"Your own sudo in a terminal still asks for your password. Turn this off with /pager sudo off.",
+			]);
+		}
+		if (!on) return say(["🔐 Remote Sudo is off. When an agent's command needs sudo, it stops at the password.", "", `Want to approve those with Face ID, from anywhere? ${PagerCommands.SUDO_ON_PHONE}`]);
+		if (this.sudoPhones().length === 0) return say([`🔐 Remote Sudo is waiting for your iPhone. ${PagerCommands.SUDO_ON_PHONE}`]);
+		say(["🔐 Remote Sudo is waiting for one command in Terminal. /pager sudo setup shows it."]);
+	}
+
+	/** Shows the setup command. Nothing here ever runs it: that takes the person and their password. */
+	private async sudoSetup(query: string, ctx: { ui: PagerUI }): Promise<void> {
+		const system = this.sudoSystem;
+		const phones = this.sudoPhones();
+		const label = (device: PairedDevice) => deviceLabel(device, this.state.devices());
+		const matches = query ? matchDevices(phones, query) : phones;
+		if (query && matches.length === 0) {
+			const have = phones.length > 0 ? ` Ready: ${listNames(phones.map(label))}.` : "";
+			ctx.ui.notify(`No device called "${query}" has set up Remote Sudo.${have} ${PagerCommands.SUDO_ON_PHONE}`, "warning");
+			return;
+		}
+		if (matches.length > 1) {
+			ctx.ui.notify(`🔐 ${count(matches.length, "device")} could approve sudo: ${listNames(matches.map(label))}. Pick one: /pager sudo setup ${label(matches[0]!)}, for example.`, "warning");
+			return;
+		}
+		const [device] = matches;
+		if (!device) {
+			this.state.updateConfig({ sudo: true });
+			ctx.ui.notify(this.state.devices().length > 0 ? `🔐 First, your iPhone. ${PagerCommands.SUDO_ON_PHONE}` : "🔐 First, pair your iPhone: /pager pair. Then open Computers › Remote Sudo on it and tap Set up.", "info");
+			return;
+		}
+		const state = await this.sudoState();
+		if (state.kind === "installed" && state.device.deviceId === device.deviceId) {
+			this.state.updateConfig({ sudo: true });
+			ctx.ui.notify(`🔐 Remote Sudo is on for ${label(device)}. When an agent's sudo needs you, it asks for Face ID there.`, "info");
+			return;
+		}
+		if (!system.hasModule()) {
+			ctx.ui.notify("🔐 This copy of Pied Pager comes without the signed sudo module, which only the npm package has. Install that one, then run /pager sudo setup again.", "warning");
+			return;
+		}
+		const socket = sudoSocketPath(this.state.home);
+		if (Buffer.byteLength(socket) > SOCKET_PATH_MAX) {
+			ctx.ui.notify(`🔐 ${this.state.home} is too long a path for sudo to reach. Set PIED_PAGER_HOME to a shorter folder, pair again, then run /pager sudo setup.`, "warning");
+			return;
+		}
+		this.state.updateConfig({ sudo: true });
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: the module's settings take none.
+		const hostName = this.state.config.hostName.replace(/[\u0000-\u001f\u007f]+/g, " ").trim() || "This Mac";
+		const command = this.sudoCommand("sudo-setup", ["install", "--host-id", this.state.config.hostId, "--host-name", hostName, "--socket", socket, "--key", keyHex(device.sudo!.key)]);
+		const copied = await system.copy(command);
+		ctx.ui.notify(
+			[
+				`🔐 One command, and ${label(device)} can approve sudo for your agents.`,
+				"",
+				"  1. Check that the iPhone shows this same code under Computers › Remote Sudo:",
+				`     ${sudoFingerprint(device.sudo!.key)}`,
+				`  2. Open Terminal, ${copied ? "paste (the command is on your clipboard)" : "copy the command below into it"}, and type your password:`,
+				"",
+				command,
+				"",
+				"It asks you to compare the code once more. It adds one line to /etc/pam.d/sudo_local and two files in /Library/PiedPager; no password is stored or sent.",
+				"⚠️  Whoever holds that iPhone's Face ID can then approve sudo here. /pager sudo off undoes it.",
+			].join("\n"),
+			"info",
+		);
+	}
+
 	/** `/pager projects` and `/pager projects forget <name>`: the folders a device can start a session in. */
 	private projectList(args: string[], ctx: { ui: PagerUI }): void {
 		const action = args[0]?.toLowerCase();
@@ -1338,6 +1489,43 @@ export class PagerCommands {
 				"",
 				`These are the folders an agent ran in here in the last 90 days. Your iPhone sees the names, never the paths. ${this.startLine()}`,
 				"Take one off the list: /pager projects forget <name>.",
+			].join("\n"),
+			"info",
+		);
+	}
+
+	/**
+	 * A command for the person to run, short enough that an agent's window shows it on one line: a window wraps a
+	 * long one, and copied from there it comes with line breaks that cut it off. So the words go in a file of
+	 * Pied Pager's own. That trusts nothing new: this plugin wrote the command either way, and before anything is
+	 * installed setup.sh shows the key's code to compare with the iPhone's.
+	 */
+	private sudoCommand(name: string, args: string[]): string {
+		const file = path.join(this.state.home, name);
+		const temp = `${file}.${process.pid}.tmp`;
+		const words = ["/bin/bash", this.sudoSystem.setupScript, ...args].map(shellQuote).join(" ");
+		fs.writeFileSync(temp, `# Written by /pager sudo, for you to run with sudo in Terminal.\nexec ${words}\n`, { mode: 0o600 });
+		fs.renameSync(temp, file);
+		return `sudo /bin/bash ${shellPath(file)}`;
+	}
+
+	private async sudoOff(ctx: { ui: PagerUI }): Promise<void> {
+		this.state.updateConfig({ sudo: false });
+		if (!this.sudoSystem.supported || (await this.sudoSystem.check()) === "off") {
+			ctx.ui.notify("🔐 Remote Sudo is off, and nothing of it is installed. Sudo asks for your password, as always.", "info");
+			return;
+		}
+		const command = this.sudoCommand("sudo-remove", ["remove"]);
+		const copied = await this.sudoSystem.copy(command);
+		ctx.ui.notify(
+			[
+				"🔐 Remote Sudo is off. Your iPhone won't be asked again, and sudo wants your password.",
+				"",
+				`To take it out of sudo as well, ${copied ? "paste this into Terminal (it's on your clipboard)" : "run this in Terminal"}:`,
+				"",
+				command,
+				"",
+				"Do that before uninstalling Pied Pager. Changed your mind? /pager sudo setup.",
 			].join("\n"),
 			"info",
 		);
@@ -1440,6 +1628,12 @@ export class PagerCommands {
 			too_many: "refused: five phone-started sessions are open",
 			not_launched: "refused: that session started here",
 		};
+		const sudoOutcome: Record<string, string> = {
+			approved: "approved",
+			denied: "denied",
+			expired: "nobody answered in time",
+			withdrawn: "sudo stopped waiting",
+		};
 		const agentName = { omp: "Oh My Pi", pi: "Pi" } as const;
 		const lines = entries.map(entry => {
 			const when = new Date(entry.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
@@ -1452,6 +1646,7 @@ export class PagerCommands {
 				return `  ${when}  ${entry.device}${where} · ${outcome[entry.outcome]}${entry.agent ? ` (${agentName[entry.agent]})` : ""}`;
 			}
 			if (entry.kind === "approval") return `  ${when}  ${entry.device}${where} · ${promptPreview(entry.tool ?? "a tool", 30)}: ${promptPreview(entry.choice ?? entry.outcome, 50)}`;
+			if (entry.kind === "sudo") return `  ${when}  ${entry.device || "No answer"}${where} · sudo: ${sudoOutcome[entry.outcome] ?? entry.outcome}`;
 			if (entry.kind === "model") {
 				// The model as the agent names it (`provider/id`), and the thinking level, when each was asked for.
 				const model = entry.model ? promptPreview(entry.model, 60) : "";
@@ -1670,6 +1865,6 @@ export class PagerCommands {
 }
 
 function describe(device: PairedDevice): [string, string] {
-	const push = (device.push ? " · 🔔 banners on" : "") + (device.prompts?.allowed ? " · 🎙️ can prompt" : "");
+	const push = (device.push ? " · 🔔 banners on" : "") + (device.prompts?.allowed ? " · 🎙️ can prompt" : "") + (device.sudo ? " · 🔐 has a sudo key" : "");
 	return [device.name, `${device.deviceId.slice(0, 8)} · paired ${sinceDay(device.pairedAt)}${push}`];
 }

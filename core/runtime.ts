@@ -2,7 +2,7 @@
  * Everything one agent process runs for Pied Pager, created once per extension instance: host state,
  * this process's request book, the bridge to the computer's hub, and `/pager`.
  */
-import { PagerCommands } from "./commands";
+import { PagerCommands, sudoAnsweredMessage } from "./commands";
 import { Follower } from "./follow";
 import { Bridge } from "./hub";
 import { TmuxHost } from "./launch";
@@ -11,6 +11,7 @@ import { appendAudit } from "./prompts";
 import { RequestBook } from "./requests";
 import { SessionStore, type Summarize, SessionTracker } from "./sessions";
 import { HostState } from "./state";
+import type { SudoResult } from "./sudo";
 import { type Harness, Updater } from "./update";
 
 export interface PagerRuntime {
@@ -31,6 +32,8 @@ export interface RuntimeOptions {
 	harness: Harness;
 	/** The small model call for summaries, when the harness has one right now. */
 	summarize?: (state: HostState) => Summarize | undefined;
+	/** Say something in this window's terminal. */
+	notify?: (text: string) => void;
 }
 
 export interface RuntimeHandle {
@@ -72,6 +75,11 @@ export function startRuntime(options: RuntimeOptions): RuntimeHandle {
 		// Where sessions a device starts live: the window that leads opens them, any window can list them.
 		const launcher = new TmuxHost(state);
 		const bridge = await Bridge.create(state, book, { sessions, launcher });
+		bridge.onSudo(({ outcome, device, sessionId, project }: SudoResult) => {
+			// That a sudo asked and how it ended, never what it would have run.
+			appendAudit(state.home, { at: new Date().toISOString(), kind: "sudo", deviceId: device?.deviceId ?? "", device: device?.name ?? "", sessionId, project, outcome });
+			if (device) options.notify?.(sudoAnsweredMessage(outcome === "approved", device.name));
+		});
 		const updater = new Updater({ harness: options.harness, home: state.home, mode: () => state.updatesMode() });
 		return { state, book, bridge, commands: new PagerCommands(state, book, bridge, {}, updater, follower, launcher), sessions, follower, updater };
 	})();

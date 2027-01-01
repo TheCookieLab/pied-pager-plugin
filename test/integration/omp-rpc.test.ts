@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { HostEvent, PendingRequest } from "../../core/protocol";
 import { HostState } from "../../core/state";
-import { type EventStream, freePort, hostFetch, TestDevice, tempHome, waitFor } from "../helpers";
+import { type EventStream, freePort, hostCapabilities, hostFetch, TestDevice, tempHome, waitFor } from "../helpers";
 import { FAUX_COMMAND } from "./omp-faux-model";
 
 const ROOT = path.resolve(import.meta.dir, "../..");
@@ -162,7 +162,7 @@ function closed(stream: EventStream, requestId: string) {
 describe("a real Oh My Pi asking before a shell command", () => {
 	test("approve it from the phone: the terminal's menu closes and the command runs", async () => {
 		const { omp, phone, baseUrl } = await OmpProcess.start("always-ask");
-		expect(omp.host).toMatchObject({ remoteApprovals: true, capabilities: ["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact", "approvals"] });
+		expect(omp.host).toMatchObject({ remoteApprovals: true, capabilities: hostCapabilities("approvals") });
 		const stream = await listen(phone, baseUrl);
 		omp.send({ id: "go", type: "prompt", message: "Run it" });
 

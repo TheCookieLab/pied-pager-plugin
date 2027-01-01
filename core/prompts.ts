@@ -57,12 +57,17 @@ export function promptingStatus(state: HostState, device: PairedDevice): Prompti
 	};
 }
 
-/** A prompt key the device proved it holds, or undefined. */
-export async function checkPromptKey(hostId: string, deviceId: string, body: unknown): Promise<string | undefined> {
+/** The key in a key registration, when the device proved it holds it. `message` is what the proof signs. */
+export async function provenKey(body: unknown, message: (publicKey: string) => string): Promise<string | undefined> {
 	if (!body || typeof body !== "object") return undefined;
 	const { publicKey, proof } = body as { publicKey?: unknown; proof?: unknown };
 	if (typeof publicKey !== "string" || typeof proof !== "string") return undefined;
-	return (await verify(publicKey, promptKeySigningString(hostId, deviceId, publicKey), proof)) ? publicKey : undefined;
+	return (await verify(publicKey, message(publicKey), proof)) ? publicKey : undefined;
+}
+
+/** A prompt key the device proved it holds, or undefined. */
+export function checkPromptKey(hostId: string, deviceId: string, body: unknown): Promise<string | undefined> {
+	return provenKey(body, publicKey => promptKeySigningString(hostId, deviceId, publicKey));
 }
 
 function isDelivery(value: unknown): value is PromptDelivery {
@@ -359,7 +364,7 @@ export interface AuditEntry {
 	 * A `reminder` is Follow through's own, so it names no device. A `launch` started a session; an `end` closed
 	 * one; a `model` switched its model or thinking level; a `compact` compacted its context.
 	 */
-	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end" | "model" | "compact";
+	kind: "prompt" | "stop" | "approval" | "reminder" | "launch" | "end" | "model" | "compact" | "sudo";
 	deviceId: string;
 	device: string;
 	/** "" for a `launch` that was refused, or whose window hasn't said which session it runs. */
@@ -369,7 +374,10 @@ export interface AuditEntry {
 	deliverAs?: PromptDelivery;
 	/** For a `launch`: the agent it asked for. */
 	agent?: AgentKind;
-	/** `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, `switched`, `compacted` (or `cancelled`), or why it was refused. */
+	/**
+	 * `started`, `queued`, `stopped`, `idle`, `starting`, `ended`, `switched`, `compacted` (or `cancelled`), or why it
+	 * was refused. For a sudo `approved`, `denied`, `expired` or `withdrawn`, the last two with no device; never the command.
+	 */
 	outcome: string;
 	/** The prompt's text, for prompts that reached a session. */
 	text?: string;

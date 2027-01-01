@@ -13,7 +13,7 @@ import { MissingDependencyError } from "./deps";
 import { agentProof, fromBase64, hostCertificate, keyFingerprint, normalizeCode, randomToken, sameSecret, sha256Hex, Signer, verify } from "./crypto";
 import { type LaunchHandoff, Launches, LaunchStore, type TerminalHost, TmuxHost } from "./launch";
 import { ProjectStore, wireProject } from "./projects";
-import { appendAudit, checkPromptKey, type GateResult, parseCompact, parseEnd, parseLaunch, parseModel, parsePrompt, parseStop, PromptGate, promptingStatus } from "./prompts";
+import { appendAudit, checkPromptKey, type GateResult, parseCompact, parseEnd, parseLaunch, parseModel, parsePrompt, parseStop, PromptGate, promptingStatus, provenKey } from "./prompts";
 import {
 	type AnswerSubmission,
 	type CompactReceipt,
@@ -44,6 +44,8 @@ import {
 	type SessionsResponse,
 	type StopReceipt,
 	type StopSubmission,
+	type SudoStatus,
+	sudoKeySigningString,
 	type TurnResponse,
 	type TurnsResponse,
 	type WireSession,
@@ -56,6 +58,21 @@ import { type DeviceModelChange, type DevicePrompt, type SessionFinish, SessionS
 import { PairingThrottle } from "./pairing";
 import { type AgentPeer, type Served, serveAgent, serveHttp } from "./serve";
 import type { HostConfig, HostState, PairedDevice } from "./state";
+import {
+	type InstalledSudo,
+	installedSudo,
+	keyHex,
+	type SudoAsk,
+	SudoDesk,
+	sudoKeyId,
+	SudoListener,
+	type SudoReply,
+	type SudoResult,
+	type SudoSystem,
+	sudoSocketPath,
+	sudoSystem,
+	type SudoWindow,
+} from "./sudo";
 import { DEFAULT_TIMING, type Timing, timing } from "./timing";
 
 /** Requests signed further than this from the host's clock are refused. */
@@ -95,13 +112,27 @@ export const APPROVALS_CAPABILITY = "approvals";
 /** A device that shows approval prompts says so with this query on `GET /v1/events` and `GET /v1/requests`. */
 export const APPROVALS_QUERY = "approvals";
 
-/** Whether a device may hear about `request`: approval prompts go only to apps that said they show them. */
-function shows(request: PendingRequest, approvals: boolean): boolean {
-	return approvals || request.kind !== "permission";
+/** On a Mac that can be set up for Remote Sudo. */
+export const SUDO_CAPABILITY = "sudo";
+/** A device that approves sudo says so with this query, on the same routes. */
+export const SUDO_QUERY = "sudo";
+
+/** Which kinds of request beyond questions an app said it shows. */
+interface Shown {
+	approvals: boolean;
+	sudo: boolean;
+}
+const EVERYTHING: Shown = { approvals: true, sudo: true };
+
+/** Whether an app may hear about `request`: anything but a question goes only to apps that said they show it. */
+function shows(request: PendingRequest, app: Shown): boolean {
+	if (request.kind === undefined) return true;
+	return request.kind === "permission" ? app.approvals : app.sudo;
 }
 
 function openCounts(requests: readonly PendingRequest[]): OpenCounts {
-	return { all: requests.length, questions: requests.filter(request => request.kind !== "permission").length };
+	const count = (kind: PendingRequest["kind"]) => requests.filter(request => request.kind === kind).length;
+	return { questions: count(undefined), approvals: count("permission"), sudo: count("sudo") };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -200,6 +231,10 @@ interface Owner {
 	/** Hand a checked prompt to one of its sessions; undefined when it didn't answer in time. */
 	prompt(sessionId: string, prompt: DevicePrompt): Promise<PromptReceipt | undefined>;
 	stop(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<StopReceipt | undefined>;
+	/** The process it runs as; unknown for a follower too old to say, whose sudos are then nobody's. */
+	pid?: number;
+	/** Ask for a sudo that one of its commands started. */
+	sudo: SudoWindow;
 	/** What one of its sessions runs on and could; undefined when it can't say (gone, or it didn't answer in time). */
 	models(sessionId: string): Promise<ModelsResponse | undefined>;
 	/** Hand a checked change of model to one of its sessions; undefined when it didn't answer in time. */
@@ -208,13 +243,13 @@ interface Owner {
 	compact(sessionId: string, device: { deviceId: string; deviceName: string }): Promise<CompactReceipt | undefined>;
 }
 
-interface StreamClient {
+interface StreamClient extends Shown {
 	deviceId: string;
 	requestTime: number;
 	/** The grant this device last heard about, as JSON. */
 	prompting?: string;
-	/** The app on the other end shows approval prompts (it asked for them when it opened the stream). */
-	approvals: boolean;
+	/** Where Remote Sudo stood when this device last heard, as JSON. */
+	sudoStatus?: string;
 	send(chunk: string): void;
 	close(): void;
 }
@@ -271,7 +306,13 @@ type AgentMessage =
 	| { type: "launch_collect"; id: number; launchId: string; sessionId: string }
 	| { type: "launch_handoff"; id: number; handoff: LaunchHandoff | null }
 	/** That window says whether its agent took the prompt. */
-	| { type: "launch_settled"; launchId: string; started: boolean };
+	| { type: "launch_settled"; launchId: string; started: boolean }
+	/** Which process a follower is, to find the window a sudo came from. Older leaders ignore it. */
+	| { type: "window"; pid: number }
+	/** The leader hands over a sudo that came from the follower's process, and takes it back when sudo stops waiting. */
+	| { type: "sudo"; id: number; ask: SudoAsk }
+	| { type: "sudo_end"; id: number }
+	| { type: "sudo_reply"; id: number; reply: SudoReply };
 
 interface AgentSocketData {
 	authed: boolean;
@@ -285,7 +326,10 @@ const NONCE = /^[A-Za-z0-9_-]{16,128}$/;
 const MODEL_SWITCH_TIMEOUT_MS = 8000;
 
 class RemoteOwner implements Owner {
+	pid?: number;
 	private nextId = 1;
+	/** Sudos the follower is asking about. */
+	private readonly sudos = new Map<number, (reply: SudoReply) => void>();
 	/** Calls waiting for the follower's reply; each settles with undefined when the follower goes. */
 	private readonly pending = new Map<number, (reply: unknown) => void>();
 	constructor(private readonly socket: AgentPeer<AgentSocketData>) {}
@@ -326,6 +370,21 @@ class RemoteOwner implements Owner {
 		return this.ask<StopReceipt>(id => ({ type: "stop", id, sessionId, deviceId: device.deviceId }), 5000);
 	}
 
+	readonly sudo: SudoWindow = (ask, reply) => {
+		const id = this.nextId++;
+		this.sudos.set(id, reply);
+		this.socket.send(JSON.stringify({ type: "sudo", id, ask } satisfies AgentMessage));
+		return () => {
+			if (this.sudos.delete(id)) this.socket.send(JSON.stringify({ type: "sudo_end", id } satisfies AgentMessage));
+		};
+	};
+
+	sudoReply(id: number, reply: SudoReply): void {
+		const waiting = this.sudos.get(id);
+		if (reply.state !== "asking") this.sudos.delete(id);
+		waiting?.(reply);
+	}
+
 	models(sessionId: string): Promise<ModelsResponse | undefined> {
 		return this.ask<ModelsResponse>(id => ({ type: "models", id, sessionId }), 4000);
 	}
@@ -348,6 +407,7 @@ class RemoteOwner implements Owner {
 			resolve(undefined);
 			this.pending.delete(id);
 		}
+		for (const id of [...this.sudos.keys()]) this.sudoReply(id, { state: "no" });
 	}
 }
 
@@ -388,6 +448,9 @@ export class Hub {
 	/** Owners whose agent passes its own approval prompts through, right now. */
 	private readonly approvalOwners = new Set<Owner>();
 	private stopped = false;
+	/** Where sudo's module connects, while Remote Sudo is on. */
+	private sudoListener?: SudoListener;
+	private openingSudo = false;
 	/** A device server that couldn't open (the port busy, the address gone) is tried again this often. */
 	private listenRetryMs = 10_000;
 	private lastBindAt = 0;
@@ -400,6 +463,7 @@ export class Hub {
 		pushSender: SenderFactory | undefined,
 		timing: Timing,
 		launcher: TerminalHost,
+		private readonly system: SudoSystem,
 	) {
 		// Read afresh: `/pager listen` in another window may have changed it since this one started.
 		this.listenSetting = state.listenSetting();
@@ -421,8 +485,15 @@ export class Hub {
 	}
 
 	/** Become the leader, or undefined when another process already is. */
-	static async tryLead(state: HostState, signer: Signer, pushSender: SenderFactory | undefined, timing: Timing, launcher: TerminalHost = new TmuxHost(state)): Promise<Hub | undefined> {
-		const hub = new Hub(state, signer, pushSender, timing, launcher);
+	static async tryLead(
+		state: HostState,
+		signer: Signer,
+		pushSender: SenderFactory | undefined,
+		timing: Timing,
+		launcher: TerminalHost = new TmuxHost(state),
+		system: SudoSystem = sudoSystem(),
+	): Promise<Hub | undefined> {
+		const hub = new Hub(state, signer, pushSender, timing, launcher, system);
 		try {
 			hub.agentServer = await serveAgent<AgentSocketData>({
 				hostname: "127.0.0.1",
@@ -437,13 +508,17 @@ export class Hub {
 			return undefined;
 		}
 		await hub.bindDevices(1);
+		await hub.followSudo();
 		hub.pinger = setInterval(() => hub.ping(), PING_MS);
 		hub.pinger.unref?.();
 		hub.pruner = setInterval(() => hub.pruneSessions(), PRUNE_MS);
 		hub.pruner.unref?.();
 		hub.orphanTimer = setTimeout(() => hub.endOrphans(), ORPHAN_GRACE_MS);
 		hub.orphanTimer.unref?.();
-		hub.grantChecker = setInterval(() => hub.checkGrants(), GRANT_CHECK_MS);
+		hub.grantChecker = setInterval(() => {
+			hub.checkGrants();
+			void hub.followSudo();
+		}, GRANT_CHECK_MS);
 		hub.grantChecker.unref?.();
 		hub.listenChecker = setInterval(() => void hub.checkListen(), timing.listenCheckMs);
 		hub.listenRetryMs = timing.listenCheckMs * 5;
@@ -549,6 +624,9 @@ export class Hub {
 		for (const client of this.clients) client.close();
 		this.clients.clear();
 		for (const server of this.deviceServers) server.stop();
+		// Before the agent port goes: closing removes the socket file, which the next leader is about to make.
+		this.sudoListener?.stop();
+		this.sudoListener = undefined;
 		this.agentServer?.stop();
 		this.deviceServers = [];
 		this.agentServer = undefined;
@@ -557,15 +635,14 @@ export class Hub {
 	/** Record a request's latest state from its owner and tell connected devices. */
 	update(request: PendingRequest, owner: Owner): void {
 		const wasOpen = this.mirror.has(request.requestId);
-		const approvalsOnly = request.kind === "permission";
 		if (request.state === "open") {
 			this.mirror.set(request.requestId, { request, owner });
-			this.broadcast({ type: "request", request }, approvalsOnly);
+			this.broadcast({ type: "request", request }, app => shows(request, app));
 			this.push.opened(request, this.counts(), !wasOpen);
 		} else {
 			this.mirror.delete(request.requestId);
 			this.rememberClosed(request.requestId, owner);
-			this.broadcast({ type: "closed", request }, approvalsOnly);
+			this.broadcast({ type: "closed", request }, app => shows(request, app));
 			if (wasOpen) this.push.closed(this.counts());
 		}
 	}
@@ -578,7 +655,7 @@ export class Hub {
 		const before = this.approvalOwners.size > 0;
 		if (on) this.approvalOwners.add(owner);
 		else this.approvalOwners.delete(owner);
-		if (this.approvalOwners.size > 0 !== before) this.broadcast({ type: "host", host: this.hostInfo() }, true);
+		if (this.approvalOwners.size > 0 !== before) this.broadcast({ type: "host", host: this.hostInfo() }, app => app.approvals);
 	}
 
 	/** How many requests are open, for badges. */
@@ -681,9 +758,9 @@ export class Hub {
 		this.setApprovals(owner, false);
 	}
 
-	/** Every open request; with `approvals` off, without the approval prompts an older app can't show. */
-	openRequests(approvals = true): PendingRequest[] {
-		return [...this.mirror.values()].map(entry => entry.request).filter(request => shows(request, approvals));
+	/** Every open request, or only those an app can show. */
+	openRequests(app: Shown = EVERYTHING): PendingRequest[] {
+		return [...this.mirror.values()].map(entry => entry.request).filter(request => shows(request, app));
 	}
 
 	hostInfo(): HostInfo {
@@ -694,8 +771,86 @@ export class Hub {
 			hostName: this.state.config.hostName,
 			hostPublicKey: this.signer.publicKey,
 			remoteApprovals: approvals,
-			capabilities: approvals ? [...CAPABILITIES, APPROVALS_CAPABILITY] : CAPABILITIES,
+			capabilities: [...CAPABILITIES, ...(approvals ? [APPROVALS_CAPABILITY] : []), ...(this.system.supported ? [SUDO_CAPABILITY] : [])],
 		};
+	}
+
+	// --- Remote Sudo ---
+
+	/**
+	 * Listen for sudo's module exactly while Remote Sudo is on, which any window may change. With nobody
+	 * listening the module finds nothing to connect to, and sudo asks for the password without a pause.
+	 */
+	async followSudo(): Promise<void> {
+		if (this.openingSudo || this.stopped) return;
+		const on = this.system.supported && this.state.sudoOn();
+		if (this.sudoListener && (!on || !this.sudoListener.listening)) {
+			this.sudoListener.stop();
+			this.sudoListener = undefined;
+		}
+		if (!on || this.sudoListener) return;
+		this.openingSudo = true;
+		try {
+			const listener = await SudoListener.open(sudoSocketPath(this.state.home), this.state.config.hostId, this.system, {
+				keyId: () => this.reachableSudoKey(),
+				window: pid => this.sudoWindow(pid),
+			});
+			if (this.stopped) listener.stop();
+			else this.sudoListener = listener;
+		} catch {
+			// `/pager sudo status` says why; the next check tries again.
+		} finally {
+			this.openingSudo = false;
+		}
+	}
+
+	/** What sudo was set up with, when that was for this computer's Pied Pager. */
+	private installedSudo(): InstalledSudo | undefined {
+		const installed = installedSudo(this.system.settingsFile, this.system.uid);
+		return installed?.hostId === this.state.config.hostId && installed.socket === sudoSocketPath(this.state.home) ? installed : undefined;
+	}
+
+	private sudoStatus(device: PairedDevice): SudoStatus {
+		const key = device.sudo?.key;
+		return { registered: key !== undefined, on: key !== undefined && this.state.sudoOn() && this.installedSudo()?.keys.includes(keyHex(key)) === true };
+	}
+
+	/** The key of a phone sudo accepts that is connected, or that a banner can reach. */
+	private reachableSudoKey(): string | undefined {
+		if (!this.state.sudoOn()) return undefined;
+		const ownKey = this.state.apns() !== undefined;
+		const phone = this.state.devices().find(device => {
+			const paged = device.push?.sudo === true && (ownKey || device.push.relay !== undefined);
+			const connected = [...this.clients].some(client => client.sudo && client.deviceId === device.deviceId);
+			return (paged || connected) && this.sudoStatus(device).on;
+		});
+		return phone && sudoKeyId(phone.sudo!.key);
+	}
+
+	/**
+	 * The window that runs as `pid`. A process can hold several (each Oh My Pi subagent loads the extension
+	 * for itself), so it's the one with a session on the list.
+	 */
+	private sudoWindow(pid: number): SudoWindow | undefined {
+		for (const { session, owner } of this.sessions.values()) if (owner?.pid === pid && session.state !== "ended") return owner.sudo;
+		return undefined;
+	}
+
+	/** The device registers the key it approves sudo with. Sudo accepts it only once setup ran in Terminal. */
+	private async sudoKey(body: string, device: PairedDevice, time: number): Promise<Response> {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			return this.respond({ error: "bad_request" }, time, 400);
+		}
+		const key = await provenKey(parsed, publicKey => sudoKeySigningString(this.state.config.hostId, device.deviceId, publicKey));
+		if (!key || fromBase64(key)?.length !== 65) return this.respond({ error: "bad_proof" }, time, 400);
+		this.state.setSudoKey(device.deviceId, key);
+		const updated = this.state.device(device.deviceId);
+		if (!updated) return this.respond({ error: "unpaired_device" }, time, 401);
+		this.checkGrants();
+		return this.respond(this.sudoStatus(updated) satisfies SudoStatus, time);
 	}
 
 	// --- Agent channel (followers) ---
@@ -742,6 +897,8 @@ export class Hub {
 		else if (message.type === "models_list") owner.settle(message.id, message.list ?? undefined);
 		else if (message.type === "session" && typeof message.session?.sessionId === "string") this.updateSession(message.session, owner);
 		else if (message.type === "finished" && typeof message.finish?.sessionId === "string") this.finished(message.finish);
+		else if (message.type === "window" && Number.isInteger(message.pid)) owner.pid = message.pid;
+		else if (message.type === "sudo_reply" && typeof message.reply?.state === "string") owner.sudoReply(message.id, message.reply);
 		else if (message.type === "launch_collect" && typeof message.launchId === "string" && typeof message.sessionId === "string") {
 			const handoff = this.launches.collect(message.launchId, message.sessionId) ?? null;
 			socket.send(JSON.stringify({ type: "launch_handoff", id: message.id, handoff } satisfies AgentMessage));
@@ -792,6 +949,7 @@ export class Hub {
 			"POST /v1/prompts",
 			"GET /v1/projects",
 			"POST /v1/sessions",
+			...(this.system.supported ? ["POST /v1/sudo-key"] : []),
 		];
 		const turnsOf = req.method === "GET" ? TURNS_ROUTE.exec(url.pathname) : null;
 		const turnOf = req.method === "GET" ? TURN_ROUTE.exec(url.pathname) : null;
@@ -812,9 +970,9 @@ export class Hub {
 			return this.respond({ error: "bad_signature" }, time, 401);
 		}
 
-		// An app that shows approval prompts asks for them; the query is signed with the rest of the path.
-		const approvals = url.searchParams.get(APPROVALS_QUERY) === "1";
-		if (route === "GET /v1/requests") return this.respond({ host: this.hostInfo(), requests: this.openRequests(approvals) }, time);
+		// An app that shows approval prompts or sudo asks for them; the query is signed with the rest of the path.
+		const app: Shown = { approvals: url.searchParams.get(APPROVALS_QUERY) === "1", sudo: url.searchParams.get(SUDO_QUERY) === "1" };
+		if (route === "GET /v1/requests") return this.respond({ host: this.hostInfo(), hostTime: Date.now(), requests: this.openRequests(app) }, time);
 		if (route === "GET /v1/sessions") return this.respond({ host: this.hostInfo(), sessions: this.listSessions() } satisfies SessionsResponse, time);
 		if (turnsOf) {
 			let sessionId: string;
@@ -840,12 +998,13 @@ export class Hub {
 		}
 		if (route === "GET /v1/events") {
 			keepOpen();
-			return this.events(device, requestTime, approvals);
+			return this.events(device, requestTime, app);
 		}
 		if (route === "POST /v1/pairing-codes") return this.respond(this.pairingOffer(), time);
 		if (route === "POST /v1/push-token") return this.pushToken(body, device, time);
 		if (route === "POST /v1/plus") return this.plus(body, device, time);
 		if (route === "POST /v1/prompt-key") return this.promptKey(body, device, time);
+		if (route === "POST /v1/sudo-key") return this.sudoKey(body, device, time);
 		if (route === "POST /v1/prompts") return this.prompt(body, device, time);
 		if (stopOf) return this.stopRun(stopOf[1]!, body, device, time);
 		if (route === "GET /v1/projects") return this.respond({ projects: this.projects.list().map(wireProject) } satisfies ProjectsResponse, time);
@@ -1088,11 +1247,17 @@ export class Hub {
 		return entry.owner.stop(submission.sessionId, { deviceId: device.deviceId, deviceName: device.name });
 	}
 
-	/** Tell each connected device when its grant to prompt changed, from whichever window changed it. */
+	/** Tell each connected device when its grant to prompt, or to approve sudo, changed, from whichever window changed it. */
 	checkGrants(): void {
 		for (const client of [...this.clients]) {
 			const device = this.state.device(client.deviceId);
 			if (!device) continue;
+			if (client.sudo && this.system.supported) {
+				const sudo = this.sudoStatus(device);
+				const now = JSON.stringify(sudo);
+				if (client.sudoStatus !== now) void this.sendEvent(client, { type: "sudo", sudo });
+				client.sudoStatus = now;
+			}
 			const prompting = promptingStatus(this.state, device);
 			const text = JSON.stringify(prompting);
 			if (client.prompting === undefined || client.prompting === text) {
@@ -1112,7 +1277,7 @@ export class Hub {
 		} catch {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
-		const { token, environment, topic, relay, approvals, finished, previewKey } = registration;
+		const { token, environment, topic, relay, approvals, sudo, finished, previewKey } = registration;
 		if (
 			(relay !== undefined && (typeof relay !== "string" || !RELAY_CREDENTIAL.test(relay))) ||
 			(previewKey !== undefined && (typeof previewKey !== "string" || !PREVIEW_KEY.test(previewKey))) ||
@@ -1126,7 +1291,7 @@ export class Hub {
 			return this.respond({ error: "bad_request" }, time, 400);
 		}
 		const push = token
-			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), ...(approvals === true ? { approvals: true } : {}), finished: finished === true, ...(previewKey ? { previewKey } : {}), updatedAt: new Date().toISOString() }
+			? { token: token.toLowerCase(), environment, topic, ...(relay ? { relay } : {}), ...(approvals === true ? { approvals: true } : {}), ...(sudo === true ? { sudo: true } : {}), finished: finished === true, ...(previewKey ? { previewKey } : {}), updatedAt: new Date().toISOString() }
 			: undefined;
 		const registered = this.state.setPush(device.deviceId, push) && push !== undefined;
 		const via = this.state.apns() ? "key" : push?.relay ? "relay" : null;
@@ -1213,7 +1378,7 @@ export class Hub {
 		return this.respond(receipt, time);
 	}
 
-	private events(device: PairedDevice, requestTime: number, approvals: boolean): Response {
+	private events(device: PairedDevice, requestTime: number, app: Shown): Response {
 		let client: StreamClient | undefined;
 		const stream = new ReadableStream<Uint8Array>({
 			start: controller => {
@@ -1222,7 +1387,7 @@ export class Hub {
 				client = {
 					deviceId: device.deviceId,
 					requestTime,
-					approvals,
+					...app,
 					send: chunk => {
 						if (!open) return;
 						try {
@@ -1243,7 +1408,9 @@ export class Hub {
 				this.clients.add(client);
 				const prompting = promptingStatus(this.state, device);
 				client.prompting = JSON.stringify(prompting);
-				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), requests: this.openRequests(approvals), sessions: this.listSessions(), prompting });
+				const sudo = app.sudo && this.system.supported ? this.sudoStatus(device) : undefined;
+				client.sudoStatus = sudo && JSON.stringify(sudo);
+				void this.sendEvent(client, { type: "snapshot", host: this.hostInfo(), hostTime: Date.now(), requests: this.openRequests(app), sessions: this.listSessions(), prompting, ...(sudo ? { sudo } : {}) });
 			},
 			cancel: () => client?.close(),
 		});
@@ -1262,11 +1429,11 @@ export class Hub {
 		client.send(`event: ${event.type}\ndata: ${JSON.stringify({ payload, signature })}\n\n`);
 	}
 
-	/** Tell every connected device; with `approvalsOnly`, only the apps that show approval prompts. */
-	private broadcast(event: HostEvent, approvalsOnly = false): void {
+	/** Tell every connected device, or only the apps `to` picks. */
+	private broadcast(event: HostEvent, to: (app: Shown) => boolean = () => true): void {
 		for (const client of [...this.clients]) {
 			if (this.revokeIfUnpaired(client)) continue;
-			if (approvalsOnly && !client.approvals) continue;
+			if (!to(client)) continue;
 			void this.sendEvent(client, event);
 		}
 	}
@@ -1297,6 +1464,8 @@ export interface BridgeOptions {
 	sessions?: SessionTracker;
 	/** Where sessions a device starts live; `tmux` unless a test stands in for it. */
 	launcher?: TerminalHost;
+	/** Tests stand in for the Mac Remote Sudo runs on. */
+	sudo?: Partial<SudoSystem>;
 }
 
 export type BridgeStatus =
@@ -1333,6 +1502,8 @@ export class Bridge {
 	private approvals = false;
 	/** Whether the leader this process follows relays approval prompts; older ones would show devices a blank card. */
 	private leaderApprovals = false;
+	/** Turns this window's sudos into requests. */
+	private readonly desk: SudoDesk;
 	/** Questions this process asked the leader it follows, waiting for their answers. */
 	private readonly asked = new Map<number, (reply: unknown) => void>();
 	private nextAsk = 1;
@@ -1345,7 +1516,9 @@ export class Bridge {
 		private readonly timing: Timing = DEFAULT_TIMING,
 		private readonly tracker?: SessionTracker,
 		private readonly launcher?: TerminalHost,
+		private readonly system: SudoSystem = sudoSystem(),
 	) {
+		this.desk = new SudoDesk(this.book, () => this.tracker?.sessions()[0]);
 		this.localOwner = {
 			submit: (submission, device) => this.book.submit(submission, device),
 			turns: async (sessionId, before) => this.tracker?.turns(sessionId, before),
@@ -1355,12 +1528,19 @@ export class Bridge {
 			models: async sessionId => this.tracker?.models(sessionId),
 			model: async (sessionId, change) => this.tracker?.setModel(sessionId, change),
 			compact: async (sessionId, device) => this.tracker?.compact(sessionId, device),
+			pid: this.system.pid,
+			sudo: this.desk.ask,
 		};
 	}
 
 	/** Tests pass a `pushSender` that stands in for APNs, and shorter waits. */
 	static async create(state: HostState, book: RequestBook, options: BridgeOptions = {}): Promise<Bridge> {
-		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing), options.sessions, options.launcher);
+		return new Bridge(state, book, await Signer.from(state.hostKey), options.pushSender, timing(options.timing), options.sessions, options.launcher, sudoSystem(options.sudo));
+	}
+
+	/** Called when a sudo from this window was answered, ran out of time or was withdrawn. */
+	onSudo(listener: (result: SudoResult) => void): void {
+		this.desk.onResult = listener;
 	}
 
 	/** The hub, while this process leads (tests read it). */
@@ -1465,6 +1645,7 @@ export class Bridge {
 	stop(): void {
 		this.stopped = true;
 		clearTimeout(this.retry);
+		this.desk.drop();
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.unsubscribeSessions?.();
@@ -1547,6 +1728,7 @@ export class Bridge {
 	/** Tell a (new) leader about everything this process owns: its session, open requests, and closed ones retries may still reach. */
 	private republish(): void {
 		this.announceApprovals();
+		if (!this.hub) this.leader?.send(JSON.stringify({ type: "window", pid: this.system.pid } satisfies AgentMessage));
 		for (const session of this.tracker?.sessions() ?? []) this.forwardSession(session);
 		for (const requestId of this.book.closedIds()) {
 			if (this.hub) this.hub.route(requestId, this.localOwner);
@@ -1560,7 +1742,7 @@ export class Bridge {
 		clearTimeout(this.retry);
 		let hub: Hub | undefined;
 		try {
-			hub = await Hub.tryLead(this.state, this.signer, this.pushSender, this.timing, this.launcher);
+			hub = await Hub.tryLead(this.state, this.signer, this.pushSender, this.timing, this.launcher, this.system);
 		} catch (error) {
 			if (!(error instanceof MissingDependencyError)) throw error;
 			this.startError = error.message;
@@ -1585,6 +1767,8 @@ export class Bridge {
 			const nonce = randomToken();
 			let leaderNonce: string | undefined;
 			let welcomed = false;
+			/** Sudos the leader asked this window about, each with what withdraws it. */
+			const sudos = new Map<number, () => void>();
 			socket.onopen = () => {
 				socket.send(JSON.stringify({ type: "hello", nonce } satisfies AgentMessage));
 				// A leader too old to prove itself gets no questions; status() names it.
@@ -1660,6 +1844,23 @@ export class Bridge {
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "stop_receipt", id: message.id, receipt } satisfies AgentMessage));
 					return;
 				}
+				if (message?.type === "sudo" && typeof message.ask?.message === "string" && typeof message.ask.keyId === "string") {
+					const { id, ask } = message;
+					let over = false;
+					const withdraw = this.desk.ask(ask, reply => {
+						if (reply.state !== "asking") {
+							over = true;
+							sudos.delete(id);
+						}
+						if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "sudo_reply", id, reply } satisfies AgentMessage));
+					});
+					if (!over) sudos.set(id, withdraw);
+					return;
+				}
+				if (message?.type === "sudo_end") {
+					sudos.get(message.id)?.();
+					return;
+				}
 				if (message?.type === "models" && typeof message.sessionId === "string") {
 					const list = this.tracker?.models(message.sessionId) ?? null;
 					if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "models_list", id: message.id, list } satisfies AgentMessage));
@@ -1690,6 +1891,8 @@ export class Bridge {
 				}
 			};
 			socket.onclose = () => {
+				// The sudos it asked about hung up with it.
+				for (const withdraw of [...sudos.values()]) withdraw();
 				if (this.socket === socket) {
 					this.socket = undefined;
 					this.leaderUrls = undefined;

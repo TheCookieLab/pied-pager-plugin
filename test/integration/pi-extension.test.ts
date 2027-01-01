@@ -37,6 +37,7 @@ test("the Pi extension registers ask and /pager, starts lazily, and shuts down c
 		expect([...commands.keys()]).toEqual(["pager"]);
 		expect([...handlers.keys()].sort()).toEqual([
 			"agent_before_settle",
+			"agent_end",
 			"agent_settled",
 			"agent_start",
 			"before_agent_start",

@@ -8,6 +8,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { answeredOnMessage, pagerCompletions, projectNames, snagMessage, welcomeMessage } from "../core/commands";
 import { type RuntimeHandle, startRuntime } from "../core/runtime";
+import { followSteps } from "../core/sudo";
 import type { Updater } from "../core/update";
 import { createAskTool } from "./ask";
 import { piWindow, registerFollowTool, trackFollow } from "./follow";
@@ -29,7 +30,7 @@ export default function piedPager(pi: ExtensionAPI): void {
 	let handle: RuntimeHandle | undefined;
 	// The latest session context, for summary calls made after its event handler returned.
 	let latest: ExtensionContext | undefined;
-	const runtime = () => (handle ??= startRuntime({ harness: "pi", summarize: piSummarizer(() => latest) }));
+	const runtime = () => (handle ??= startRuntime({ harness: "pi", summarize: piSummarizer(() => latest), notify: text => latest?.ui.notify(text, "info") }));
 
 	pi.registerTool(
 		createAskTool({
@@ -86,4 +87,5 @@ export default function piedPager(pi: ExtensionAPI): void {
 	// After the handlers above, so they run first on each event.
 	trackFollow(pi, runtime);
 	trackSessions(pi, runtime, ctx => (latest = ctx));
+	followSteps(pi);
 }

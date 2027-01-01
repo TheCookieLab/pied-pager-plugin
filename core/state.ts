@@ -50,6 +50,11 @@ export interface HostConfig {
 	 */
 	prompts: boolean;
 	/**
+	 * Sudo in an agent's step may ask the iPhone (`/pager sudo setup`). Off by default. Turning it on here is not
+	 * enough: sudo itself accepts nothing until the setup command ran in Terminal.
+	 */
+	sudo: boolean;
+	/**
 	 * Keeping the npm install current (`/pager update`): `auto` (default) installs new versions, `notify`
 	 * only says they exist, `off` never asks npm. A source checkout never updates itself.
 	 */
@@ -101,6 +106,8 @@ export interface PushRegistration {
 	 * an older app would open to nothing.
 	 */
 	approvals?: boolean;
+	/** The app on this device approves sudo; as with `approvals`, only those are paged for it and count it. */
+	sudo?: boolean;
 	/** The device wants a banner when a run finishes. Apps from before those never say so, and get none. */
 	finished?: boolean;
 	/**
@@ -119,6 +126,8 @@ export interface PairedDevice {
 	push?: PushRegistration;
 	/** Pairing again replaces the whole record, so it drops this too. */
 	prompts?: PromptGrant;
+	/** The key this device signs sudo approvals with. Sudo accepts it only once setup installed it. */
+	sudo?: { key: string; keyAt: string };
 	/** Plus is live on this device until then, as its app last said. */
 	plusUntil?: string;
 }
@@ -141,8 +150,11 @@ interface PairingOfferRecord {
 export const DEFAULT_PORT = 47474;
 export const DEFAULT_FINISH_BANNER_SECONDS = 30;
 
-/** The settings a person can change: every key of `config.json` but the computer's own id. */
-export type Settings = Omit<HostConfig, "hostId">;
+/**
+ * The settings a person can change: every key of `config.json` but the computer's own id, and `sudo`. That one
+ * follows what `/pager sudo` installed, so `/pager reset` must not turn it off and leave the rest behind.
+ */
+export type Settings = Omit<HostConfig, "hostId" | "sudo">;
 export type SettingKey = keyof Settings;
 
 /**
@@ -295,7 +307,7 @@ export class HostState {
 		// The first session to start picks the host id; any others started alongside adopt it.
 		const stored =
 			readJson<Partial<HostConfig>>(configFile) ?? createOnce<Partial<HostConfig>>(configFile, { hostId: uuidv7() }, readJson) ?? {};
-		const config: HostConfig = { hostId: stored.hostId ?? uuidv7(), ...settingsOf(stored) };
+		const config: HostConfig = { hostId: stored.hostId ?? uuidv7(), sudo: stored.sudo ?? false, ...settingsOf(stored) };
 		if (JSON.stringify(stored) !== JSON.stringify(config)) writeJson(configFile, config);
 
 		const keyFile = path.join(home, "host-key.json");
@@ -331,6 +343,11 @@ export class HostState {
 	/** Whether prompts from devices are on right now, re-read like {@link summariesOn}. */
 	promptsOn(): boolean {
 		return readJson<Partial<HostConfig>>(this.file("config.json"))?.prompts ?? this.config.prompts;
+	}
+
+	/** Whether Remote Sudo is on right now, re-read like {@link summariesOn}. */
+	sudoOn(): boolean {
+		return (readJson<Partial<HostConfig>>(this.file("config.json"))?.sudo ?? this.config.sudo) === true;
 	}
 
 	/** How long a run must last for a finish banner (0: never), re-read like {@link summariesOn}. */
@@ -400,7 +417,7 @@ export class HostState {
 	}
 
 	/** Change config settings for every window on this computer. */
-	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "listen" | "updates" | "pushPreview">>): void {
+	updateConfig(change: Partial<Pick<HostConfig, "summaries" | "summaryModel" | "prompts" | "sudo" | "listen" | "updates" | "pushPreview">>): void {
 		withLock(this.home, () => {
 			const file = this.file("config.json");
 			const stored = readJson<Partial<HostConfig>>(file) ?? {};
@@ -496,6 +513,16 @@ export class HostState {
 			};
 			if (replaced) delete prompts.allowed;
 			return { devices: devices.map(existing => (existing === device ? { ...device, prompts } : existing)), result: prompts };
+		});
+	}
+
+	/** Store the key a device signs sudo approvals with. Returns whether the device is paired. */
+	setSudoKey(deviceId: string, key: string): boolean {
+		return this.updateDevices(devices => {
+			const device = devices.find(existing => existing.deviceId === deviceId);
+			if (!device || device.sudo?.key === key) return { result: device !== undefined };
+			const sudo = { key, keyAt: new Date().toISOString() };
+			return { devices: devices.map(existing => (existing === device ? { ...device, sudo } : existing)), result: true };
 		});
 	}
 

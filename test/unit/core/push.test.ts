@@ -2,14 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { permissionPrompt } from "../../../core/permission";
 import { practiceQuestion } from "../../../core/practice";
-import { approvalAlert, badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, testMessage } from "../../../core/push";
+import { approvalAlert, badgeMessage, checkApnsKey, finishedMessage, providerToken, PushNotifier, questionAlert, questionMessage, RelayClient, relayRequest, sudoAlert, testMessage } from "../../../core/push";
 import { FORM, testState, waitFor } from "../../helpers";
 import { openPreview, PREVIEW_SEALED_LENGTH } from "../../../core/preview";
 import { CREDENTIALS, fakeSender, PREVIEW_KEY_B64, RELAY, request, stateWithDevice, TARGET, TOKEN } from "../../push-fixtures";
 
 const FAST = 10;
 /** That many requests open, none of them an approval prompt. */
-const open = (count: number) => ({ all: count, questions: count });
+const open = (count: number) => ({ questions: count, approvals: 0, sudo: 0 });
 const FINISH = { sessionId: "0190f2c4-0000-7000-8000-0000000000aa", project: "pied-pager", said: "Fixed the login bug." };
 const HOST = { hostId: "host", hostName: "Studio Mac" };
 const cleanup: (() => void)[] = [];
@@ -131,14 +131,14 @@ describe("approval banners", () => {
 		cleanup.push(() => notifier.stop());
 		const tokens = () => fake.sent.map(({ target, message }) => [target.token.slice(0, 1), message.payload.aps.badge]).sort();
 
-		notifier.opened(approval(), { all: 2, questions: 1 }, true);
+		notifier.opened(approval(), { questions: 1, approvals: 1, sudo: 0 }, true);
 		await waitFor(() => fake.sent.length === 1);
 		await Bun.sleep(20);
 		expect(tokens()).toEqual([["b", 2]]);
 
 		// A question pages both, each with the count its app can show.
 		fake.sent.length = 0;
-		notifier.opened(request(), { all: 3, questions: 2 }, true);
+		notifier.opened(request(), { questions: 2, approvals: 1, sudo: 0 }, true);
 		await waitFor(() => fake.sent.length === 2);
 		expect(tokens()).toEqual([
 			["a", 2],
@@ -146,7 +146,7 @@ describe("approval banners", () => {
 		]);
 
 		fake.sent.length = 0;
-		notifier.closed({ all: 1, questions: 0 });
+		notifier.closed({ questions: 0, approvals: 1, sudo: 0 });
 		await waitFor(() => fake.sent.length === 2);
 		expect(tokens()).toEqual([
 			["a", 0],
@@ -161,15 +161,35 @@ describe("approval banners", () => {
 		const notifier = new PushNotifier(state, fake.factory, Date.now, 60_000);
 		cleanup.push(() => notifier.stop());
 		notifier.closed(open(0));
-		notifier.opened(approval(), { all: 1, questions: 0 }, true);
+		notifier.opened(approval(), { questions: 0, approvals: 1, sudo: 0 }, true);
 		await waitFor(() => fake.sent.length === 1);
 		expect(fake.sent[0]!.message.payload.aps).toEqual({ badge: 0 });
 
 		// With nothing owed, an approval sends that device nothing at all.
 		fake.sent.length = 0;
-		notifier.opened(approval({ requestId: "0190f2c4-0000-7000-8000-00000000000b" }), { all: 2, questions: 0 }, true);
+		notifier.opened(approval({ requestId: "0190f2c4-0000-7000-8000-00000000000b" }), { questions: 0, approvals: 2, sudo: 0 }, true);
 		await Bun.sleep(20);
 		expect(fake.sent).toEqual([]);
+	});
+});
+
+describe("a sudo's banner", () => {
+	const message = Buffer.from("PP1-sudo rm -rf /private/data").toString("base64");
+	const sudo = (project = "pied-pager") =>
+		({ ...request({ origin: { hostId: "host", hostName: "Studio Mac", sessionId: "s1", project, subagent: false } }), kind: "sudo", sudo: { message, keyId: "k" } }) as ReturnType<typeof request>;
+
+	test("says who needs an OK, and never what would run, not even sealed", () => {
+		const asked = sudo();
+		const relayed = relayRequest({ ...questionMessage(asked, 1, true), hostId: "host" }, PREVIEW_KEY_B64);
+		const opened = openPreview(relayed.preview as string, PREVIEW_KEY_B64, { hostId: "host", kind: "question", id: asked.requestId });
+		expect(opened).toEqual(sudoAlert(asked));
+		expect(opened!.title).toBe("🔐 pied-pager needs an admin OK");
+		for (const secret of ["rm -rf", message]) expect(JSON.stringify([opened, relayed])).not.toContain(secret);
+	});
+
+	test("cuts a very long project name down, so its words still fit in a sealed preview", () => {
+		const relayed = relayRequest({ ...questionMessage(sudo("p".repeat(4000)), 1, true), hostId: "host" }, PREVIEW_KEY_B64);
+		expect(relayed.preview).toHaveLength(PREVIEW_SEALED_LENGTH);
 	});
 });
 

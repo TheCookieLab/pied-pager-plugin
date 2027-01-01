@@ -25,12 +25,15 @@ Each signed string starts with a domain tag, so a signature for one purpose neve
 | Answer | `PP1-answer\n{requestId}\n{revision}\n{idempotencyKey}\n{deviceId}\n{sha256hex(dataJson)}` |
 | Pairing proof | `PP1-pair\n{hostId}\n{code}\n{deviceId}` |
 | Prompt key proof | `PP1-prompt-key\n{hostId}\n{deviceId}\n{publicKey}` |
+| Sudo key proof | `PP1-sudo-key\n{hostId}\n{deviceId}\n{publicKey}` |
 | Prompt | `PP1-prompt\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{deliverAs}\n{issuedAt}\n{sha256hex(text)}` |
 | Stop | `PP1-stop\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 | Launch | `PP1-launch\n{projectId}\n{agent}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{sha256hex(text)}` |
 | End | `PP1-end\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
 | Model | `PP1-model\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}\n{provider}\n{modelId}\n{thinking}` |
 | Compact | `PP1-compact\n{sessionId}\n{idempotencyKey}\n{deviceId}\n{issuedAt}` |
+
+A sudo approval signs the module's own bytes instead, which start with `PP1-sudo\n` (see [Remote Sudo](#remote-sudo)).
 
 Signed device requests carry `X-PP-Device`, `X-PP-Time` (Unix ms, within 5 minutes of the host clock) and `X-PP-Signature`. Every response carries `X-PP-Host-Signature`, bound to the request's `X-PP-Time`, so a device can tell a fresh host answer from a replay.
 
@@ -60,8 +63,8 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | - | - | - |
 | `GET /v1/host` | none | `HostInfo` |
 | `POST /v1/pair` | code and proof | `{host: HostInfo, deviceId}` |
-| `GET /v1/requests[?approvals=1]` | signed | `{host, requests: PendingRequest[]}` (open ones; approval prompts only with `approvals=1`) |
-| `GET /v1/events[?approvals=1]` | signed | Server-sent events, below |
+| `GET /v1/requests[?approvals=1][&sudo=1]` | signed | `{host, hostTime, requests: PendingRequest[]}` (open ones; approval prompts only with `approvals=1`, sudos only with `sudo=1`) |
+| `GET /v1/events[?approvals=1][&sudo=1]` | signed | Server-sent events, below |
 | `POST /v1/answers` | signed | `Receipt` |
 | `POST /v1/pairing-codes` | signed | `PairingOffer`, a fresh one-time code for a companion device |
 | `POST /v1/push-token` | signed | `{registered, hostReady}`, below |
@@ -72,6 +75,7 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 | `POST /v1/prompt-key` | signed | `PromptingStatus`, below |
 | `POST /v1/prompts` | signed, plus the prompt key | `PromptReceipt`, below; `504 no_receipt` when the session's window didn't answer in time |
 | `POST /v1/sessions/{id}/stop` | signed, plus the prompt key | `StopReceipt`, below |
+| `POST /v1/sudo-key` | signed | `SudoStatus`, see [Remote Sudo](#remote-sudo); only on hosts with the `sudo` capability |
 | `GET /v1/projects` | signed | `{projects: WireProject[]}`, see [Starting a session](#starting-a-session) |
 | `POST /v1/sessions` | signed, plus the prompt key | `LaunchReceipt`, see [Starting a session](#starting-a-session) |
 | `POST /v1/sessions/{id}/end` | signed, plus the prompt key | `EndReceipt`, see [Starting a session](#starting-a-session) |
@@ -81,18 +85,19 @@ A code works once and expires after 10 minutes. A wrong code gets `403 bad_code`
 
 Errors are JSON `{error}`. They include `unpaired_device`, `bad_signature`, `clock_skew` (with `hostTime`), `bad_code`, `too_many_tries`, `bad_proof`, `bad_request`, `not_found` and `too_large` (bodies up to 256 KiB).
 
-`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
+`HostInfo` is `{protocol: 1, hostId, hostName, hostPublicKey, remoteApprovals, capabilities}`. `capabilities` lists what the host can do beyond questions: `["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact"]` (`practice`: its `/pager try` sends a practice question), plus `"approvals"` while an agent window on the computer passes its own approval prompts through (see [Approvals](#approvals)); `remoteApprovals` is true exactly then. A Mac with macOS 14 or later adds `"sudo"` (see [Remote Sudo](#remote-sudo)). Hosts before sessions leave `capabilities` out, and a device hides what a host lacks. The protocol stays at version 1 and grows only by addition, so apps and plugins of different ages keep working together.
 
 ### Events
 
 Each event is `event: <type>` with `data: {"payload": "<event JSON text>", "signature": "…"}`. The signature covers the payload text, bound to the stream request's `X-PP-Time`. The types are:
 
-- `snapshot` `{host, requests, sessions, prompting}`, sent first (`sessions` only from hosts with the `sessions` capability, `prompting`, this device's own `PromptingStatus`, only from hosts with `prompts`);
+- `snapshot` `{host, hostTime, requests, sessions, prompting, sudo}`, sent first (`hostTime` is the computer's clock in milliseconds, so a device whose own clock is off still counts down a sudo's two minutes right; hosts before 0.12.0 leave it out; `sessions` only from hosts with the `sessions` capability, `prompting`, this device's own `PromptingStatus`, only from hosts with `prompts`, `sudo`, its `SudoStatus`, only from hosts with `sudo` and on streams opened with `sudo=1`);
 - `request` `{request}`, when one opens or changes;
 - `closed` `{request}`, when one is answered, superseded, cancelled or its session ended;
 - `session` `{session}`, when a session is listed or changes, ending included. Status words alone change at most every 2 seconds per session;
 - `session_closed` `{sessionId}`, when an ended session's 30 days are up and it leaves the list;
 - `prompting` `{prompting}`, when this device's grant to prompt changed (within about 2 seconds of `/pager allow`, `/pager disallow` or `/pager prompts` in any window);
+- `sudo` `{sudo}`, when this device's `SudoStatus` changed. Sent only on streams opened with `sudo=1`;
 - `host` `{host}`, when what the host offers changed (the `approvals` capability coming or going). Sent only on streams opened with `approvals=1`;
 - `revoked`, after which the stream ends.
 
@@ -100,7 +105,7 @@ Comment pings (`: ping`) arrive every 15 seconds.
 
 ## Push
 
-A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, relay?, finished?, approvals?, previewKey?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, its push relay credential when it has one, and whether it wants a banner when a run finishes. An app that shows approval prompts adds `approvals: true`. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
+A device that may show notifications posts `POST /v1/push-token` with `{token, environment, topic, relay?, finished?, approvals?, sudo?, previewKey?}`: its APNs device token in hex, `development` (APNs sandbox, Xcode builds) or `production`, the app's bundle id, its push relay credential when it has one, and whether it wants a banner when a run finishes. An app that shows approval prompts adds `approvals: true`, and one that can approve sudo adds `sudo: true`. A device that leaves `finished` out (an app from before these banners) gets none, and anything but a boolean is refused with 400. A device posts again when its owner flips the switch. An empty `token` turns pushes off for that device. The answer says whether it was `registered` and whether the computer is `hostReady`, that is, has an APNs key from `/pager push setup`. Pairing again drops the token, so devices send it again after pairing and whenever their stream reconnects in a new launch.
 
 The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the key in `apns.json`:
 
@@ -110,6 +115,7 @@ The leader sends to APNs over HTTP/2 with an ES256 provider token signed by the 
 - A device whose token APNs reports gone (`410`, `BadDeviceToken`, `DeviceTokenNotForTopic`) is unregistered.
 - The practice question (`practice: true`, below) pages like a question, with a banner of its own: "🍵 A practice question for you", the computer it came from and "Tea or coffee?", whatever `pushPreview` says, since none of it is the user's. Through the relay it is a `question` like any other.
 - An approval prompt pages only devices registered with `approvals: true`, and only those count it on their badge. Its banner may name the project and the tool; the prompt's detail lines are never in a push. Through the relay it is a `question` like any other: a kind, a badge and opaque ids, with a sealed preview for a device that sent a preview key.
+- A sudo pages only devices registered with `sudo: true`, on the same terms. Its banner names the project and the computer and never the command, sealed or not.
 
 A run counts as finished when it settles after `finishBannerSeconds` or more (`config.json`, 30 by default, 0 for never), unless it was stopped from a device, the session is waiting on a question, or another run starts within 5 seconds. A run that continues by itself keeps its first start. A session that paged with a question in the last 5 seconds doesn't page again for finishing. Windows other than the leader hand their finishes to it over the agent socket.
 
@@ -143,7 +149,7 @@ A `PendingRequest` carries:
 
 Lifecycle:
 
-- One open question per session. A new `ask` supersedes the open one. (Approval prompts are requests of their own; see [Approvals](#approvals).)
+- One open question per session. A new `ask` supersedes the open one. (Approval prompts and sudos are requests of their own; see [Approvals](#approvals) and [Remote Sudo](#remote-sudo).)
 - A practice question never supersedes or continues anything, and a session's questions leave it alone. A second `/pager try` supersedes the first.
 - If the same session asks again within 15 minutes of a cancelled or interrupted ask, it continues that request. The same form keeps its revision, so a draft on the phone still fits. A changed form gets the next revision.
 - Answering in the terminal closes the request as `accepted` with `acceptedBy {kind: "local", timedOut}`. A device answer closes the terminal dialog, and the model gets the same result text the terminal answer would have produced (on OMP, exactly what OMP's own `ask` returns; on Pi, the same `User answers:` JSON shape).
@@ -307,3 +313,65 @@ A window that can do this adds `context` to its `ModelsResponse`: `{percent?}`, 
 - A compaction someone starts at the keyboard, and the ones an agent runs by itself, aren't reported: the session reads as it did.
 
 The window running the session says who did it in its terminal (`📟 iPhone is compacting this session.`), and every ask lands in `audit.jsonl` and `/pager log` as a `compact` entry with the device and how it ended (`compacted`, `cancelled`, `failed`) or why it was refused.
+
+## Remote Sudo
+
+Capability `sudo`. Remote Sudo lets sudo on a Mac accept an approval signed on an iPhone. A module that runs inside sudo writes what is to be signed and checks the signature ([below](#remote-sudos-module)); the plugin carries bytes between it and the phone. The plugin runs as the user, like the agent does, so sudo trusts nothing it says: a plugin that lies can waste an approval request, not approve one. In the apps this is the Admin Approval card: an iPhone approves, and an iPad or a Watch shows the command and can deny it.
+
+**The key.** An iPhone makes a P-256 key for this alone and uses it only after a fresh Face ID. It registers the key with `POST /v1/sudo-key` `{publicKey, proof}`, the proof signed with that key, and gets its `SudoStatus` `{registered, on}` back; a bad proof is `400 bad_proof`. Registering approves nothing. Sudo accepts a key only once the person has run the command that `/pager sudo setup` shows, in Terminal with their password, after comparing the key's fingerprint with the iPhone's. `on` says that this has happened for this device's key and that Remote Sudo wasn't turned off with `/pager sudo off`.
+
+**The request.** A waiting sudo is a `PendingRequest` with `kind: "sudo"`, an empty `form`, `{}` as `defaults`, and:
+
+`sudo {message, keyId, expiresAt, step?, stepTruncated?}`
+
+- `message` is the module's message as base64, byte for byte;
+- `keyId` is the first 32 hex digits of the SHA-256 of the key that should sign;
+- `expiresAt` is when the request closes by itself, at most two minutes after sudo asked;
+- `step` is the agent's shell command that is running, when exactly one is, cut at 4,000 characters (`stepTruncated`).
+
+A device shows what will run from `message` and nothing else. It refuses a message that it can't read to the last byte, whose host ID isn't this computer's or whose time is up; it still shows such a request, without a command, so that it can be denied. `step` and `origin` are the plugin's word, so a device marks them as unverified. The apps draw every argument in its own box and spell out what would hide: an empty argument, spaces at either end, control and invisible characters (`⟨U+202E⟩`), and bytes that aren't UTF-8 (`⟨byte FF⟩`).
+
+**The answer** goes through `POST /v1/answers` as for any request, with `dataJson` `{"choice": "approve", "signature": "<base64 r||s over the message bytes>"}` or `{"choice": "deny"}`. Any paired device may deny. An approval must come from the device that registered `keyId`, with a signature that verifies; otherwise it is `invalid_answer` and the request stays open. Sudo then checks the signature again for itself. A denial, a request that ran out or a phone that can't be reached leaves sudo to its password step.
+
+The plugin asks the phone only when all of this holds, and answers the module "no" at once when it doesn't:
+
+- Remote Sudo is on, and the message is for this computer's host ID and user;
+- a device whose key sudo accepts is connected with `sudo=1`, or registered for pushes with `sudo: true`;
+- an agent window with a listed session is among the parents of the process that called sudo. A sudo typed in a terminal is never sent to the phone;
+- that window has no other sudo open, and nobody denied two in a row there within the last two minutes.
+
+A sudo is never superseded or continued, and it closes as `cancelled` when sudo stops waiting or the session ends. Only devices that ask with `sudo=1` (part of the signed path) are sent these. How each one ended is added to `audit.jsonl` with the time, device, session and project. The command and the message are written nowhere, and are sent only to paired devices over the direct connection.
+
+## Remote Sudo's module
+
+The module in `sudo/` runs inside sudo, as root. This section is what it writes, and how it talks to the plugin.
+
+**The message.** The module writes it and the iPhone signs it (ECDSA P-256 with SHA-256, as raw `r||s`). It is the line `PP1-sudo` with its newline, then these fields in order, each a 4-byte big-endian length followed by that many bytes, and nothing after the last:
+
+1. a 32-byte random nonce
+2. host ID
+3. computer name
+4. numeric user ID
+5. user name
+6. PAM service, always `sudo`
+7. working directory
+8. issued, Unix ms
+9. expires, Unix ms (two minutes later)
+10. what the command would read from standard input: `null`, `terminal`, `pipe`, `file`, `socket` or `other`
+11. six fields for `PATH`, `SHELL`, `HOME`, `EDITOR`, `VISUAL` and `SUDO_EDITOR`, each `=` and the value, or empty when it isn't set
+12. how many arguments follow
+13. each argument sudo was started with, the first being sudo itself
+
+The arguments alone don't settle what runs. macOS's sudo looks up a bare command name in the caller's `PATH` and passes that on, `sudo -s` starts the caller's `SHELL`, and its default rules keep `HOME`, `EDITOR` and `VISUAL`. So an app must show these when they matter: say that a command without a full path is picked from folders the agent can change, show the shell that `-s` starts, and say when the command also reads input that isn't shown.
+
+The module doesn't ask at all when sudo runs under another name or from another place than `/usr/bin/sudo`, when one of the six variables is set twice, or when there is no `PATH`.
+
+Numbers are ASCII decimals. Arguments, the user name and the working directory are raw bytes and may not be valid UTF-8. A message is at most 16 KB; past that sudo asks for the password instead. The host ID, the name and the accepted keys come from `/Library/PiedPager/sudo.conf`, which only root can change. `test/sudo/messages.json` has examples every side is tested against.
+
+**The socket.** The module connects to the Unix socket named in its settings, which must belong to the user who ran sudo, and sends one frame: a 4-byte big-endian length, then a 4-byte process ID and the message. Every reply is 65 bytes, a status and 64 bytes that only `1` uses:
+
+- `2`: the phone is being asked. It must arrive within a second of sudo starting to ask, or sudo moves on.
+- then `1` and the signature, or `0` for no, within two minutes.
+- `0` as the first reply: not a request for the phone.
+
+The module checks the signature itself, over its own copy of the message. Anything else (no reply, a wrong or late signature, a closed socket) leaves sudo to its password step. It closes the socket when it stops waiting, including when the command that ran sudo is gone.

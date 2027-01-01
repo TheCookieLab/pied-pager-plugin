@@ -41,6 +41,7 @@ Want to send follow-up prompts from the iPhone as well? That's a separate, optio
 | `core/` | Everything that doesn't depend on the agent: the wire protocol, host keys and pairing, the request book that decides answers, the hub that serves devices, the session list and its summaries (`sessions.ts`, `transcript.ts`), push banners, `/pager`, and the race between the terminal and devices. Runs on Bun and on Node.js. |
 | `omp/` | The Oh My Pi adapter. It shadows OMP's own `ask` (the model sees exactly the same tool and gets the same result text), turns its HTML form into the wire form, and maps `/pager` onto OMP's UI. |
 | `pi/` | The Pi adapter. Pi has no `ask` of its own, so this adds one: a short list of questions, each a pick from options (with a recommendation) or a typed answer. In the terminal it uses Pi's own dialogs. |
+| `sudo/` | Remote Sudo's module (C, runs as root inside sudo), its build script and its setup script. |
 
 A new agent needs only a new adapter: turn its question into a `Question` (`core/question.ts`), run its terminal dialog through `raceAsk` (`core/ask.ts`), feed its run events to the `SessionTracker` with a small-model call for summaries (see `omp/sessions.ts`), and give `/pager` a `PagerUI`. Devices need no change.
 
@@ -111,7 +112,8 @@ If the dependencies are missing, `/pager` says so and names the command that fix
 | `/pager reset` | Puts settings back to their defaults. It lists what would change and asks first; `/pager reset <setting>` does just one, and `/pager reset all` does all of them without asking. Paired devices stay paired, and the ones you allowed stay allowed ([more](#settings)). |
 | `/pager projects` | Lists the folders your iPhone can start a session in: every folder an agent ran in here in the last 90 days ([more](#start-a-session-from-your-iphone)). `/pager projects forget <name>` takes one off the list. |
 | `/pager follow` | Plus: sees one task through until its checks pass ([more](#follow-through)). `off` ends it. |
-| `/pager log` | The last prompts that came from your devices, the sessions they started, ended or compacted, the models they switched, any that were refused, the approvals answered from a device, and each time Follow through sent the agent back. |
+| `/pager sudo` | Plus, on a Mac: lets your iPhone approve an agent's sudo with Face ID ([more](#remote-sudo)). `setup` shows the one command to run, `off` stops it. |
+| `/pager log` | The last prompts that came from your devices, the sessions they started, ended or compacted, the models they switched, any that were refused, the approvals and sudos answered from a device, and each time Follow through sent the agent back. |
 | `/pager help` | Lists all of the above by what you're doing, with the version you're running. Esc or `/pager close` puts it away, like the status. A near miss (`/pager stauts`) is told what it probably meant. |
 
 Type `/pager ` to see these subcommands, and pick one with Tab. After `/pager unpair `, `allow ` or `disallow `, Tab offers your paired devices; after `/pager projects forget `, the folders on the list; after `/pager listen `, the choices and this computer's addresses; after `/pager reset `, the settings. The first window you open after installing says where to begin (`/pager pair`), once. `/pager` on its own runs `status`, which looks like this:
@@ -162,6 +164,47 @@ Pied Pager only mirrors. It never adds a prompt, never hides one, and keeps no l
 - The prompt's text goes straight to your paired devices, never through Pied Pager's relay; a banner says only that something is waiting, or names the project and the tool (with your own APNs key, or [sealed](#push-banners) for the App Store app).
 - Each approval answered from a device lands in `/pager log` and `audit.jsonl`: the tool and the choice, never the command.
 - Answering approvals in the app is part of Pied Pager Plus. Without it the prompt simply stays in your terminal.
+
+### Remote Sudo
+
+When a command your agent runs stops at sudo, your iPhone shows that exact command, and Face ID lets it through. No password is stored or sent: your iPhone signs the command, and sudo checks the signature itself. Needs a Mac with macOS 14 or later, an iPhone with Face ID or Touch ID, and Pied Pager Plus.
+
+**Turn it on**
+
+1. On your iPhone, open **Computers › Remote Sudo** and tap **Set up**. That makes a key that never leaves the iPhone, and shows its code.
+2. Run `/pager sudo setup` in an agent window here. It shows one short command; paste it into Terminal and type your password. (The details, such as the iPhone's key, are in `sudo-setup` in Pied Pager's folder, which the command runs.)
+3. The command shows a code too. Type `yes` only if it's the one on your iPhone.
+
+**What to know**
+
+- It covers sudo your agent runs. Your own sudo in a terminal asks for your password, as always.
+- Read before you approve. The card shows every argument, who it runs as and the folder. It says so when part of what will run isn't shown, such as a script's contents.
+- One approval may cover other sudo commands in the same step for about 5 minutes. That's sudo's own memory, and Pied Pager leaves it as you have it.
+- You get two minutes. Deny, or don't answer, and sudo fails for the agent just as it does without Pied Pager. After two denials in a row, the iPhone isn't asked for two minutes.
+- Pied Pager adds no prompts and keeps no list of commands. What sudo lets through, `sudo -n` included, never reaches your iPhone.
+- The command goes straight to your iPhone, never through Pied Pager's relay. `/pager log` keeps when, which device and how it ended, never the command.
+- Setting up Face ID again erases the key. Do the three steps once more.
+
+**What it changes on your Mac:** one line in `/etc/pam.d/sudo_local`, Apple's place for additions to sudo, and a folder, `/Library/PiedPager`, with the module sudo loads and its settings. Only root can change them, setup checks that the module is signed by us, and if sudo doesn't work afterwards it puts everything back. The source is in [`sudo/`](sudo), and [docs/protocol.md](docs/protocol.md#remote-sudo) says exactly what is signed.
+
+**Turn it off:** `/pager sudo off` stops asking your iPhone at once, and shows the command that removes the line and the folder. Run that command before you uninstall Pied Pager.
+
+<details>
+<summary>If sudo itself stops working</summary>
+
+Sudo says `unable to initialize PAM` when that line names a module that's gone, for example after someone deleted `/Library/PiedPager` by hand. Take the line out, and sudo asks for your password again. This asks for an administrator's password in a window, without using sudo:
+
+```bash
+osascript -e "do shell script \"sed -i '' '/# pied-pager/d' /private/etc/pam.d/sudo_local\" with administrator privileges"
+```
+
+If that doesn't work either, start the Mac in Recovery, unlock the disk in Disk Utility if it asks, open **Utilities › Terminal** and run:
+
+```bash
+sed -i '' '/# pied-pager/d' /Volumes/*/private/etc/pam.d/sudo_local
+```
+
+</details>
 
 ### Sessions on your phone
 
@@ -276,7 +319,7 @@ The rest are keys you edit in `config.json`:
 
 A window reads most of these each time it needs them. The name, the port and `answerWindowSeconds` are the exceptions: a window keeps the ones it started with, and `/pager status` says so until you restart it.
 
-`/pager reset` puts settings back to their defaults. On its own it lists what would change and what that means (a device can't prompt while prompts are off; devices paired on another port have to pair again), then asks. `/pager reset <setting>` does one, by the name in the tables above, and `/pager reset all` does every one without asking. Paired devices, the ones you allowed, your APNs key and the folder list are not settings, and stay. The name is left alone too unless you ask for it (`/pager reset hostName`): it was the computer's name on the day Pied Pager first ran, and that can drift with the network.
+`/pager reset` puts settings back to their defaults. On its own it lists what would change and what that means (a device can't prompt while prompts are off; devices paired on another port have to pair again), then asks. `/pager reset <setting>` does one, by the name in the tables above, and `/pager reset all` does every one without asking. Paired devices, the ones you allowed, your APNs key, the folder list and Remote Sudo (`/pager sudo off` ends that) are not settings, and stay. The name is left alone too unless you ask for it (`/pager reset hostName`): it was the computer's name on the day Pied Pager first ran, and that can drift with the network.
 
 ## When something's off
 
@@ -290,6 +333,8 @@ A window reads most of these each time it needs them. The name, the port and `an
 | The phone pairs but never gets questions | Run `/pager try`: it sends a practice question and, if no answer comes back, says what to check. Is the phone on Tailscale (or the same network)? Is the window that served it still open? Another window takes over when it closes. |
 | The practice question shows in the app, but no banner rang | Banners need notifications allowed in the app (Computers › Notifications), and, with the app closed, Pied Pager Plus or its free preview. The open app shows every question for free. |
 | It works at home but not when you're out | Your home network stops at the door. Turn Tailscale on on this computer and the phone, run `/pager listen tailscale`, then `/pager try` with the phone on cellular. Pied Pager never switches networks for you. |
+| 🔐 Remote Sudo needs repair | `/pager sudo` says what's wrong. `/pager sudo setup` shows the command that puts it right. |
+| `sudo: unable to initialize PAM` | See "If sudo itself stops working" under [Remote Sudo](#remote-sudo). |
 | 📟 pager off, in the status bar | Pied Pager couldn't start. `/pager status` says why. Questions still work in the terminal. |
 
 ## Push banners
@@ -362,7 +407,7 @@ Releases reach npm in one of two ways, gated by the same checks as every change:
 
 `plugin/scripts/publish.sh --dry-run` does every check and an `npm publish --dry-run`, and tags nothing.
 
-The package holds only `core/`, `docs/`, `omp/`, `pi/`, this README, the changelog and the licence. Both harnesses run the TypeScript as it is, so there's no build step. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.
+The package holds only `core/`, `docs/`, `omp/`, `pi/`, `sudo/`, this README, the changelog and the licence. Both harnesses run the TypeScript as it is, so there's no build step, with one exception: Remote Sudo's module, `sudo/pam_piedpager.so`. It is built and signed on a Mac with `sudo/build.sh` and committed, so a release can run anywhere. After a change to its source, run that again and commit both files it makes; a release stops when they don't match. The harness SDKs and `typebox` are optional peer dependencies: each agent supplies its own copy, so installs don't pull a second Oh My Pi or Pi.
 
 ## How this repository works
 

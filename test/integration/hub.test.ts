@@ -116,7 +116,10 @@ describe("hub", () => {
 
 		const stream = await device.stream(base);
 		cleanup.push(() => stream.close());
-		await stream.next("snapshot");
+		// The computer's own clock comes along, on the stream and on a single look: a sudo's time limit goes by it.
+		const snapshot = await stream.next("snapshot");
+		if (snapshot.type !== "snapshot") throw new Error("expected a snapshot");
+		expect(Math.abs(snapshot.hostTime - Date.now())).toBeLessThan(30_000);
 		const request = leader.ask("s1");
 		const event = await stream.next("request");
 		expect(event).toMatchObject({ type: "request", request: { requestId: request.requestId, origin: { project: "proj" } } });
@@ -124,6 +127,7 @@ describe("hub", () => {
 		const list = await device.call(base, "GET", "/v1/requests");
 		expect(list.status).toBe(200);
 		expect(list.signed).toBe(true);
+		expect(Math.abs(list.body.hostTime - Date.now())).toBeLessThan(30_000);
 		expect(list.body.requests).toHaveLength(1);
 
 		const receipt = await device.answer(base, request.requestId, 1, { db: "sqlite" }, "answer-key");

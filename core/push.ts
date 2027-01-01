@@ -394,11 +394,25 @@ export function approvalAlert(request: PendingRequest, preview: boolean): ApnsAl
 	return { title: `✋ ${project} is waiting for your OK`, subtitle, body };
 }
 
+/** The banner for a sudo. What it would run is read only in the app, over the direct connection. */
+export function sudoAlert(request: PendingRequest): ApnsAlert {
+	return {
+		title: `🔐 ${clipName(request.origin.project) || "Your agent"} needs an admin OK`,
+		subtitle: where(request),
+		body: "Open it on your iPhone to see exactly what would run. It waits two minutes.",
+	};
+}
+
+function alertFor(request: PendingRequest, preview: boolean): ApnsAlert {
+	if (request.kind === "sudo") return sudoAlert(request);
+	return request.kind === "permission" ? approvalAlert(request, preview) : questionAlert(request, preview);
+}
+
 export function questionMessage(request: PendingRequest, badge: number, preview: boolean): ApnsMessage {
 	return {
 		payload: {
 			aps: {
-				alert: request.kind === "permission" ? approvalAlert(request, preview) : questionAlert(request, preview),
+				alert: alertFor(request, preview),
 				badge,
 				sound: "default",
 				"thread-id": request.origin.sessionId,
@@ -474,26 +488,29 @@ export interface DeliveryReport {
 	result: PushResult;
 }
 
-/** How many requests are open: all of them, and the ones every version of the app can show. */
+/** How many requests of each kind are open. Every app shows questions; the other kinds only some do. */
 export interface OpenCounts {
-	all: number;
-	/** Without the agent's approval prompts, which only newer apps show. */
 	questions: number;
+	/** The agent's own approval prompts. */
+	approvals: number;
+	/** Sudos waiting for the iPhone. */
+	sudo: number;
 }
 
-/** Whether the app on `device` said it shows approval prompts when it registered for pushes. */
-function showsApprovals(device: PairedDevice): boolean {
-	return device.push?.approvals === true;
+/** Whether the app on `device` said it shows requests of this kind when it registered for pushes. */
+function showsKind(device: PairedDevice, kind: PendingRequest["kind"]): boolean {
+	if (kind === undefined) return true;
+	return (kind === "permission" ? device.push?.approvals : device.push?.sudo) === true;
 }
 
 function badgeFor(device: PairedDevice, open: OpenCounts): number {
-	return showsApprovals(device) ? open.all : open.questions;
+	return open.questions + (showsKind(device, "permission") ? open.approvals : 0) + (showsKind(device, "sudo") ? open.sudo : 0);
 }
 
 /**
  * Runs in the process that leads the hub. A new question pages every device that registered for
  * pushes, with the badge set to the requests still open; when one closes, the badge follows quietly.
- * An approval prompt pages, and counts for, only the devices whose app shows them.
+ * An approval prompt or a sudo pages, and counts for, only the devices whose app shows those.
  * A run that finished pages the devices that asked for finishes.
  */
 export class PushNotifier {
@@ -526,11 +543,10 @@ export class PushNotifier {
 		const badgeWaiting = this.badgeTimer !== undefined;
 		clearTimeout(this.badgeTimer);
 		this.badgeTimer = undefined;
-		const approval = request.kind === "permission";
 		const preview = this.state.pushPreview();
 		void this.deliver(device => {
-			if (!approval || showsApprovals(device)) return questionMessage(request, badgeFor(device, open), preview);
-			// No page for a device that can't show the prompt, but the badge update it was owed still goes.
+			if (showsKind(device, request.kind)) return questionMessage(request, badgeFor(device, open), preview);
+			// No page for a device that can't show the request, but the badge update it was owed still goes.
 			return badgeWaiting ? badgeMessage(badgeFor(device, open)) : undefined;
 		});
 	}

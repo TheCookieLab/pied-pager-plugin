@@ -5,6 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { canonicalJson, type FormData, type FormSchema } from "./protocol";
+import type { PairedDevice } from "./state";
 
 export type AnswerCheck = { ok: true; data: FormData } | { ok: false; errors: Record<string, string> };
 
@@ -17,9 +18,9 @@ export interface Question {
 	fingerprint: string;
 	/**
 	 * Check a device's answer the way the terminal dialog would have constrained it. Returns the data
-	 * the harness's own dialog would have submitted.
+	 * the harness's own dialog would have submitted. `device` sent it, for a request that needs a certain one.
 	 */
-	check(raw: unknown): AnswerCheck;
+	check(raw: unknown, device?: PairedDevice): AnswerCheck;
 }
 
 /** The fingerprint of a schema plus whatever else makes two questions differ (hidden inputs, …). */

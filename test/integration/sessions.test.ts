@@ -6,7 +6,7 @@ import { RequestBook } from "../../core/requests";
 import { SessionStore, SessionTracker } from "../../core/sessions";
 import { HostState } from "../../core/state";
 import type { TranscriptEntry } from "../../core/transcript";
-import { FAST_TIMING, FORM, TestDevice, testState, waitFor } from "../helpers";
+import { FAST_TIMING, FORM, hostCapabilities, TestDevice, testState, waitFor } from "../helpers";
 import { CREDENTIALS, fakeSender, TOKEN } from "../push-fixtures";
 import type { PushSender } from "../../core/push";
 
@@ -97,7 +97,7 @@ describe("sessions on the hub", () => {
 		const device = await pairedDevice(state, base);
 
 		const host = await device.call(base, "GET", "/v1/host");
-		expect(host.body.capabilities).toEqual(["sessions", "prompts", "follow", "previews", "fullTurns", "practice", "launch", "models", "compact"]);
+		expect(host.body.capabilities).toEqual(hostCapabilities());
 
 		const stream = await device.stream(base);
 		cleanup.push(() => stream.close());

@@ -63,8 +63,16 @@ describe("host state", () => {
 		here.resetSettings(["hostName", "prompts"]);
 		expect(here.config.hostName).toBe(defaultSettings().hostName);
 		expect(here.config.prompts).toBe(false);
-		expect((await HostState.open(home)).config).toEqual({ hostId: here.config.hostId, ...defaultSettings(), pushPreview: false });
+		expect((await HostState.open(home)).config).toEqual({ hostId: here.config.hostId, sudo: false, ...defaultSettings(), pushPreview: false });
 	});
+	test("resetting every setting leaves Remote Sudo as /pager sudo set it", async () => {
+		const state = await HostState.open(tempHome());
+		state.updateConfig({ sudo: true, prompts: true });
+		state.resetSettings(Object.keys(state.settings()) as (keyof ReturnType<typeof defaultSettings>)[]);
+		expect(state.settings()).toEqual(defaultSettings());
+		expect(state.sudoOn()).toBe(true);
+	});
+
 
 	test("the hello is claimed once per computer", async () => {
 		const home = tempHome();

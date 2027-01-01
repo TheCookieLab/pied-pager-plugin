@@ -5,7 +5,8 @@
 #   plugin/scripts/publish.sh --dry-run  every check, then `npm publish --dry-run`; no tag
 #
 # Run it from an up-to-date, clean main after the version bump has merged, signed in to npm
-# (`npm login`). `npm publish` runs the gate first (prepublishOnly) and asks for your one-time code.
+# (`npm login`).
+# `npm publish` runs the gate first (prepublishOnly) and asks for your one-time code.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -27,6 +28,8 @@ grep -Eq "^## \[?${version//./\\.}\]?( |$)" CHANGELOG.md || fail "CHANGELOG.md h
 if published="$(npm view "$name@$version" version 2>/dev/null)" && [ -n "$published" ]; then
 	fail "$name $version is already on npm. Bump the version in a PR first."
 fi
+
+sudo/build.sh --check
 
 if [ "$mode" = "--dry-run" ]; then
 	npm publish --dry-run --access public
