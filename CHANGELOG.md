@@ -2,7 +2,7 @@
 
 What changed in each version of the `pied-pager` plugin. Pi shows the new entries after an update.
 
-## Unreleased
+## 0.12.0 - 2027-01-01
 
 - Remote Sudo: when a command your agent runs stops at sudo, your iPhone shows that exact command and Face ID lets it through. No password is stored or sent; your iPhone signs the command and sudo checks the signature. Start with Computers › Remote Sudo on the iPhone, then `/pager sudo setup` here. `/pager sudo off` takes it out again. It needs a Mac with macOS 14 or later and an app version that shows it, and is part of Pied Pager Plus. Your own sudo in a terminal doesn't change.
 - `/pager log` lists how each sudo ended: when, on which device, approved or not, never the command.
