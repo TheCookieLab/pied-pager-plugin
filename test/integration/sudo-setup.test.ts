@@ -14,7 +14,8 @@ const SOURCE = path.resolve(import.meta.dir, "../../sudo/setup.sh");
 const KEY = `04${"ab".repeat(64)}`;
 const OTHER_KEY = `04${"cd".repeat(64)}`;
 const print = (key: string) => createHash("sha256").update(Buffer.from(key, "hex")).digest("hex").slice(0, 32).replace(/(.{4})(?=.)/g, "$1 ");
-const user = process.getuid!() ? os.userInfo().username : "nobody";
+// From `id`, as setup.sh has it: Bun calls the account "unknown" where USER isn't set, as on the release runner.
+const user = process.getuid!() ? spawnSync("id", ["-un"], { encoding: "utf8" }).stdout.trim() : "nobody";
 const uid = spawnSync("id", ["-u", user], { encoding: "utf8" }).stdout.trim();
 
 let disk: string;
